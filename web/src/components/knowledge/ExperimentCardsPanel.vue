@@ -1,6 +1,6 @@
 <template>
   <div class="experiment-panel" :class="{ 'is-draft': snapshot?.status === 'draft' }">
-    <div class="experiment-toolbar">
+    <div v-if="!snapshot?.canonical_available" class="experiment-toolbar">
       <span>实验卡片</span>
     </div>
     <a-spin v-if="loading && !snapshot" tip="正在读取实验卡片…" />

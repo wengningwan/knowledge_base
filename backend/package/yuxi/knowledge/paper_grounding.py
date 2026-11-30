@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+import math
 import re
 import unicodedata
 from collections import defaultdict
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 from yuxi.knowledge.adsorption_contract import Notice
@@ -20,18 +22,54 @@ _NUMBER = re.compile(
 _METRIC_COLUMNS = {"项目", "指标", "检测项目", "测定项目", "metric", "parameter", "property"}
 _VALUE_COLUMNS = {"值", "数值", "结果", "检测值", "测定值", "检测结果", "value", "result", "measurement"}
 _SAMPLE_COLUMNS = {"样品", "样本", "样品编号", "样品名称", "材料", "sample", "samplename", "sampleid", "material"}
-_ESTIMATE = re.compile(r"推算|估算|估计|\bestimat(?:e|ed|ion)\b|\bproject(?:ed|ion)\b", re.I)
+_ESTIMATE = re.compile(r"推算|估算|估计|可求出|\bestimat(?:e|ed|ion)\b|\bproject(?:ed|ion)\b|\bderived\b", re.I)
 _DIRECT_MEASUREMENT = re.compile(r"实测|测得|实地测量|\bmeasured\b", re.I)
+_STANDARD_LIMIT = re.compile(r"标准限值|法规限值|\b(?:regulatory|permissible|standard) limit\b", re.I)
 _TABLE_CAPTION = re.compile(r"^(?:表\s*|Table\s+)\d+", re.I)
 _CALLOUT = re.compile(r"[=:：]|为|达到|\b(?:is|was|reached)\b", re.I)
 _RESPECTIVE = re.compile(r"分别|\brespectively\b", re.I)
 _PROSE_QUANTITY_LINK = re.compile(
-    r"\s*(?:(?:高达|达到|约为|为|降至|增至|升至|达|等于|=|:|(?:is|was|were|reached|of)\b)\s*)?"
-    r"(?P<operator><=|>=|[<>≤≥≈~≃]|约|approximately\b)?\s*",
+    r"\s*(?:分别\s*)?(?:(?:高达|达到|为|降至|增至|升至|低至|达|等于|得|=|:|"
+    r"(?:is|was|were)\s+(?:estimated|calculated|projected)\s+(?:to be|at)|"
+    r"(?:is|are|was|were|reached|of)\b)\s*)?\$?\s*",
     re.I,
 )
+_PROSE_OPERATOR = re.compile(
+    r"(?P<operator><=|>=|[<>≤≥≈~≃]|\\(?:approx|sim|leq|geq)|约(?:为)?|不大于|不小于|小于|大于|"
+    r"\b(?:approximately|approx|about|around|less than|greater than|at most|at least|below|above)\b\.?)\s*$", re.I,
+)
+_TRAILING_OPERATOR = re.compile(r"\s*(?:或?以上|或?以下|or more\b|or less\b)", re.I)
+_PROSE_RANGE = re.compile(r"\s*(?P<separator>[~–—至到±]|\\(?:pm|sim)|-(?=\s*[+-]?\d)|to\b)\s*", re.I)
+_UNIT_SYMBOL = (
+    r"(?:(?:da|[fpnumcdhkMGTµμ])?(?:mol|bar|Pa|Hz|eV|[gmlLsKAVWJCNTΩFS])|"
+    r"min|rpm|psi|ppm|ppb|a\.u\.|(?:wt|vol|at)\s*%|Å|°[CF]?|[%‰]|\\%|[ahdy]|天|年|小时|分钟|秒|倍)"
+)
+_UNIT_POWER = r"(?:\s*\^\s*\{?[+-]?\d+\}?|[+-]?\d+)?"
+_UNIT_TERM = rf"{_UNIT_SYMBOL}{_UNIT_POWER}"
+_UNIT_GROUP = rf"(?:{_UNIT_TERM}|\(\s*{_UNIT_TERM}(?:\s*[·⋅*/]\s*{_UNIT_TERM})*\s*\){_UNIT_POWER})"
+_PROSE_UNIT = re.compile(
+    rf"\s*{_UNIT_GROUP}(?:(?:\s*[·⋅*/]\s*|\s+(?={_UNIT_SYMBOL}\s*\^?\s*-\d)){_UNIT_GROUP})*"
+    r"(?![A-Za-z0-9_/·⋅^])"
+)
+_SENTENCE_BREAK = re.compile(r"[。！？!?\n]+|(?<=\.)\s+(?=[A-Z])")
+_PROSE_CONJUNCTION = re.compile(r"\s*(?:[,、]\s*)?(?:和|与|及|以及|and\b|&)\s*|\s*[,、]\s*", re.I)
+_SOURCE_MARKUP = re.compile(r"</?[A-Za-z][^>]*>|&(?:#[xX][0-9a-fA-F]+|#\d+|[A-Za-z]+);")
 
 type TableMeasurement = tuple[dict, dict, str, CellPosition]
+
+
+@dataclass
+class _ProseValue:
+    """保留可见正文位置以及对应的原始数量。"""
+
+    value_span_id: str
+    start: int
+    end: int
+    sentence: tuple[int, int]
+    raw_start: int
+    raw_end: int
+    raw_sentence: str
+    quantity: dict
 
 
 def paper_table_rows(quote: str) -> list[list[str]] | None:
@@ -40,6 +78,30 @@ def paper_table_rows(quote: str) -> list[list[str]] | None:
     if spans is None:
         return None
     return [[_visible(quote[start:end]) for start, end in row] for row in spans]
+
+
+def source_value_spans(source: dict) -> list[dict]:
+    """按可见正文顺序登记原值、邻近句及原字符串内的半开区间。"""
+    _, values = _prose_layout(source)
+    return [
+        {
+            "value_span_id": span.value_span_id, "start": span.raw_start, "end": span.raw_end,
+            "raw_text": span.quantity["raw_text"], "sentence": span.raw_sentence,
+        }
+        for span in values
+    ]
+
+
+def audit_prose_value(
+    source: dict, *, metric: str, quote: str, value_span_id: str,
+    subject: str | None = None, subjects: set[str] | None = None, subject_source: dict | None = None,
+) -> dict | None:
+    """复用正文关系核对，供独立查漏确认量名与原值的对应。"""
+    checked, _ = _ground_prose(
+        {"metric": metric, "quote": quote, "value_span_id": value_span_id, "subject": subject},
+        {}, {}, {"sample_state_ids": []}, {}, source, subjects or set(), subject_source,
+    )
+    return checked.get("value")
 
 
 def ground_paper_results(
@@ -73,23 +135,50 @@ def ground_paper_results(
     notices: list[Notice] = []
     measurements: dict[str, list[Measurement]] = {}
     rows_by_run: dict[str, list[TableMeasurement]] = defaultdict(list)
+    proposed_subjects = defaultdict(set)
+    for observation in record["observations"]:
+        for result in observation.get("results", [observation]):
+            if (anchor := result.get("source_text")) and (subject := anchor.get("subject")):
+                key = "fit" if "fit_result" in result else _name(anchor["metric"], case_sensitive=True)
+                proposed_subjects[observation["run_id"], key].add(subject)
     kept = []
     for observation in record["observations"]:
         run = runs[observation["run_id"]]
-        subjects = (subjects_by_run or {}).get(run["run_id"], set())
         grouped = "results" in observation
         results = observation["results"] if grouped else [observation]
         member_refs = {ref for result in results for ref in result["evidence_ids"]}
         accepted, proved = [], []
         for result in results:
+            anchor = result.get("source_text", {})
+            fit = "fit_result" in result
+            key = "fit" if fit else _name(anchor.get("metric", ""), case_sensitive=True)
+            subjects = proposed_subjects[run["run_id"], key]
+            if fit:
+                subjects = subjects | (subjects_by_run or {}).get(run["run_id"], set())
             try:
-                checked, reason = _ground_result(result, observation, run, samples, sources, tables, subjects)
-            except InvalidOperation:
+                checked, reason = [], ""
+                if anchor:
+                    ref = anchor["evidence_id"]
+                    subject_ref = anchor.get("subject_evidence_id")
+                    if ref not in result["evidence_ids"] or (subject_ref and subject_ref not in result["evidence_ids"]):
+                        reason = "所引正文位置不在候选事实的出处中。"
+                    else:
+                        grounded, reason = _ground_prose(
+                            anchor, result, observation, run, samples, sources[ref], subjects,
+                            sources[subject_ref] if subject_ref and subject_ref != ref else None,
+                        )
+                        if grounded:
+                            result = {**result, **grounded}
+                if not reason:
+                    checked, reason = _ground_result(result, observation, run, samples, sources, tables)
+            except (InvalidOperation, OverflowError):
                 checked, reason = [], "所引数值格式超出可核对范围。"
-            if checked and "fit_result" in result and _fit_series_conflicts(result, observation, run, series_by_id, subjects):
+            if checked and fit and _fit_series_conflicts(result, observation, run, series_by_id, subjects):
                 checked, reason = [], "正文拟合主体与所关联曲线的目标不一致。"
             if not checked:
                 rejected = {key: value for key, value in result.items() if key not in {"source_text", "fit_result"}}
+                if anchor and "value" not in rejected:
+                    rejected["result"] = anchor["quote"]
                 candidate = {**observation, "results": [rejected]} if grouped else rejected
                 notices.append((
                     "unverified_observation",
@@ -131,7 +220,7 @@ def ground_paper_results(
     return measurements, notices
 
 
-def _ground_result(result, observation, run, samples, sources, tables, subjects) -> tuple[list[Measurement], str]:
+def _ground_result(result, observation, run, samples, sources, tables) -> tuple[list[Measurement], str]:
     """按坐标核对数表结果，或在所引原文中定位报告原值。"""
     refs = result["evidence_ids"]
     metric = result["metric_id"]
@@ -155,6 +244,8 @@ def _ground_result(result, observation, run, samples, sources, tables, subjects)
         anchor = result["source_cell"]
         ref, row, column = anchor["evidence_id"], anchor["row"], anchor["column"]
         rows = tables.get(ref)
+        if ref not in run["evidence_ids"]:
+            return [], "所引数表尚未由该实验的原文登记确认。"
         if ref not in refs or not rows or not 0 < row < len(rows) or not 0 <= column < len(rows[row]):
             return [], "所引表格、行或列无法定位。"
         if not _table_result_matches(result, observation, run, samples, rows, row, column):
@@ -167,12 +258,9 @@ def _ground_result(result, observation, run, samples, sources, tables, subjects)
         checked.append((label, raw, {ref: (row, column)}, [ref]))
     elif value:
         if anchor:
-            ref = anchor["evidence_id"]
-            if ref not in refs or ref in tables or ref not in sources or not _anchored_prose_matches(
-                anchor, result, observation, run, samples, sources[ref], expected, subjects,
-            ):
-                return [], "所引分句未直接支持指标、主体、原值或单位。"
-            proved = [ref]
+            proved = [anchor["evidence_id"]]
+            if (subject_ref := anchor.get("subject_evidence_id")) and subject_ref not in proved:
+                proved.append(subject_ref)
         else:
             visual_refs = [ref for ref in refs if sources[ref]["origin"] in {"figure", "formula"}]
             proved = _prose_references(raw_text, metric, expected, unit, observation, run, samples, visual_refs, sources, tables)
@@ -190,108 +278,253 @@ def _ground_result(result, observation, run, samples, sources, tables, subjects)
     return checked, ""
 
 
-def _anchored_prose_matches(anchor, result, observation, run, samples, source, expected, subjects) -> bool:
-    """核对同一原文分句中的指标、直接报告值和上下文主体。"""
-    if source["origin"] != "text":
-        return False
+def _ground_prose(anchor, result, observation, run, samples, source, subjects, subject_source) -> tuple[dict, str]:
+    """从同一出处核对引文、量名和对象，读取程序定位的报告原值。"""
     metric, subject = anchor["metric"], anchor.get("subject")
-    literal_metric = _name(metric, case_sensitive=True).replace("的", "")
-    literal_subject = _name(subject, case_sensitive=True) if subject is not None else None
-    display = _name(result["metric_id"], case_sensitive=True).replace("的", "")
-    if not literal_metric or literal_metric not in display or (
-        literal_subject is not None and (not literal_subject or literal_subject not in display)
+    subject_name = _name(subject or "", case_sensitive=True)
+    if (
+        "source_cell" in result or not re.search(r"[^\W\d_]", _number_text(metric))
+        or (subject is not None and not subject_name)
     ):
-        return False
+        return {}, "正文证据需要独立的量名和数值位置。"
     if "fit_result" in result and subjects and not subject:
-        return False
-    value = result["value"]
-    phrase = _number_text(anchor["quote"])
-    raw = _literal_pattern(value["raw_text"])
-    if not raw or not raw.search(_compact(phrase)):
-        return False
-    metric_pattern = _prose_label(metric)
-    metric_match = metric_pattern.search(phrase)
-    if not metric_match:
-        return False
-    tail = phrase[metric_match.end():]
-    # 报告量必须紧跟指标和连接词，不能取分句中另一个指标或条件的数值。
-    link = _PROSE_QUANTITY_LINK.match(tail)
-    parsed, unit = _numeric_cell(tail[link.end():])
-    if parsed != expected or _unit_key(unit) != _unit_key(value["unit_raw"]):
-        return False
-    operator = link["operator"] or ("约" if "约为" in link[0] else "")
-    if _operator_key(operator) != _operator_key(value.get("operator", "")):
-        return False
+        return {}, "拟合参数需要可定位的原文对象。"
+    previous_text = ""
+    if subject_source is not None:
+        if (
+            not subject or subject_source["origin"] != "text" or subject_source["page"] != source["page"]
+            or not 0 <= source["start_char"] - subject_source["end_char"] <= 4
+        ):
+            return {}, "所引对象不在紧邻的原文块中。"
+        before = _number_text(subject_source["quote"]).rstrip("。！？.!? \n")
+        previous_text = _SENTENCE_BREAK.split(before)[-1]
+    text, spans = _prose_layout(source)
+    requested = anchor.get("value_span_id")
+    if not requested and "value" not in result:
+        return {}, "正文证据没有选择程序登记的数值位置。"
+    selected = [span for span in spans if not requested or span.value_span_id == requested]
+    if not selected:
+        return {}, "所选数值位置在该出处中不存在。"
 
+    quote_pattern, metric_pattern = _prose_label(anchor["quote"]), _prose_label(metric)
+    own_names, other_names = _prose_sample_names(observation, run, samples)
+    names = {
+        key: name for name in subjects | own_names | other_names if (key := _name(name, case_sensitive=True))
+    }
+    if subject:
+        names[subject_name] = subject
+    patterns = {key: _prose_label(name) for key, name in names.items()}
+    own_keys = {_name(name, case_sensitive=True) for name in own_names}
+    state_scope = _distinct_prose_state(observation.get("sample_state_id"), run, samples)
     data_origin = observation.get("data_origin", "")
     measured = (_DIRECT_MEASUREMENT.search(data_origin) or "测量" in data_origin) and not _ESTIMATE.search(data_origin)
-    if measured and "fit_result" in result:
-        return False
-    own_names, other_names = _prose_sample_names(observation, run, samples)
-    state_scope = _distinct_prose_state(observation.get("sample_state_id"), run, samples)
-    quote = re.compile(r"\s*".join(re.escape(part) for part in phrase.split()))
-    subject_pattern = _prose_label(subject) if subject else None
-    competitor_patterns = [
-        _prose_label(candidate) for candidate in subjects if _name(candidate) and _name(candidate) != _name(subject or "")
-    ]
-    sentence = ""
-    for source_sentence, _ in _literal_sources(source):
-        preceding, sentence = sentence, _number_text(source_sentence)
-        competing = own_names and any(_mentions_sample(sentence, name) for name in other_names)
-        for clause in re.finditer(r"[^,;]+", sentence):
-            statement = clause[0]
-            found = quote.search(statement)
-            if not found or _RESPECTIVE.search(statement) or (
-                measured and (_ESTIMATE.search(statement) or re.search(r"拟合|计算|可求出|\b(?:fit|calculated)\b", statement, re.I))
-            ):
+    reason = "引文没有覆盖所选原值、单位和限定词。"
+    matched = {}
+    for span in selected:
+        start, end = span.sentence
+        for quote in quote_pattern.finditer(text, start, end):
+            if not quote.start() <= span.start < span.end <= quote.end():
                 continue
-            if competing and (
-                _RESPECTIVE.search(sentence) or not any(_mentions_sample(statement, name) for name in own_names)
-                or any(_mentions_sample(statement, name) for name in other_names)
-            ):
-                continue
-            actual_metric = metric_pattern.search(found[0])
-            if not actual_metric:
-                continue
-            metric_start = found.start() + actual_metric.start()
-            if state_scope:
-                name, factors = state_scope
-                context = _compact(statement[:metric_start])
-                if not _mentions_sample(statement, name) and not any(factor.search(context) for factor in factors):
+            reason = "所选数值与量名未构成同一报告关系。"
+            for label in metric_pattern.finditer(text, quote.start(), quote.end()):
+                group = _prose_value_group(text, spans, label, span, end)
+                if not group:
                     continue
-            actual_metric_end = found.start() + actual_metric.end()
-            source_tail = statement[actual_metric_end:]
-            source_amount = source_tail[_PROSE_QUANTITY_LINK.match(source_tail).end():]
-            observed, _ = _numeric_cell(source_amount)
-            following = statement[found.end():]
-            if observed != expected or re.match(r"[A-Za-z0-9_]|\s*[%‰°℃℉/·⋅^×]|\.\d", following):
-                continue
-            if re.match(r"\s+(?:[A-Za-zµμÅ]+\s+)*[A-Za-zµμÅ]+\s*\^?[+-]\d", following):
-                continue
-            if not unit and re.match(r"\s+[A-Za-zµμÅ][A-Za-z0-9µμÅ]*\s*(?:[/^·]|[.)\s]*$)", following):
-                continue
-            if subject_pattern is None or _prose_subject_matches(
-                sentence, preceding, subject_pattern, competitor_patterns,
-                clause.start() + metric_start, clause.start() + actual_metric_end,
-            ):
-                return True
-    return False
+                reason = "原文中的对象与所选数值无法唯一配对。"
+                owner = _prose_subject(text, label, span, group, patterns, previous_text)
+                if subject and owner != subject_name:
+                    continue
+                if own_keys and owner not in own_keys and any(
+                    _mentions_sample(text[start:end], name) for name in other_names
+                ):
+                    continue
+                if len(group) > 1 and not subject:
+                    continue
+                statement_start = min(label.start(), span.start)
+                clause_start = max(text.rfind(mark, start, statement_start) for mark in ",;") + 1
+                clause_start = max(clause_start, start)
+                scope = text[clause_start:max(label.end(), span.end)]
+                if state_scope:
+                    name, factors = state_scope
+                    context = _compact(text[clause_start:label.start()])
+                    if not _mentions_sample(scope, name) and not any(factor.search(context) for factor in factors):
+                        reason = "所引分句不能区分同批次的样品状态。"
+                        continue
+                if measured and (
+                    _ESTIMATE.search(scope) or re.search(r"拟合|计算|\b(?:fit|calculated)\b", scope, re.I)
+                    or "fit_result" in result or _ESTIMATE.search(run.get("run_type", ""))
+                ):
+                    reason = "原句报告推算或拟合结果，不能登记为实测值。"
+                    continue
+                if measured and _STANDARD_LIMIT.search(metric):
+                    reason = "标准限值不能登记为实测值。"
+                    continue
+                quantity = dict(span.quantity)
+                if len(group) > 1 and not quantity["unit_raw"] and all(
+                    item.quantity["unit_raw"] is None for item in group[:-1]
+                ):
+                    if quote.end() < group[-1].end:
+                        reason = "引文没有覆盖顺序列表末尾的共用单位。"
+                        continue
+                    quantity["unit_raw"] = group[-1].quantity["unit_raw"]
+                if explicit := result.get("value"):
+                    reason = "模型填报的原值、单位或限定与原文位置不一致。"
+                    raw = _literal_pattern(explicit["raw_text"])
+                    if (
+                        not raw or not raw.search(_compact(text[quote.start():quote.end()]))
+                        or explicit["kind"] != quantity["kind"]
+                        or _quantity_numbers(explicit) != _quantity_numbers(quantity)
+                        or _unit_key(explicit["unit_raw"]) != _unit_key(quantity["unit_raw"])
+                        or _operator_key(explicit.get("operator", "")) != _operator_key(quantity.get("operator", ""))
+                    ):
+                        continue
+                    for field in ("basis", "range_semantics"):
+                        if (literal := explicit.get(field)) and _prose_label(literal).search(
+                            text, quote.start(), quote.end(),
+                        ):
+                            quantity[field] = literal
+                matched[span.value_span_id] = quantity
+
+    if len(matched) != 1:
+        return {}, reason if not matched else "引文同时命中多个原文数值位置。"
+    value_span_id, quantity = next(iter(matched.items()))
+    name = f"{subject} · {metric}" if subject and not _prose_label(subject).search(_number_text(metric)) else metric
+    return {"source_text": {**anchor, "value_span_id": value_span_id}, "metric_id": name, "value": quantity}, ""
 
 
-def _prose_subject_matches(sentence, preceding, subject, competitors, metric_start, metric_end) -> bool:
-    """核对最近的明确主体，无新主体时允许紧邻前句延续。"""
-    matches = list(subject.finditer(sentence, 0, metric_end))
-    if not matches and preceding and not subject.search(sentence) and not any(
-        pattern.search(sentence) for pattern in competitors
-    ):
-        sentence, metric_start = preceding, len(preceding)
-        matches = list(subject.finditer(sentence))
-    if not matches:
-        return False
-    subject_end = matches[-1].end()
-    if subject_end >= metric_start:
-        return True
-    return not any(pattern.search(sentence, subject_end, metric_start) for pattern in competitors)
+def _prose_value_group(text, spans, label, selected, sentence_end) -> list[_ProseValue]:
+    """从量名紧邻处读取单个值或受「分别」约束的有序列表。"""
+    if selected.end <= label.start():
+        if selected.quantity["unit_raw"] and re.fullmatch(r"\s*(?:的\s*)?", text[selected.end:label.start()]):
+            return [selected]
+        return []
+    values = [span for span in spans if span.sentence == selected.sentence and span.start >= label.end()]
+    if not values or not _PROSE_QUANTITY_LINK.fullmatch(text[label.end():values[0].start]):
+        return []
+    group = values[:1]
+    for item in values[1:]:
+        if not _PROSE_CONJUNCTION.fullmatch(text[group[-1].end:item.start]):
+            break
+        group.append(item)
+    prefix = text[label.end():group[0].start]
+    suffix = text[group[-1].end:sentence_end]
+    if _RESPECTIVE.search(prefix) or re.match(r"\s*[,、]?\s*respectively\b", suffix, re.I):
+        return group if len(group) > 1 and selected in group else []
+    return [selected] if selected is group[0] else []
+
+
+def _prose_subject(text, label, span, group, patterns, previous_text) -> str | None:
+    """核对明确主体、相邻句承接和并列主体的原文次序。"""
+    start, end = span.sentence
+    mentions = sorted(
+        ((match.start(), match.end(), name) for name, pattern in patterns.items()
+         for match in pattern.finditer(text, start, label.end())),
+        key=lambda item: (item[1], -item[0]),
+    )
+    # 同一字面位置优先用完整的主体名称。
+    mentions = [item for item in mentions if not any(
+        other != item and other[0] <= item[0] and other[1] >= item[1] for other in mentions
+    )]
+    if len(group) > 1:
+        if not mentions:
+            return None
+        owners = mentions[-1:]
+        for previous in reversed(mentions[:-1]):
+            if not _PROSE_CONJUNCTION.fullmatch(text[previous[1]:owners[0][0]]):
+                break
+            owners.insert(0, previous)
+        if len(owners) == len(group) and len({name for _, _, name in owners}) == len(group):
+            return owners[group.index(span)][2]
+        return None
+    if mentions:
+        if len(mentions) > 1 and _PROSE_CONJUNCTION.fullmatch(text[mentions[-2][1]:mentions[-1][0]]):
+            return None
+        return mentions[-1][2]
+    if any(pattern.search(text, label.end(), end) for pattern in patterns.values()):
+        return None
+    breaks = list(_SENTENCE_BREAK.finditer(text, 0, start))
+    if breaks:
+        previous_start = breaks[-2].end() if len(breaks) > 1 else 0
+        previous_text = text[previous_start:breaks[-1].start()]
+    preceding = [name for name, pattern in patterns.items() if pattern.search(previous_text)]
+    return preceding[0] if len(preceding) == 1 else None
+
+
+def _prose_layout(source: dict) -> tuple[str, list[_ProseValue]]:
+    """扫描可见正文并将字符位置映射回同一份冻结原文。"""
+    if source["origin"] != "text":
+        return "", []
+    original = source["quote"]
+    pieces, offsets = [], []
+    for match in re.finditer(rf"{_SOURCE_MARKUP.pattern}|[\s\S]", original):
+        part = match[0]
+        if len(part) > 1 and part.startswith("<"):
+            continue
+        normal = unicodedata.normalize("NFKC", html.unescape(part)).replace("−", "-")
+        pieces.append(normal)
+        offsets.extend([(match.start(), match.end())] * len(normal))
+    text = "".join(pieces)
+    values = []
+    delimiters = [*(match.span() for match in _SENTENCE_BREAK.finditer(text)), (len(text), len(text))]
+    sentence_start = 0
+    for sentence_end, next_sentence in delimiters:
+        cursor = sentence_start
+        while first := _NUMBER.search(text, cursor, sentence_end):
+            operator = _PROSE_OPERATOR.search(text, cursor, first.start())
+            start = operator.start() if operator else first.start()
+            last = first
+            separator = _PROSE_RANGE.match(text, first.end(), sentence_end)
+            if separator and (second := _NUMBER.match(text, separator.end(), sentence_end)):
+                last = second
+            unit_start = last.end() + int(text[last.end():last.end() + 1] == "$")
+            unit = _PROSE_UNIT.match(text, unit_start, sentence_end)
+            unit_end = unit.end() if unit else last.end()
+            trailing = _TRAILING_OPERATOR.match(text, unit_end, sentence_end)
+            end = trailing.end() if trailing else unit_end
+            cursor = end
+            suffix = text[end:sentence_end]
+            if re.match(r"[A-Za-z0-9_]|[./·⋅^]\w|\s*[/·⋅^%‰]|\s*\([A-Za-z]+\s*[/·⋅^]", suffix):
+                continue
+            try:
+                left, right = _decimal(first[0]), _decimal(last[0])
+            except InvalidOperation:
+                continue
+            if not all(math.isfinite(float(number)) for number in (left, right)):
+                continue
+            raw_start, raw_end = offsets[start][0], offsets[end - 1][1]
+            if closing := re.match(r"(?:</(?:sup|sub)>)+", original[raw_end:], re.I):
+                raw_end += closing.end()
+            unit_raw = None
+            if unit:
+                raw_unit_end = offsets[unit_end - 1][1]
+                closing_unit = re.match(r"(?:</(?:sup|sub)>)+", original[raw_unit_end:], re.I)
+                if closing_unit:
+                    raw_unit_end += closing_unit.end()
+                unit_raw = original[offsets[unit.start()][0]:raw_unit_end].strip()
+            quantity = {"raw_text": original[raw_start:raw_end], "unit_raw": unit_raw}
+            if last is first or separator["separator"] in ("±", r"\pm"):
+                quantity.update(kind="scalar", value=int(left) if left == int(left) else float(left))
+                if last is not first:
+                    if right < 0:
+                        continue
+                    quantity["uncertainty"] = float(right)
+            else:
+                if left > right:
+                    continue
+                quantity.update(kind="range", minimum=float(left), maximum=float(right))
+            if operator or trailing:
+                prefix_key = _operator_key(operator["operator"]) if operator else ""
+                suffix_key = _operator_key(trailing[0].strip()) if trailing else ""
+                if prefix_key and suffix_key and prefix_key != suffix_key:
+                    continue
+                quantity["operator"] = prefix_key or suffix_key
+            raw_sentence = original[offsets[sentence_start][0]:offsets[sentence_end - 1][1]]
+            values.append(_ProseValue(
+                f"v{len(values) + 1}", start, end, (sentence_start, sentence_end),
+                raw_start, raw_end, raw_sentence, quantity,
+            ))
+        sentence_start = next_sentence
+    return text, values
 
 
 def _distinct_prose_state(sample_id, run, samples) -> tuple[str, list[re.Pattern]] | None:
@@ -328,7 +561,9 @@ def _fit_series_conflicts(result, observation, run, series_by_id, subjects) -> b
     if any(label.search(text) for text in selected):
         return False
     for candidate in subjects:
-        if _name(candidate) != _name(subject) and any(_prose_label(candidate).search(text) for text in selected):
+        if _name(candidate, case_sensitive=True) != _name(subject, case_sensitive=True) and any(
+            _prose_label(candidate).search(text) for text in selected
+        ):
             return True
     for series_id in run["series_set_ids"]:
         if series_id not in series_by_id or series_id == series["series_set_id"]:
@@ -733,9 +968,13 @@ def _operator_key(operator: str) -> str:
     key = _number_text(operator).casefold()
     return {
         "=": "", "exact": "", "<=": "≤", ">=": "≥", "~": "≈", "≃": "≈",
-        "约": "≈", "approximately": "≈", "approximate": "≈", "approx": "≈",
-        "小于": "<", "less than": "<", "less_than": "<", "大于": ">", "greater than": ">", "greater_than": ">",
+        "约": "≈", "约为": "≈", "approximately": "≈", "approximate": "≈", "approx": "≈", "approx.": "≈",
+        "about": "≈", "around": "≈",
+        r"\approx": "≈", r"\sim": "≈", r"\leq": "≤", r"\geq": "≥",
+        "小于": "<", "less than": "<", "less_than": "<", "below": "<",
+        "大于": ">", "greater than": ">", "greater_than": ">", "above": ">",
         "不大于": "≤", "不小于": "≥", "at most": "≤", "at least": "≥",
+        "以下": "≤", "或以下": "≤", "or less": "≤", "以上": "≥", "或以上": "≥", "or more": "≥",
     }.get(key, key)
 
 

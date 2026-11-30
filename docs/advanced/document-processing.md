@@ -257,6 +257,8 @@ OCR 正文校对使用 `[pdf_review]` 日志，模型识别及其复核使用 `[
 
 每次请求的 `request.json` 记录实际提示及图片文件名，`response.json` 记录回复或安全失败类别。用 `request_id` 与 worker 日志对照，用 `batch_id` 找到对应阶段的请求及回复。
 
-PDF 解析批次包括初次识别、整页复核、跨页复核、成稿终审和插图。整页复核 `review-page-N` 的 `targets` 是这页随请求发给模型的原文疑点。成稿终审 `review-final-N` 的 `draft` 是这次使用的成稿上下文，`targets` 列出剩余文字候选。排查结构化时，在 `stage=paper_structure` 的批次中对照规划或填写结果、原文证据及同一任务的最终 JSON。
+PDF 解析批次包括初次识别、整页复核、跨页复核、成稿终审和插图。整页复核 `review-page-N` 的 `targets` 是这页随请求发给模型的原文疑点。成稿终审 `review-final-N` 的 `draft` 是这次使用的成稿上下文，`targets` 列出剩余文字候选。
+
+实验 JSON 结构化的 `stage` 为 `paper_structure`。`plan-*` 登记材料、样品和实验，`fill-*` 抽取事实，`audit-*` 独立读取原文，`repair-*` 的 `targets` 列出本组要补读的具体原文。对照时使用同一个 `task_id` 的采集记录、下载 JSON 和最终人工待办。
 
 采集在模型调用结束后落盘。等待写入超时后文件仍可能稍后出现，强制结束容器也可能没有采集文件。复制前核对 `request.json`、`response.json` 和清单中的图片是否齐全。采集包含文档原文及随请求发送的图片，放在 worker 的私有运行目录中，容器替换前先复制。[采集决定](../develop-guides/decisions/implemented/2026-11-19-pdf-model-exchange-capture.md)

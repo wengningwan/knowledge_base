@@ -6,9 +6,21 @@ from copy import deepcopy
 
 
 def experiment_correction_tasks(coverage: dict, evidence: list[dict], records: dict[str, dict]) -> list[dict]:
-    """从同版本候选、缺失信息及人工回执读取当前待办。"""
-    third_round = coverage.get("review_source") == "third_round"
+    """读取同版本事实待办，并合并用户的处理回执。"""
     tasks = deepcopy(coverage.get("correction_tasks", []))
+    if coverage.get("review_source") == "source_grounded":
+        refs = {item["canonical_evidence_id"]: item["evidence_id"] for item in evidence}
+        for task in tasks:
+            task["fields"]["evidence_ids"] = [refs[ref] for ref in task["fields"]["evidence_ids"]]
+    else:
+        _append_legacy_tasks(coverage, evidence, records, tasks)
+    _apply_resolutions(coverage, records, tasks)
+    return tasks
+
+
+def _append_legacy_tasks(coverage, evidence, records, tasks):
+    """按已发布修订的原契约重建历史待办。"""
+    third_round = coverage.get("review_source") == "third_round"
     numeric_candidates = {task["candidate_id"]: task for task in tasks if "candidate_id" in task}
     resolutions = coverage.get("manual_review", {}).get("resolutions", {})
     canonical = coverage.get("canonical") or {}
@@ -114,6 +126,11 @@ def experiment_correction_tasks(coverage: dict, evidence: list[dict], records: d
             "task_id": f'fragment:{fact["fact_id"]}', "kind": "candidate", "fragment_id": fact["fact_id"],
             "fields": fields, "reason": "原文片段尚未确定归属样品。", "detail": "",
         })
+
+
+def _apply_resolutions(coverage, records, tasks):
+    """沿用按修订和任务身份保存的回执。"""
+    resolutions = coverage.get("manual_review", {}).get("resolutions", {})
     for task in tasks:
         resolution = resolutions.get(task["task_id"])
         record_id = resolution.get("record_id") if resolution else task.get("record_id")
@@ -135,7 +152,6 @@ def experiment_correction_tasks(coverage: dict, evidence: list[dict], records: d
             task["fields"] = {key: saved[key] for key in task["fields"]}
         if resolution and resolution.get("evidence_ids") is not None:
             task["fields"]["evidence_ids"] = resolution["evidence_ids"]
-    return tasks
 
 
 def _candidate_fields(candidate: dict, record: dict, refs: dict) -> dict:

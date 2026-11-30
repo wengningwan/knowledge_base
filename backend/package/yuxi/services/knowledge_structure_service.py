@@ -120,7 +120,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                     count = sum(not item["resolution"] for item in result["review"]["tasks"])
                     if count:
                         result["message"] = f"已保留可用数据，还有 {count} 项待人工校对。"
-                    elif coverage.get("review_source") == "two_rounds":
+                    elif coverage.get("review_source") in {"two_rounds", "source_grounded"}:
                         result["message"] = "已保留可用数据。未核实项可在下载 JSON 的校验说明中查看。"
                     else:
                         result["message"] = "已保留可用数据。提取异常可在人工校对页的技术说明中查看。"

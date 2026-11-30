@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 3
 READABLE_STRUCTURE_VERSIONS = (2, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-two-rounds-v2"
+STRUCTURE_PROMPT_VERSION = "paper-source-evidence-v1"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -58,20 +58,23 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
     """从导出契约派生阶段输出，程序负责生成派生字段。"""
     schema = output_schema()
     nonempty_text = {"type": "string", "minLength": 1}
-    field_names = {"type": "array", "items": nonempty_text, "uniqueItems": True}
     record_id_ref = {"$ref": "#/$defs/record_identifier"}
     evidence_ids_ref = {"$ref": "#/$defs/evidence_identifiers"}
     evidence_fields = schema["$defs"]["evidence"]["properties"]
     table_index = {"type": "integer", "minimum": 0}
+    table_indices = {"type": "array", "items": table_index}
     fit_target = {"enum": ["model_parameters", "fit_quality_summary"]}
-    planned_field = {
-        "type": "object", "required": ["target", "name"], "additionalProperties": False,
+    audit_fact = {
+        "type": "object", "required": ["evidence_ids", "target", "name", "quote"], "additionalProperties": False,
         "properties": {
             "target": {"enum": [
                 "conditions", "parameter_definitions", "model_parameters", "fit_quality_summary",
-                "observations", "series_sets", "mechanism_claims",
+                "observations", "series_sets", "mechanism_claims", "experiment_runs", "synthesis_routes",
+                "chemical_entities", "material_identities", "sample_batches", "sample_states",
             ]},
-            "name": nonempty_text, "subject": nonempty_text, "raw_text": nonempty_text,
+            "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
+            "name": nonempty_text, "quote": nonempty_text, "subject": nonempty_text, "raw_text": nonempty_text,
+            "run_id": record_id_ref, "subject_evidence_id": record_id_ref, "value_span_id": nonempty_text,
         },
     }
     internal_items = {
@@ -80,30 +83,16 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
             "properties": {name: evidence_fields[name] for name in ("evidence_id", "provenance_scope")},
         },
         "run_plans": {
-            "type": "object", "required": ["run_type", "method", "evidence_ids", "results"],
+            "type": "object", "required": ["run_type", "method", "evidence_ids"],
             "additionalProperties": False,
             "properties": {
                 "run_type": nonempty_text,
                 "method": nonempty_text,
                 "evidence_ids": evidence_ids_ref,
-                "results": {"type": "array", "items": {
-                    "type": "object", "required": ["evidence_ids", "fields"], "additionalProperties": False,
-                    "properties": {
-                        "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
-                        "fields": {"type": "array", "minItems": 1, "uniqueItems": True, "items": planned_field},
-                    },
-                }},
+                "subjects": {"type": "array", "items": nonempty_text, "uniqueItems": True},
             },
         },
-        "review_targets": {
-            "type": "object", "required": ["message", "evidence_ids", "kind"], "additionalProperties": False,
-            "properties": {
-                "message": nonempty_text, "evidence_ids": evidence_ids_ref, "kind": {"enum": ["gap", "conflict"]},
-                "run_id": record_id_ref, "field": planned_field,
-            },
-            "if": {"properties": {"kind": {"const": "gap"}}},
-            "then": {"required": ["run_id", "field"]},
-        },
+        "audit_facts": audit_fact,
         "table_mappings": {
             "type": "object", "required": ["run_id", "evidence_ids", "condition_columns", "result_columns"],
             "additionalProperties": False,
@@ -111,8 +100,9 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "run_id": record_id_ref, "entity_id": record_id_ref,
                 "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
                 "sample_scope": {"enum": ["experiment", "state"]},
-                "condition_columns": field_names, "result_columns": {**field_names, "minItems": 1},
-                "ignored_columns": field_names, "metric_column": nonempty_text, "sample_column": nonempty_text,
+                "condition_columns": table_indices, "result_columns": {**table_indices, "minItems": 1},
+                "ignored_columns": table_indices, "metric_column": table_index, "sample_column": table_index,
+                "sample_state_by_condition_column": table_index,
                 "curve_bindings": {"type": "array", "items": {
                     "type": "object", "required": ["series_set_id", "x_column", "y_column"],
                     "additionalProperties": False,
@@ -161,8 +151,12 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
     source_text = {
         "type": "object", "required": ["evidence_id", "metric", "quote"], "additionalProperties": False,
         "properties": {"evidence_id": record_id_ref, "metric": nonempty_text, "quote": nonempty_text,
-                       "subject": nonempty_text},
+                       "subject": nonempty_text, "value_span_id": nonempty_text, "subject_evidence_id": record_id_ref},
+        "dependentRequired": {"subject_evidence_id": ["subject"]},
     }
+    quantity_options = [{"required": ["value"]}, {
+        "required": ["source_text"], "properties": {"source_text": {"required": ["value_span_id"]}},
+    }]
     fit_result = {
         "type": "object", "required": ["target", "name"], "additionalProperties": False,
         "properties": {"target": fit_target, "name": nonempty_text},
@@ -198,7 +192,13 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                         if name in {"observations_quantitative_measurement", "paper_observation_member"}:
                             shape = {
                                 **shape,
-                                "dependentRequired": {"source_text": ["value"], "fit_result": ["value"]},
+                                "required": [key for key in shape["required"] if key != "value"],
+                                "anyOf": [*quantity_options, *([{"required": ["result"]}]
+                                          if name == "paper_observation_member" else [])],
+                                "dependentSchemas": {
+                                    "source_text": {"anyOf": quantity_options},
+                                    "fit_result": {"anyOf": quantity_options},
+                                },
                                 "not": {"required": ["source_cell", "source_text"]},
                                 "if": {"required": ["fit_result"]},
                                 "then": {"anyOf": [{"required": ["source_cell"]}, {"required": ["source_text"]}]},
@@ -305,6 +305,9 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
             ):
                 notices.append(("invalid_observation_id", f"{location}的编号不属于当前观测阶段。",
                                 {"collection": name, "record": item}))
+            elif name == "sample_states" and item["sample_state_id"].startswith("state:table:"):
+                notices.append(("invalid_sample_state_id", f"{location}使用了程序生成的表格状态编号。",
+                                {"collection": name, "record": item}))
             else:
                 result[name].append(item)
     return result, notices
@@ -353,6 +356,8 @@ def evidence_references(value: object) -> set[str]:
             refs.update(child)
         elif key in {"source_cell", "source_text"}:
             refs.add(child["evidence_id"])
+        elif key == "subject_evidence_id":
+            refs.add(child)
     return refs
 
 

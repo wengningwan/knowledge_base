@@ -1,207 +1,172 @@
 <template>
-  <div class="canonical-workspace">
-    <div class="paper-counts" aria-label="结构化记录数量">
-      <button v-for="fact in counts" :key="fact.field" type="button" @click="showJson(fact.field)">
-        <strong>{{ fact.count }}</strong> {{ fact.label }}
-      </button>
-    </div>
-    <nav class="paper-nav" aria-label="实验数据视图">
-      <button v-for="(label, key) in views" :key="key" type="button" :aria-pressed="view === key" @click="changeView(key)">{{ label }}<span v-if="key === 'review' && pendingCorrectionCount"> · {{ pendingCorrectionCount }}</span></button>
-      <button v-if="canManage" type="button" @click="startNew()">新增记录</button>
-    </nav>
-    <form v-if="view !== 'review'" class="paper-search" @submit.prevent="search">
-      <label for="experiment-search">查结果</label>
-      <a-input id="experiment-search" v-model:value="searchInput" placeholder="输入样品、指标或数值" allow-clear />
-      <a-button html-type="submit" type="primary">搜索</a-button>
-      <a-button v-if="query" @click="clearSearch">清除搜索</a-button>
-    </form>
-    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
-    <ExperimentCorrectionQueue v-if="view === 'review'" :paper="paper" :snapshot="snapshot" :can-manage="canManage" :save-review="saveReview" />
-    <div v-else class="paper-columns">
-      <nav class="paper-pane directory" aria-label="记录目录">
-        <template v-if="view === 'samples'">
-          <h3>{{ query ? '筛选样品' : '样品目录' }}</h3>
-          <button v-if="query" type="button" :aria-pressed="searchSample === ''" @click="chooseSearchSample('')">全部样品</button>
-          <button v-for="name in sampleNames" :key="name" type="button" :aria-pressed="query ? searchSample === name : activeSampleName === name" @click="query ? chooseSearchSample(name) : chooseSample(name)">
-            <strong>{{ name }}</strong><small>{{ sampleNote(name) }}</small>
+  <div class="paper-workspace">
+    <aside class="paper-sidebar">
+      <nav aria-label="论文结构化栏目">
+        <section v-for="group in navigation" :key="group.title">
+          <h2>{{ group.title }}</h2>
+          <button v-for="key in group.views" :key="key" type="button" :aria-current="view === key ? 'page' : undefined" @click="changeView(key)">
+            {{ titles[key] }}
           </button>
-          <p v-if="!sampleNames.length" class="empty">当前没有已登记样品。</p>
-        </template>
-        <template v-else-if="view === 'runs'">
-          <h3>实验目录</h3>
-          <button v-for="run in paper.experiment_runs" :key="run.run_id" type="button" :aria-pressed="activeRun?.run_id === run.run_id" @click="chooseRun(run)">
-            <strong>{{ runTitle(run) }}</strong><small>{{ runNote(run) }}</small>
-          </button>
-          <p v-if="!paper.experiment_runs.length" class="empty">当前没有实验登记。</p>
-        </template>
-        <template v-else>
-          <h3>JSON 顶层字段</h3>
-          <button type="button" :aria-pressed="jsonField === ''" @click="jsonField = ''">查看全文</button>
-          <button v-for="key in Object.keys(paper)" :key="key" type="button" :aria-pressed="jsonField === key" @click="jsonField = key">
-            {{ experimentLabel(key) }}<small>{{ key }}</small>
-          </button>
-        </template>
+        </section>
+        <button class="review-nav" type="button" :aria-current="view === 'review' ? 'page' : undefined" @click="changeView('review')">
+          人工校对<span v-if="pendingCount"> · {{ pendingCount }}</span>
+        </button>
       </nav>
+      <div v-if="canManage" class="sidebar-actions">
+        <a-button size="small" @click="openEditor(view === 'preparation' ? { kind: 'preparation' } : null)">新增实验记录</a-button>
+      </div>
+    </aside>
 
-      <section ref="mainPane" class="paper-pane main-pane" aria-label="实验内容">
-        <template v-if="view === 'samples' && query">
-          <header class="pane-heading"><h2>搜索结果</h2><p class="muted">“{{ query }}” · {{ searchResults.length }} 项结果</p></header>
-          <div class="result-head"><span>样品与指标</span><span>结果</span><span>原文出处</span></div>
-          <button v-for="record in searchResults" :key="record.record_id" type="button" class="result-row" :aria-pressed="inspection.record?.record_id === record.record_id" @click="chooseRecord(record)">
-            <span><ExperimentText :text="metricTitle(record)" /><small>{{ record.sample }} · {{ experimentLabel(record.test) }}</small><small v-if="record.conditions"><ExperimentText :text="record.conditions" /></small></span>
-            <ExperimentText :text="recordResult(record)" /><span class="muted">{{ recordPage(record) }}</span>
-          </button>
-          <p v-if="!searchResults.length" class="empty">没有匹配的结果。</p>
-        </template>
-        <template v-else-if="view === 'samples'">
-          <header class="pane-heading">
-            <h2>{{ activeSampleName || '样品与结果' }}</h2>
-            <p v-if="sampleNote(activeSampleName)" class="muted">制备条件 · {{ sampleNote(activeSampleName) }}</p>
-            <div class="button-group">
-              <a-button :type="sampleMode === 'results' ? 'primary' : 'default'" @click="chooseSampleMode('results')">测量结果</a-button>
-              <a-button :type="sampleMode === 'preparation' ? 'primary' : 'default'" @click="chooseSampleMode('preparation')">制备步骤</a-button>
-            </div>
-            <div v-if="sampleMode === 'results' && availableCategories.length > 1" class="button-group">
-              <button v-for="category in [{ key: '', label: '全部' }, ...availableCategories]" :key="category.key" type="button" class="small-button" :aria-pressed="filter === category.key" @click="chooseFilter(category.key)">{{ category.label }}</button>
-            </div>
-          </header>
-          <template v-if="sampleMode === 'results'">
-            <div v-if="measurementGroups.length" class="result-head"><span>指标与条件</span><span>结果</span><span>原文出处</span></div>
-            <section v-for="group in measurementGroups" :key="group.method" class="method-group">
-              <div class="group-heading">
-                <strong>{{ experimentLabel(group.method) || '未注明测试方法' }}</strong>
-                <button v-if="group.runs.length" type="button" class="small-button" :aria-expanded="expandedMethod === group.method" @click="toggleMethod(group.method)">{{ expandedMethod === group.method ? '收起方法与条件' : '方法与条件' }}</button>
-              </div>
-              <div v-if="expandedMethod === group.method" class="method-details">
-                <section v-for="run in group.runs" :key="run.run_id">
-                  <p v-if="group.runs.length > 1" class="muted">{{ runNote(run) }}</p>
-                  <dl class="facts"><template v-for="[label, value] in experimentMethodFacts(run)" :key="label"><dt>{{ label }}</dt><dd><ExperimentText :text="value" /></dd></template></dl>
-                  <div class="button-group">
-                    <button type="button" class="small-button" @click="chooseCanonical(run, runTitle(run))">完整实验字段</button>
-                    <button v-for="curve in runCurves(run)" :key="curve.series_set_id" type="button" class="small-button" @click="chooseCanonical(curve, experimentLabel(curve.series_kind))">{{ curveTitle(curve) }}</button>
-                  </div>
-                </section>
-              </div>
-              <button v-for="record in group.numeric" :key="record.record_id" type="button" class="result-row" :aria-pressed="inspection.record?.record_id === record.record_id" @click="chooseRecord(record)">
-                <span><ExperimentText :text="metricTitle(record)" /><small v-if="record.conditions"><ExperimentText :text="record.conditions" /></small><small v-if="['edited', 'confirmed'].includes(record.status)">{{ statusLabels[record.status] }}</small></span>
-                <strong><ExperimentText :text="recordResult(record)" /></strong><span class="muted">{{ recordPage(record) }}</span>
-              </button>
-              <details v-if="group.written.length" class="written-results">
-                <summary>文字观察（{{ group.written.length }}）</summary>
-                <button v-for="record in group.written" :key="record.record_id" type="button" class="result-row" :aria-pressed="inspection.record?.record_id === record.record_id" @click="chooseRecord(record)">
-                  <span><ExperimentText :text="metricTitle(record)" /><small v-if="record.conditions"><ExperimentText :text="record.conditions" /></small></span>
-                  <ExperimentText :text="recordResult(record)" /><span class="muted">{{ recordPage(record) }}</span>
-                </button>
+    <ExperimentCorrectionQueue
+      v-if="reviewOpened"
+      v-show="view === 'review'"
+      :paper="paper"
+      :snapshot="snapshot"
+      :can-manage="canManage"
+      :save-review="saveReview"
+    />
+
+    <div v-show="view !== 'review'" class="paper-content">
+      <main ref="mainPane" class="paper-main">
+        <h2>{{ titles[view] }}</h2>
+        <template v-if="view === 'observations'">
+          <a-input v-model:value="query" class="result-search" allow-clear aria-label="查找观测" placeholder="按样品、指标或数值查找" />
+          <div v-if="observationGroups.length > 1 && !query.trim()" class="options" aria-label="选择实验">
+            <button v-for="group in observationGroups" :key="group.id" type="button" :aria-pressed="activeGroup?.id === group.id"
+              @click="chooseGroup(group.id)">{{ group.title }}</button>
+          </div>
+          <p v-if="query.trim()" class="muted">{{ displayedObservations.length + displayedManualMeasurements.length }} 项结果</p>
+          <article v-for="item in displayedObservations" :key="item.observation_id" class="data-row">
+            <header>
+              <h3>{{ observationTitle(item) }}</h3>
+              <button v-if="refsFor(item).length || usableLinks(item).some(record => record.evidence_ids.length)" type="button" class="text-link" @click="openObservationSource(item)">查看出处</button>
+            </header>
+            <template v-if="hasCorrection(item)">
+              <p v-if="!usableLinks(item).length" class="muted">该观测的记录已排除。</p>
+              <dl v-else class="reviewed-values">
+                <template v-for="record in usableLinks(item)" :key="record.record_id">
+                  <dt>
+                    {{ experimentLabel(record.metric) }}<small v-if="record.sample">{{ record.sample }}</small>
+                    <small v-if="reviewStatus[record.status]">{{ reviewStatus[record.status] }}</small>
+                  </dt>
+                  <dd><ExperimentStructureFields :value="{ result: record.result, method: record.test, conditions: record.conditions }" :names="names" /></dd>
+                </template>
+              </dl>
+              <details>
+                <summary>查看原提取内容</summary>
+                <ExperimentStructureFields :value="item" :names="names" />
               </details>
-            </section>
-            <p v-if="!measurementGroups.length" class="empty">当前样品没有这一类已组装的测量结果。</p>
-          </template>
-          <template v-else>
-            <button v-for="({ operation, record }, index) in preparationSteps" :key="operation.operation_id" type="button" class="step-row" :aria-pressed="(inspection.canonicalObject || inspection.object)?.operation_id === operation.operation_id" @click="chooseStep(operation)">
-              <span class="step-number">{{ operation.sequence ?? index + 1 }}</span>
-              <span><strong>{{ experimentLabel(record?.metric || operation.operation_type) }}</strong><small v-if="reagentText(operation)">{{ reagentText(operation) }}</small><small><ExperimentText :text="record && record.status !== 'machine' ? record.conditions : experimentStepConditions(operation, activeSample)" /></small><small v-if="record && ['edited', 'confirmed'].includes(record.status)">{{ statusLabels[record.status] }}</small></span>
-            </button>
-            <p v-if="!preparationSteps.length" class="empty">这个样品没有关联的制备步骤。</p>
-            <template v-if="additionalPreparation.length">
-              <h3 class="section-heading">其他制备记录</h3>
-              <button v-for="record in additionalPreparation" :key="record.record_id" type="button" class="record-button" @click="chooseRecord(record)"><strong>{{ experimentLabel(record.metric) }}</strong><small><ExperimentText :text="record.conditions" /></small></button>
             </template>
-          </template>
-        </template>
-        <template v-else-if="view === 'runs'">
-          <header class="pane-heading">
-            <h2>{{ activeRun ? runTitle(activeRun) : '实验与曲线' }}</h2>
-            <dl v-if="activeRun" class="facts"><template v-for="[label, value] in experimentMethodFacts(activeRun)" :key="label"><dt>{{ label }}</dt><dd><ExperimentText :text="value" /></dd></template></dl>
-            <div class="button-group"><button v-for="name in runSampleNames(activeRun)" :key="name" type="button" class="small-button" @click="chooseSample(name, true)">{{ name }} 的结果</button></div>
-          </header>
-          <h3 class="section-heading">关联曲线</h3>
-          <button v-for="curve in runCurves(activeRun)" :key="curve.series_set_id" type="button" class="record-button" @click="chooseCanonical(curve, experimentLabel(curve.series_kind))">
-            <strong>{{ curveTitle(curve) }}</strong><small>{{ curvePointCount(curve) ? '已提取 ' + curvePointCount(curve) + ' 个数值点' : '已记录曲线信息，暂无逐点数据' }}</small>
-          </button>
-          <p v-if="!runCurves(activeRun).length" class="empty">这个实验没有关联曲线。</p>
-          <h3 class="section-heading">关联观测</h3>
-          <button v-for="observation in runObservations" :key="observation.observation_id" type="button" class="record-button" @click="chooseCanonical(observation, experimentLabel(observation.observation_type))">
-            <strong>{{ observationNames(observation) }} · {{ experimentLabel(observation.observation_type) }}</strong>
-            <small><ExperimentText :text="observationSummary(observation)" /></small>
-          </button>
-          <p v-if="!runObservations.length" class="empty">这个实验没有关联观测。</p>
-        </template>
-        <template v-else>
-          <header class="pane-heading">
-            <h2>{{ jsonField ? experimentLabel(jsonField) : '完整原始 JSON' }}</h2>
-            <p class="muted">机器提取的原始数据。人工处理记录保存在「人工校对」中。</p>
-            <div class="button-group"><button type="button" class="small-button" :aria-pressed="jsonMode === 'code'" @click="jsonMode = 'code'">JSON 代码</button><button type="button" class="small-button" :aria-pressed="jsonMode === 'tree'" @click="jsonMode = 'tree'">字段树</button></div>
-          </header>
-          <pre v-if="jsonMode === 'code'" class="json-code">{{ JSON.stringify(jsonValue, null, 2) }}</pre>
-          <div v-else class="field-content"><ExperimentStructureFields :name="jsonField || 'root'" :value="jsonValue" /></div>
-        </template>
-      </section>
-
-      <aside ref="detailPane" class="paper-pane inspector" aria-label="记录详情">
-        <template v-if="view === 'json'">
-          <h3>记录信息</h3>
-          <dl class="facts">
-            <dt>记录编号</dt><dd>{{ paper.record_id }}</dd>
-            <template v-if="paper.extraction_metadata?.created_on">
-              <dt>生成日期（UTC）</dt><dd>{{ paper.extraction_metadata.created_on }}</dd>
-            </template>
-            <template v-if="paper.schema_id != null">
-              <dt>格式标识</dt><dd>{{ paper.schema_id }}</dd>
-            </template>
-            <template v-if="paper.schema_version != null">
-              <dt>格式版本</dt><dd>{{ paper.schema_version }}</dd>
-            </template>
-          </dl>
-        </template>
-        <template v-else>
-          <div class="inspector-heading"><h3>记录详情</h3><div class="button-group"><button type="button" class="small-button" :aria-pressed="detailMode === 'source'" @click="detailMode = 'source'">原文出处</button><button type="button" class="small-button" :aria-pressed="detailMode === 'fields'" @click="detailMode = 'fields'">结构字段</button></div></div>
-          <button type="button" class="small-button mobile-return" @click="mainPane?.scrollIntoView({ block: 'start' })">↑ 返回结果</button>
-          <template v-if="inspection.object">
-            <p v-if="inspection.sample" class="muted">{{ inspection.sample }}</p>
-            <h3 class="detail-title"><ExperimentText :text="inspection.heading" /></h3>
-            <p v-if="inspection.record?.result"><strong><ExperimentText :text="recordResult(inspection.record)" /></strong></p>
-            <p v-if="inspection.record?.conditions" class="muted"><ExperimentText :text="inspection.record.conditions" /></p>
-            <p v-if="inspection.record && inspection.record.status !== 'machine'" class="record-status">{{ statusLabels[inspection.record.status] }}</p>
-            <div v-if="canManage" class="button-group">
-              <a-button v-if="inspection.record" type="primary" size="small" @click="openEditor(inspection.record)">修改</a-button>
-              <a-button v-else-if="inspection.object.operation_id" size="small" @click="startNew()">补录记录</a-button>
-            </div>
-            <template v-if="detailMode === 'fields'">
-              <div class="field-content"><ExperimentStructureFields name="record" :value="inspection.object" /><ExperimentStructureFields v-if="inspection.canonicalObject" name="canonical_operation" :value="inspection.canonicalObject" /></div>
-            </template>
-            <template v-else>
-              <div v-if="inspection.sources.length > 1" class="button-group">
-                <button v-for="source in inspection.sources" :key="source.evidence_id" type="button" class="small-button" :aria-pressed="activeSource?.evidence_id === source.evidence_id" @click="sourceId = source.evidence_id">{{ sourceLabel(source) }}</button>
+            <ExperimentStructureFields v-else :value="observationFields(item)" :names="names" />
+            <div v-if="usableLinks(item).length" class="record-actions">
+              <div v-for="record in usableLinks(item)" :key="record.record_id">
+                <button v-if="usableLinks(item).length > 1 && record.evidence_ids.length" type="button" class="text-link" @click="openReviewSource(record)">{{ experimentLabel(record.metric) }}的出处</button>
+                <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改<template v-if="usableLinks(item).length > 1"> {{ experimentLabel(record.metric) }}{{ record.sample ? ' · ' + record.sample : '' }}</template></button>
               </div>
-              <p v-if="inspection.record?.kind === 'measurement' && (!activeSource || sourceHasHighlight === false)" class="empty" role="status">未定位到这条结果的原文出处。请核对数值及所选出处。</p>
-              <section v-if="activeSource" v-show="inspection.record?.kind !== 'measurement' || sourceHasHighlight !== false" class="source-content">
-                <p class="source-location"><strong>{{ sourceLabel(activeSource) }}</strong><span v-if="activeSource.printed_page"> · 期刊第 {{ activeSource.printed_page }} 页</span><small>{{ activeSource.location }}</small></p>
-                <MarkdownPreview :key="(inspection.record?.record_id || '') + ':' + activeSource.evidence_id" :content="activePreview.content" :highlight-text="activePreview.table ? '' : inspection.record?.result || ''" compact @rendered="onSourceRendered" />
-              </section>
-              <p v-else-if="inspection.record?.kind !== 'measurement'" class="empty">这条记录未关联可展示的原文出处，可在结构字段中查看完整内容。</p>
-            </template>
-          </template>
-          <p v-else class="empty">选择一条记录后查看原文和结构字段。</p>
+            </div>
+          </article>
+          <article v-for="record in displayedManualMeasurements" :key="record.record_id" class="data-row">
+            <header>
+              <h3>{{ [record.sample, experimentLabel(record.metric)].filter(Boolean).join(' · ') }}</h3>
+              <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
+            </header>
+            <ExperimentStructureFields :value="{ result: record.result, conditions: record.conditions, method: record.test }" :names="names" />
+            <button v-if="record.evidence_ids.length" type="button" class="text-link" @click="openReviewSource(record)">查看出处</button>
+          </article>
+          <p v-if="!displayedObservations.length && !displayedManualMeasurements.length" class="muted">没有匹配的观测结果。</p>
         </template>
+
+        <template v-else>
+          <section v-for="collection in currentCollections" :key="collection">
+            <h3 v-if="view === 'samples'">{{ collectionTitles[collection] }}</h3>
+            <div v-if="collectionItems(collection).length > 1" class="options" aria-label="选择记录">
+              <button v-for="(item, index) in collectionItems(collection)" :key="index" type="button"
+                :aria-pressed="index === chosenIndex(collection)" @click="chooseItem(collection, index)">{{ recordTitle(collection, item) }}</button>
+            </div>
+            <template v-for="item in selectedItems(collection)" :key="chosenIndex(collection)">
+              <article class="data-row">
+                <header>
+                  <h3>{{ collection === 'document' ? '论文信息' : recordTitle(collection, item) }}</h3>
+                  <button v-if="refsFor(item).length" type="button" class="text-link" @click="openSource(item)">查看出处</button>
+                </header>
+                <ExperimentCurvePreview v-if="collection === 'series_sets'" :key="item.series_set_id" :curve="item" :names="names" />
+                <ExperimentStructureFields :value="readingFields(collection, item)" :names="names" />
+              </article>
+              <template v-if="collection === 'synthesis_routes'">
+                <article v-for="step in item.operations" :key="step.operation_id" class="data-row">
+                  <header>
+                    <h3>{{ step.sequence }}. {{ step.operation_labels?.map(experimentLabel).join('、') || step.label || experimentLabel(step.operation_type) }}</h3>
+                    <button v-if="refsFor(step).length" type="button" class="text-link" @click="openSource(step)">查看出处</button>
+                  </header>
+                  <ExperimentStructureFields :value="stepFields(step)" :names="names" />
+                  <dl v-if="hasCorrection(step)" class="reviewed-values">
+                    <template v-for="record in usableLinks(step)" :key="record.record_id">
+                      <dt>{{ record.sample }}</dt>
+                      <dd>
+                        {{ experimentLabel(record.metric) }}<small v-if="reviewStatus[record.status]">{{ reviewStatus[record.status] }}</small>
+                        <ExperimentStructureFields :value="{ method: record.test, conditions: record.conditions }" :names="names" />
+                      </dd>
+                    </template>
+                  </dl>
+                  <p v-if="hasCorrection(step) && !usableLinks(step).length" class="muted">该步骤的样品记录已排除。</p>
+                  <div v-if="usableLinks(step).length" class="record-actions">
+                    <div v-for="record in usableLinks(step)" :key="record.record_id">
+                      <button type="button" class="text-link" @click="openReviewSource(record)">{{ record.sample }}的出处</button>
+                      <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
+                    </div>
+                  </div>
+                </article>
+              </template>
+            </template>
+          </section>
+
+          <template v-if="view === 'preparation'">
+            <article v-for="record in manualPreparation" :key="record.record_id" class="data-row">
+              <header>
+                <h3>{{ [record.sample, experimentLabel(record.metric)].filter(Boolean).join(' · ') }}</h3>
+                <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
+              </header>
+              <ExperimentStructureFields :value="{ conditions: record.conditions, method: record.test }" :names="names" />
+              <button v-if="record.evidence_ids.length" type="button" class="text-link" @click="openReviewSource(record)">查看出处</button>
+            </article>
+          </template>
+        </template>
+      </main>
+
+      <aside ref="sourcePane" class="paper-source" aria-label="原文摘录">
+        <h2>原文摘录</h2>
+        <button type="button" class="text-link mobile-return" @click="mainPane?.scrollIntoView({ block: 'start' })">返回结果</button>
+        <div v-if="selection.sources.length > 1" class="options" aria-label="选择出处">
+          <button v-for="source in selection.sources" :key="source.evidence_id" type="button"
+            :aria-pressed="source.evidence_id === activeSource?.evidence_id" @click="chooseSource(source.evidence_id)">{{ sourceLabel(source) }}</button>
+        </div>
+        <section v-if="activeSource">
+          <p class="muted">{{ activeSource.page ? 'PDF 第 ' + activeSource.page + ' 页' : '' }}<template v-if="activeSource.printed_page"> · 印刷第 {{ activeSource.printed_page }} 页</template></p>
+          <h3>{{ activeSource.location || activeSource.section || sourceLabel(activeSource) }}</h3>
+          <MarkdownPreview :content="sourcePreview.content" :highlight-text="sourcePreview.table ? '' : selectedRecord?.result || ''"
+            compact @rendered="revealHighlight" />
+        </section>
+        <p v-else class="muted">{{ selection.opened ? '这条记录未关联原文摘录。' : '点击记录的「查看出处」。' }}</p>
       </aside>
     </div>
-    <a-modal :open="editorOpen" title="编辑记录" :width="1000" :footer="null" :mask-closable="false" :closable="!reviewEditor?.saving" :keyboard="!reviewEditor?.saving" destroy-on-close @cancel="closeEditor">
-      <ExperimentReviewWorkspace v-if="editorOpen" ref="reviewEditor" :snapshot="snapshot" :can-manage="canManage" :save-review="saveReview" editor-only @saved="onSaved" @cancel="closeEditor" />
+
+    <a-modal :open="editorOpen" :title="addingRecord ? '新增实验记录' : '修改实验记录'" :width="1000" :footer="null" :mask-closable="false"
+      :closable="!reviewEditor?.saving" :keyboard="!reviewEditor?.saving" destroy-on-close @cancel="closeEditor">
+      <ExperimentReviewWorkspace v-if="editorOpen" ref="reviewEditor" :snapshot="snapshot" :can-manage="canManage"
+        :save-review="saveReview" editor-only @saved="onSaved" @cancel="closeEditor" />
     </a-modal>
   </div>
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref } from 'vue'
+import { message } from 'ant-design-vue'
 import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
-import ExperimentReviewWorkspace from './ExperimentReviewWorkspace.vue'
+import { experimentEvidenceMatches, experimentEvidencePreview, experimentLabel, experimentObservationValues, experimentValue } from '@/utils/experimentPresentation'
 import ExperimentCorrectionQueue from './ExperimentCorrectionQueue.vue'
+import ExperimentCurvePreview from './ExperimentCurvePreview.vue'
+import ExperimentReviewWorkspace from './ExperimentReviewWorkspace.vue'
 import ExperimentStructureFields from './ExperimentStructureFields.vue'
-import ExperimentText from './ExperimentText.vue'
-import {
-  experimentCategory, experimentEvidenceMatches, experimentEvidencePreview, experimentLabel, experimentMethodFacts, experimentObservationValues,
-  experimentStepConditions, experimentUnit, experimentValue
-} from '@/utils/experimentPresentation'
 
 const props = defineProps({
   paper: { type: Object, required: true },
@@ -210,501 +175,321 @@ const props = defineProps({
   saveReview: { type: Function, required: true }
 })
 
-const views = { samples: '样品与结果', runs: '实验与曲线', review: '人工校对', json: '原始 JSON' }
-const statusLabels = { machine: '机器草稿', pending: '待确认', edited: '已修改', confirmed: '已人工确认', excluded: '已排除' }
-const categoryLabels = { measurement: '其他测量', adsorption: '吸附与选择性', breakthrough: '穿透与计算' }
-const view = ref('samples')
-const selectedSample = ref('')
-const sampleMode = ref('results')
-const filter = ref('')
-const selectedRun = ref('')
-const expandedMethod = ref('')
-const jsonField = ref('')
-const jsonMode = ref('code')
-const detailMode = ref('source')
-const sourceId = ref('')
-const sourceHasHighlight = ref(null)
-const selection = ref(null)
-const searchInput = ref('')
+const titles = {
+  document: '论文题录', entities: '物质名录', samples: '材料与样品', preparation: '制备步骤',
+  experiments: '实验与计算', curves: '图与曲线', observations: '观测与结果', claims: '机理解释'
+}
+const viewCollections = {
+  document: ['document'], entities: ['chemical_entities'], samples: ['material_identities', 'sample_batches', 'sample_states'],
+  preparation: ['synthesis_routes'], experiments: ['experiment_runs'], curves: ['series_sets'],
+  observations: ['observations'], claims: ['mechanism_claims']
+}
+const collectionTitles = { material_identities: '材料类别', sample_batches: '样品配方与批次', sample_states: '样品状态' }
+const reviewStatus = { edited: '已修改', confirmed: '已人工确认' }
+const groups = [
+  { title: '论文', views: ['document'] },
+  { title: '材料与制备', views: ['entities', 'samples', 'preparation'] },
+  { title: '实验与结果', views: ['experiments', 'curves', 'observations', 'claims'] }
+]
+const view = ref('document')
+const chosen = ref({})
 const query = ref('')
-const searchSample = ref('')
-const editorOpen = ref(false)
-const reviewEditor = ref(null)
-const notice = ref('')
+const selectedGroup = ref('')
+const reviewOpened = ref(false)
+const selection = ref({ opened: false, sources: [], recordId: '', sourceId: '' })
+const sourcePane = ref(null)
 const mainPane = ref(null)
-const detailPane = ref(null)
+const reviewEditor = ref(null)
+const editorOpen = ref(false)
+const addingRecord = ref(false)
 
 const records = computed(() => props.snapshot.review?.records || [])
-const pendingCorrectionCount = computed(() => (props.snapshot.review?.tasks || []).filter(task => !task.resolution).length)
-const usable = computed(() => records.value.filter(record => ['machine', 'edited', 'confirmed'].includes(record.status)))
-const sampleNames = computed(() => [...new Set([
-  ...props.paper.sample_states.map(sample => sample.reported_name),
-  ...usable.value.map(record => record.sample).filter(Boolean)
-])])
-const activeSampleName = computed(() => sampleNames.value.includes(selectedSample.value) ? selectedSample.value : sampleNames.value[0] || '')
-const activeSample = computed(() => props.paper.sample_states.find(sample => sample.reported_name === activeSampleName.value))
-const sampleRoute = computed(() => props.paper.synthesis_routes.find(route => route.route_id === activeSample.value?.preparation_route_id))
-const sampleMeasurements = computed(() => usable.value.filter(record => record.kind === 'measurement' && record.sample === activeSampleName.value))
-const availableCategories = computed(() => [...new Set(sampleMeasurements.value.map(record => experimentCategory(record.test)))].map(key => ({ key, label: categoryLabels[key] })))
-const activeRun = computed(() => props.paper.experiment_runs.find(run => run.run_id === selectedRun.value) || props.paper.experiment_runs[0])
-const jsonValue = computed(() => jsonField.value ? props.paper[jsonField.value] : props.paper)
-const counts = computed(() => [
-  ['样品', 'sample_states'], ['实验', 'experiment_runs'], ['观测', 'observations'], ['曲线', 'series_sets'], ['证据', 'evidence']
-].map(([label, field]) => ({ label, field, count: props.paper[field].length })))
-const sourceMap = computed(() => new Map((props.snapshot.evidence || []).map(source => [source.evidence_id, {
-  ...source, location: 'Markdown 第 ' + source.line_start + (source.line_end !== source.line_start ? '–' + source.line_end : '') + ' 行'
-}])))
-const canonicalEvidence = computed(() => new Map(props.paper.evidence.map(source => [source.evidence_id, {
+const pendingCount = computed(() => (props.snapshot.review?.tasks || []).filter(task => !task.resolution).length)
+const accepted = new Set(['machine', 'edited', 'confirmed'])
+const links = computed(() => {
+  const grouped = new Map()
+  for (const record of records.value) {
+    if (!record.canonical_id) continue
+    if (!grouped.has(record.canonical_id)) grouped.set(record.canonical_id, [])
+    grouped.get(record.canonical_id).push(record)
+  }
+  return grouped
+})
+const manualMeasurements = computed(() => records.value.filter(record => record.kind === 'measurement' && !record.canonical_id && accepted.has(record.status)))
+const manualPreparation = computed(() => records.value.filter(record => record.kind === 'preparation' && !record.canonical_id && accepted.has(record.status)))
+const navigation = computed(() => groups.map(group => ({
+  ...group,
+  views: group.views.filter(key => (viewCollections[key] || []).some(collection => collectionItems(collection).length) ||
+    key === 'observations' && manualMeasurements.value.length || key === 'preparation' && manualPreparation.value.length)
+})).filter(group => group.views.length))
+const currentCollections = computed(() => (viewCollections[view.value] || []).filter(collection => collectionItems(collection).length))
+const names = computed(() => {
+  const labels = new Map()
+  const identifiers = {
+    chemical_entities: 'entity_id', material_identities: 'material_id', sample_batches: 'sample_batch_id',
+    sample_states: 'sample_state_id', synthesis_routes: 'route_id', experiment_runs: 'run_id',
+    series_sets: 'series_set_id', observations: 'observation_id', mechanism_claims: 'claim_id'
+  }
+  for (const [collection, field] of Object.entries(identifiers)) {
+    for (const item of collectionItems(collection)) {
+      if (item[field]) labels.set(item[field], recordTitle(collection, item))
+    }
+  }
+  return labels
+})
+const canonicalEvidence = computed(() => new Map((props.paper.evidence || []).map(source => [source.evidence_id, {
   ...source, quote: source.quote_raw, page: source.pdf_page
 }])))
-const observationValues = computed(() => props.paper.observations.flatMap(observation => {
-  const ids = observation.sample_state_ids || (observation.sample_state_id ? [observation.sample_state_id] : [])
-  const names = props.paper.sample_states.filter(sample => ids.includes(sample.sample_state_id)).map(sample => sample.reported_name)
-  return experimentObservationValues(observation).map(item => ({ ...item, names }))
-}))
-const measurementGroups = computed(() => {
+const reviewEvidence = computed(() => new Map((props.snapshot.evidence || []).map(source => [source.evidence_id, source])))
+const selectedRecord = computed(() => records.value.find(record => record.record_id === selection.value.recordId))
+const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId) ||
+  selection.value.sources.find(source => /^\s*(?:<table\b|\|)/i.test(source.quote)) || selection.value.sources[0])
+const sourcePreview = computed(() => experimentEvidencePreview(activeSource.value?.quote, selectedRecord.value, activeSource.value?.evidence_id))
+const searchTerms = computed(() => searchable(query.value).trim().split(/\s+/).filter(Boolean))
+const observationGroups = computed(() => {
   const groups = new Map()
-  for (const record of sampleMeasurements.value) {
-    if (filter.value && experimentCategory(record.test) !== filter.value) continue
-    if (!groups.has(record.test)) {
-      const matchingRuns = props.paper.experiment_runs.filter(run =>
-        (run.technique || run.run_type) === record.test &&
-        (!run.sample_state_ids?.length || run.sample_state_ids.includes(activeSample.value?.sample_state_id))
-      )
-      groups.set(record.test, { method: record.test, numeric: [], written: [], runs: matchingRuns })
+  for (const observation of collectionItems('observations')) {
+    const ids = [...new Set([observation.run_id, ...(observation.run_ids || [])].filter(id => names.value.has(id)))]
+    for (const id of ids.length ? ids : ['']) {
+      if (!groups.has(id)) groups.set(id, { id, title: names.value.get(id) || '未关联实验', observations: [] })
+      groups.get(id).observations.push(observation)
     }
-    const group = groups.get(record.test)
-    group[/^\s*(?:[<>≤≥≈~+−-]\s*)?\d/.test(record.result) ? 'numeric' : 'written'].push(record)
   }
   return [...groups.values()]
 })
-const searchResults = computed(() => {
-  const terms = query.value.normalize('NFKC').toLowerCase().trim().split(/\s+/).filter(Boolean)
-  return usable.value.filter(record => record.kind === 'measurement' && (!searchSample.value || searchSample.value === record.sample) &&
-    terms.every(term => [record.sample, metricTitle(record), record.metric, record.result, record.test, record.conditions].join(' ').normalize('NFKC').toLowerCase().includes(term)))
-})
-const runObservations = computed(() => props.paper.observations.filter(observation =>
-  observation.run_id === activeRun.value?.run_id || observation.run_ids?.includes(activeRun.value?.run_id)
-))
-const preparationSteps = computed(() => (sampleRoute.value?.operations || [])
-  .map(operation => ({ operation, record: stepRecord(operation) }))
-  .filter(({ record }) => !record || (record.sample === activeSampleName.value && record.kind === 'preparation' &&
-    ['machine', 'edited', 'confirmed'].includes(record.status))))
-const additionalPreparation = computed(() => {
-  const linked = new Set((sampleRoute.value?.operations || []).map(operation => stepRecord(operation)?.record_id))
-  return usable.value.filter(record => record.kind === 'preparation' && record.sample === activeSampleName.value && !linked.has(record.record_id))
-})
-const inspection = computed(() => {
-  if (selection.value?.recordId) {
-    const record = records.value.find(item => item.record_id === selection.value.recordId)
-    if (record) return { ...recordInspection(record), canonicalObject: selection.value.canonicalObject }
-  }
-  if (selection.value) return selection.value
-  if (view.value === 'samples') {
-    if (query.value) return searchResults.value[0] ? recordInspection(searchResults.value[0]) : { sources: [] }
-    if (sampleMode.value === 'preparation') {
-      if (preparationSteps.value[0]) return stepInspection(preparationSteps.value[0].operation)
-      if (additionalPreparation.value[0]) return recordInspection(additionalPreparation.value[0])
-      return activeSample.value ? canonicalInspection(activeSample.value, '样品信息') : { sources: [] }
-    }
-    const record = measurementGroups.value.flatMap(group => group.numeric)[0]
-    if (record) return recordInspection(record)
-    return activeSample.value ? canonicalInspection(activeSample.value, '样品信息') : { sources: [] }
-  }
-  if (view.value === 'runs' && activeRun.value) return canonicalInspection(activeRun.value, runTitle(activeRun.value))
-  return { sources: [] }
-})
-const activeSource = computed(() => inspection.value.sources.find(source => source.evidence_id === sourceId.value) ||
-  preferredSource(inspection.value.sources))
-const activePreview = computed(() => experimentEvidencePreview(
-  activeSource.value?.quote, inspection.value.record, activeSource.value?.evidence_id
-))
-
-watch([() => activePreview.value.content, () => activeSource.value?.evidence_id, () => inspection.value.record?.record_id], () => {
-  sourceHasHighlight.value = null
-})
-
-/** 默认出处和结果行页码共同使用可定位的原表。 */
-function preferredSource(sources) {
-  return sources.find(source => /^\s*(?:<table\b|\|)/i.test(source.quote)) || sources[0]
-}
-
-/** 测量记录只展示包含当前结果的片段，保留原记录的完整关联。 */
-function recordSources(record) {
-  const sources = record.evidence_ids.map(id => sourceMap.value.get(id)).filter(Boolean)
-  return record.kind === 'measurement'
-    ? sources.filter(source => experimentEvidenceMatches(source.quote, record, source.evidence_id)) : sources
-}
-
-/** 根据当前预览的实际高亮反馈定位状态。 */
-function onSourceRendered(content) {
-  if (content !== activePreview.value.content) return
-  sourceHasHighlight.value = Boolean(detailPane.value?.querySelector('.source-content mark'))
-  revealSourceResult()
-}
-
-/** 宽屏滚动详情面板，窄屏沿实际外层容器显示高亮。 */
-function revealSourceResult() {
-  if (detailMode.value !== 'source') return
-  const pane = detailPane.value
-  const mark = pane?.querySelector('.source-content mark')
-  if (!mark) return
-  if (window.matchMedia('(max-width: 760px)').matches) {
-    mark.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    return
-  }
-  const paneRect = pane.getBoundingClientRect()
-  const markRect = mark.getBoundingClientRect()
-  if (markRect.top < paneRect.top || markRect.bottom > paneRect.bottom) {
-    pane.scrollTop += markRect.top - paneRect.top - pane.clientHeight / 2
-  }
-  if (markRect.left < paneRect.left || markRect.right > paneRect.right) {
-    pane.scrollLeft += markRect.left - paneRect.left - pane.clientWidth / 2
-  }
-}
-
-/** 按原机器位置关联记录，人工改名或改归属不改变身份。 */
-function stepRecord(operation) {
-  const cardIndex = props.snapshot.cards.findIndex(card => card.sample?.raw_text === activeSampleName.value)
-  const entries = props.snapshot.cards[cardIndex]?.preparation_steps || []
-  const matches = entries.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.operation?.raw_text === operation.operation_type)
-  if (matches.length !== 1) return null
-  return records.value.find(record => record.record_id === 'preparation-' + cardIndex + '-' + matches[0].index)
-}
-
-/** 审核结果和机器原稿分别读取，选择后始终跟随服务端的新值。 */
-function recordInspection(record) {
-  return { recordId: record.record_id, object: record, record, sample: record.sample,
-    heading: metricTitle(record), sources: recordSources(record) }
-}
-
-/** 规范记录的出处只使用同一份规范 JSON 中的证据。 */
-function canonicalInspection(object, heading) {
-  return { object, heading, sample: view.value === 'samples' ? activeSampleName.value : '',
-    sources: (object.evidence_ids || []).map(id => canonicalEvidence.value.get(id)).filter(Boolean) }
-}
-
-/** 制备详情同时保留人工记录与规范步骤。 */
-function stepInspection(operation) {
-  const record = stepRecord(operation)
-  return record ? { ...recordInspection(record), canonicalObject: operation } : canonicalInspection(operation, experimentLabel(operation.operation_type))
-}
-
-/** 同页选择只更新详情，不切换导航。 */
-function select(detail) {
-  selection.value = detail
-  sourceId.value = ''
-  detailMode.value = 'source'
-  nextTick(() => {
-    if (!detailPane.value) return
-    detailPane.value.scrollTop = 0
-    if (window.matchMedia('(max-width: 760px)').matches) detailPane.value.scrollIntoView({ block: 'start' })
-    revealSourceResult()
+const activeGroup = computed(() => observationGroups.value.find(group => group.id === selectedGroup.value) || observationGroups.value[0])
+const displayedObservations = computed(() => {
+  if (!searchTerms.value.length) return activeGroup.value?.observations || []
+  return collectionItems('observations').filter(item => {
+    const values = hasCorrection(item) ? [] : experimentObservationValues(item)
+    return matches([
+      observationTitle(item), names.value.get(item.run_id), item.condition_context,
+      ...values.flatMap(({ metric, value }) => [experimentLabel(metric), experimentValue(value)]),
+      ...usableLinks(item).flatMap(record => [record.sample, experimentLabel(record.metric), record.result, record.conditions])
+    ])
   })
+})
+const displayedManualMeasurements = computed(() => manualMeasurements.value.filter(record =>
+  matches([record.sample, experimentLabel(record.metric), record.result, record.conditions, record.test])))
+
+if (!collectionItems('document').length) view.value = navigation.value[0]?.views[0] || 'review'
+reviewOpened.value = view.value === 'review'
+
+function collectionItems(collection) {
+  return collection === 'document' ? (props.paper.document ? [props.paper.document] : []) : props.paper[collection] || []
 }
 
-/** 清理跨目录的选择，保持当前样品与视图一致。 */
-function resetSelection() {
-  selection.value = null
-  sourceId.value = ''
-  detailMode.value = 'source'
+function recordTitle(collection, item) {
+  if (collection === 'experiment_runs') {
+    const name = experimentLabel(item.model_name || item.technique || item.run_type || item.method)
+    return [name, item.temperature == null ? '' : experimentValue(item.temperature)].filter(Boolean).join(' · ')
+  }
+  if (collection === 'series_sets') return [experimentLabel(item.series_kind), item.source?.figure].filter(Boolean).join(' · ')
+  if (collection === 'observations') return experimentLabel(item.metric_id || item.observation_type)
+  if (collection === 'mechanism_claims') return experimentLabel(item.claim_type) || '作者解释'
+  return item.reported_name || item.reported_family_name || item.canonical_name || item.route_name || experimentLabel(collection)
 }
 
-/** 页面级切换清除搜索上下文。 */
+function observationTitle(item) {
+  const ids = [item.sample_state_id, ...(item.sample_state_ids || []), item.entity_id]
+  const label = recordTitle('observations', item)
+  return [...new Set([...ids.map(id => names.value.get(id)).filter(Boolean), label])].join(' · ')
+}
+
+function observationFields(item) {
+  const { metric_id, ...fields } = item
+  return fields
+}
+
+function readingFields(collection, item) {
+  if (collection === 'document') {
+    const { pdf_page_to_printed_page, ...fields } = item
+    return fields
+  }
+  if (collection === 'synthesis_routes') {
+    const { operations, ...fields } = item
+    return fields
+  }
+  if (collection === 'series_sets') {
+    return { ...item, series_members: (item.series_members || []).map(({ data_points, ...member }) => member) }
+  }
+  if (collection === 'chemical_entities' && item.display_formula === item.formula_ascii) {
+    const { formula_ascii, ...fields } = item
+    return fields
+  }
+  return item
+}
+
+function stepFields(item) {
+  if (!hasCorrection(item)) return item
+  const { conditions, ...fields } = item
+  return fields
+}
+
+function searchable(text) {
+  return String(text ?? '').normalize('NFKC').toLowerCase()
+}
+
+function matches(parts) {
+  const text = searchable(parts.filter(Boolean).join(' '))
+  return searchTerms.value.every(term => text.includes(term))
+}
+
+function chosenIndex(collection) {
+  return chosen.value[collection] || 0
+}
+
+function selectedItems(collection) {
+  const item = collectionItems(collection)[chosenIndex(collection)]
+  return item ? [item] : []
+}
+
+function hasCorrection(item) {
+  return (links.value.get(item.observation_id || item.operation_id) || []).some(record => ['edited', 'confirmed', 'excluded'].includes(record.status))
+}
+
+function usableLinks(item) {
+  return (links.value.get(item.observation_id || item.operation_id) || []).filter(record => accepted.has(record.status))
+}
+
+function refsFor(item) {
+  const nested = [...(Array.isArray(item.results) ? item.results : []), ...(item.series_members || []).flatMap(member => member.data_points || [])]
+  return [...new Set([...(item.evidence_ids || []), ...nested.flatMap(member => member?.evidence_ids || [])])]
+    .map(id => canonicalEvidence.value.get(id)).filter(Boolean)
+}
+
+function sourceLabel(source) {
+  if (source.location && !/^Markdown/i.test(source.location)) return source.location
+  return source.page ? 'PDF 第 ' + source.page + ' 页' : source.section || '原文'
+}
+
 function changeView(key) {
   view.value = key
-  query.value = ''
-  resetSelection()
+  if (key === 'review') reviewOpened.value = true
+  selection.value = { opened: false, sources: [], recordId: '', sourceId: '' }
+  if (mainPane.value) mainPane.value.scrollTop = 0
 }
 
-/** 选择样品时保留正在阅读的结果或制备模式。 */
-function chooseSample(name, navigate = false) {
-  selectedSample.value = name
-  if (navigate) {
-    view.value = 'samples'
-    sampleMode.value = 'results'
-    query.value = ''
+function chooseItem(collection, index) {
+  chosen.value[collection] = index
+  openSource(collectionItems(collection)[index], false)
+}
+
+function chooseGroup(id) {
+  selectedGroup.value = id
+  selection.value = { opened: false, sources: [], recordId: '', sourceId: '' }
+}
+
+function openSource(item, reveal = true) {
+  selection.value = { opened: true, sources: refsFor(item), recordId: '', sourceId: '' }
+  positionSource(reveal)
+}
+
+/** 单条测量的出处可以使用服务器核对过的表格位置。 */
+function openObservationSource(item) {
+  const [record, second] = usableLinks(item).filter(record => record.evidence_ids.length)
+  if (record && (!second || !refsFor(item).length)) openReviewSource(record)
+  else openSource(item)
+}
+
+function openReviewSource(record) {
+  const sources = record.evidence_ids.map(id => reviewEvidence.value.get(id)).filter(Boolean)
+  const located = record.kind === 'measurement'
+    ? sources.filter(source => experimentEvidenceMatches(source.quote, record, source.evidence_id)) : []
+  selection.value = { opened: true, sources: located.length ? located : sources, recordId: record.record_id, sourceId: '' }
+  positionSource(true)
+}
+
+function chooseSource(id) {
+  selection.value.sourceId = id
+  positionSource(false)
+}
+
+function positionSource(reveal) {
+  if (sourcePane.value) sourcePane.value.scrollTop = 0
+  if (reveal && window.matchMedia('(max-width: 760px)').matches) {
+    nextTick(() => sourcePane.value?.scrollIntoView({ block: 'nearest' }))
   }
-  filter.value = ''
-  expandedMethod.value = ''
-  resetSelection()
 }
 
-/** 样品内的制备和测量保持同一页签。 */
-function chooseSampleMode(mode) {
-  sampleMode.value = mode
-  resetSelection()
+/** 原文高亮只滚动右栏，桌面上继续保留当前阅读位置。 */
+function revealHighlight(content) {
+  if (content !== sourcePreview.value.content) return
+  const pane = sourcePane.value
+  const mark = pane?.querySelector('mark')
+  if (!mark || window.matchMedia('(max-width: 760px)').matches) return
+  const markRect = mark.getBoundingClientRect()
+  const paneRect = pane.getBoundingClientRect()
+  if (markRect.top < paneRect.top || markRect.bottom > paneRect.bottom) {
+    pane.scrollTop += markRect.top - paneRect.top - pane.clientHeight / 3
+  }
 }
 
-/** 结果分类改变后废弃不在列表中的详情。 */
-function chooseFilter(key) {
-  filter.value = key
-  expandedMethod.value = ''
-  resetSelection()
-}
-
-/** 就地展开测试条件。 */
-function toggleMethod(method) {
-  expandedMethod.value = expandedMethod.value === method ? '' : method
-}
-
-/** 从审核记录读取可编辑的当前结果。 */
-function chooseRecord(record) {
-  select(recordInspection(record))
-}
-
-/** 在当前样品内查看制备详情。 */
-function chooseStep(operation) {
-  select(stepInspection(operation))
-}
-
-/** 选择结构化记录时保留全量对象。 */
-function chooseCanonical(object, heading) {
-  select(canonicalInspection(object, heading))
-}
-
-/** 实验目录切换后默认查看该次实验。 */
-function chooseRun(run) {
-  selectedRun.value = run.run_id
-  resetSelection()
-}
-
-/** 数量入口定位完整 JSON 字段。 */
-function showJson(field) {
-  changeView('json')
-  jsonField.value = field
-}
-
-/** 搜索当前服务端可用的实验记录。 */
-function search() {
-  view.value = 'samples'
-  query.value = searchInput.value.trim()
-  searchSample.value = ''
-  resetSelection()
-}
-
-/** 清除搜索后回到当前样品。 */
-function clearSearch() {
-  query.value = ''
-  searchInput.value = ''
-  resetSelection()
-}
-
-/** 搜索范围改变时重置右侧详情。 */
-function chooseSearchSample(name) {
-  searchSample.value = name
-  resetSelection()
-}
-
-/** 弹窗复用既有审核表单和真实保存回调。 */
 async function openEditor(record = null) {
   if (!props.canManage) return
+  addingRecord.value = !record?.record_id
   editorOpen.value = true
   await nextTick()
   reviewEditor.value?.editRecord(record)
 }
 
-/** 补录默认绑定用户正在阅读的样品。 */
-function startNew() {
-  openEditor({ sample: view.value === 'samples' ? activeSampleName.value : '', kind: 'measurement' })
-}
-
-/** 保存期间保留表单，避免截断提交结果。 */
 function closeEditor() {
   if (!reviewEditor.value?.saving) editorOpen.value = false
 }
 
-/** 保存反馈来自服务器，待确认内容留在核对页可继续处理。 */
 function onSaved(record) {
   editorOpen.value = false
-  notice.value = statusLabels[record.status] + '，重新打开文件后仍可查看。'
-  if (record.status === 'pending') {
-    changeView('review')
-  }
-  select(recordInspection(record))
-}
-
-/** 样品概览只使用已报告的批次因素。 */
-function sampleNote(name) {
-  const sample = props.paper.sample_states.find(item => item.reported_name === name)
-  const factors = props.paper.sample_batches.find(item => item.sample_batch_id === sample?.sample_batch_id)?.factor_assignments || {}
-  return Object.entries(factors).filter(([, value]) => value != null)
-    .map(([key, value]) => experimentLabel(key) + ' ' + experimentValue(value)).join(' · ')
-}
-
-/** 指标单位随标签显示，结果保留原始取值限定词。 */
-function metricTitle(record) {
-  return experimentUnit(experimentLabel(record.metric)) + (record.metric.endsWith('_percent') ? '（%）' : '')
-}
-
-/** 原始取值缺单位时，仅补充同样品同指标同取值明确记录的唯一单位。 */
-function recordResult(record) {
-  if (!/^[\d\s.eE+−<>≤≥≈~–-]+$/.test(record.result)) return experimentUnit(record.result)
-  const units = observationValues.value.filter(item => item.names.includes(record.sample) &&
-    experimentLabel(item.metric) === experimentLabel(record.metric) && typeof item.value === 'object' &&
-    [item.value.raw_text, String(item.value.value)].includes(record.result)
-  ).map(item => item.value.unit_canonical || item.value.unit_raw || item.value.unit).filter(Boolean)
-  const unique = [...new Set(units)]
-  const unit = unique.length === 1 ? experimentUnit(unique[0]) : ''
-  return record.result + (unit && !record.result.includes(unit) ? ' ' + unit : '')
-}
-
-/** 当前记录的页码来自它关联的证据。 */
-function recordPage(record) {
-  const source = preferredSource(recordSources(record))
-  if (!source && record.kind === 'measurement') return '未定位出处'
-  return source?.page ? 'PDF ' + source.page + ' 页' : '查看出处'
-}
-
-/** 实验名称优先显示实际测试技术。 */
-function runTitle(run) {
-  return experimentLabel(run.technique || run.abbreviation || run.run_type)
-}
-
-/** 实验目录展示可区分条件的摘要。 */
-function runNote(run) {
-  return [
-    run.temperature && experimentValue(run.temperature),
-    run.feed?.map(item => chemicalName(item.entity_id) + ' ' + (item.reported_ratio_part ?? item.mole_fraction ?? '')).join(' / '),
-    runSampleNames(run).join('、')
-  ].filter(Boolean).join(' · ')
-}
-
-/** 实验只列出明确引用的样品。 */
-function runSampleNames(run) {
-  const ids = run?.sample_state_ids || (run?.sample_state_id ? [run.sample_state_id] : [])
-  return props.paper.sample_states.filter(sample => ids.includes(sample.sample_state_id)).map(sample => sample.reported_name)
-}
-
-/** 关联曲线只沿实验登记中的编号读取。 */
-function runCurves(run) {
-  return (run?.series_set_ids || []).map(id => props.paper.series_sets.find(curve => curve.series_set_id === id)).filter(Boolean)
-}
-
-/** 曲线名称带上原图编号。 */
-function curveTitle(curve) {
-  return [experimentLabel(curve.series_kind), curve.source?.figure].filter(Boolean).join(' · ')
-}
-
-/** 统计曲线成员实际记录的逐点坐标。 */
-function curvePointCount(curve) {
-  return (curve.series_members || []).reduce((sum, member) => sum + (Array.isArray(member.data_points) ? member.data_points.length : 0), 0)
-}
-
-/** 观测归属只沿显式样品编号读取。 */
-function observationNames(observation) {
-  const ids = observation.sample_state_ids || (observation.sample_state_id ? [observation.sample_state_id] : [])
-  return props.paper.sample_states.filter(sample => ids.includes(sample.sample_state_id)).map(sample => sample.reported_name).join('、') || '未绑定单一样品'
-}
-
-/** 不同观测变体使用相同的完整结果读取规则。 */
-function observationSummary(observation) {
-  const values = experimentObservationValues(observation)
-  return values.length ? values.map(item => experimentLabel(item.metric) + ' ' + experimentValue(item.value)).join(' · ') :
-    '在结构字段中查看这条观测的完整内容。'
-}
-
-/** 化学物质展示名称来自规范登记。 */
-function chemicalName(id) {
-  const chemical = props.paper.chemical_entities.find(item => item.entity_id === id)
-  return chemical?.reported_name || id
-}
-
-/** 用料比例读取当前样品批次，避免套用其他样品。 */
-function reagentText(operation) {
-  return (operation.reagent_uses || []).map(usage => {
-    const ratio = usage.ratio?.per_sample_values?.[activeSample.value?.sample_batch_id] ?? usage.ratio?.value
-    return [
-      chemicalName(usage.entity_id),
-      usage.amount != null && experimentValue(usage.amount),
-      usage.concentration != null && experimentValue(usage.concentration),
-      ratio != null && '用量比 ' + experimentValue(ratio)
-    ].filter(Boolean).join(' ')
-  }).join(' · ')
-}
-
-/** 出处切换按钮清楚区分原表与正文。 */
-function sourceLabel(source) {
-  const kind = /^\s*<table\b/i.test(source.quote) ? '原表' : source.extraction_origin === 'figure' ? '图表说明' : '原文'
-  return kind + (source.page ? ' · PDF 第 ' + source.page + ' 页' : '')
+  message.success(record.status === 'pending' ? '已保存到人工校对。' : record.status === 'excluded' ? '已排除该记录。' : '实验记录已保存。')
+  if (record.status === 'pending') changeView('review')
+  else if (selection.value.recordId === record.record_id) openReviewSource(record)
 }
 </script>
 
 <style scoped lang="less">
-.canonical-workspace { display: flex; flex: 1; flex-direction: column; min-height: 0; color: var(--color-text); }
-.paper-counts, .paper-nav, .paper-search, .button-group, .inspector-heading, .group-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.paper-counts { gap: 0; padding: 4px 0 12px; }
-.paper-counts button { padding: 0 14px; border: 0; border-right: 1px solid var(--gray-150); background: transparent; color: var(--color-text-secondary); cursor: pointer; }
-.paper-counts button:first-child { padding-left: 0; }
-.paper-counts button:last-child { border-right: 0; }
-.paper-counts strong { margin-right: 4px; color: var(--color-text); font-size: 18px; }
-.paper-nav { flex-wrap: nowrap; flex-shrink: 0; gap: 18px; overflow-x: auto; border-block: 1px solid var(--gray-150); }
-.paper-nav button { padding: 10px 0; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--color-text-secondary); white-space: nowrap; cursor: pointer; }
-.paper-nav button[aria-pressed='true'] { border-bottom-color: var(--main-color); color: var(--main-color); font-weight: 600; }
-.paper-search { flex-shrink: 0; padding: 10px 0; }
-.paper-search .ant-input-affix-wrapper { flex: 1; max-width: 540px; min-width: 160px; }
-.notice { margin: 0 0 8px; color: var(--main-color); }
-.paper-columns { display: grid; flex: 1; min-height: 0; gap: 12px; grid-template-columns: minmax(146px, .75fr) minmax(0, 2.6fr) minmax(250px, 1.5fr); }
-.paper-pane { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--gray-150); border-radius: 8px; background: var(--gray-0); overflow-wrap: anywhere; }
-.paper-pane h2, .paper-pane h3, .paper-pane p { margin: 0; }
-.paper-pane h2 { font-size: 22px; }
-.paper-pane h3 { font-size: 14px; }
-.directory { display: flex; flex-direction: column; padding: 10px; gap: 4px; }
-.directory h3 { padding: 2px 4px 10px; }
-.directory > button { padding: 8px; border: 1px solid transparent; border-radius: 5px; background: transparent; text-align: left; color: var(--color-text); cursor: pointer; }
-.directory > button[aria-pressed='true'] { background: var(--main-50); border-color: var(--main-color); }
-small { display: block; margin-top: 3px; color: var(--color-text-secondary); font-size: 12px; font-weight: 400; }
-.count { float: right; margin-left: 8px; color: var(--color-text-secondary); font-size: 12px; }
-.pane-heading { padding: 14px; border-bottom: 1px solid var(--gray-150); }
-.pane-heading .muted { margin-top: 3px; }
-.pane-heading > .ant-btn { margin-top: 10px; }
-.button-group { margin-top: 10px; gap: 6px; }
-.small-button { padding: 4px 7px; border: 1px solid var(--gray-150); border-radius: 5px; background: var(--gray-0); color: var(--color-text-secondary); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
-.small-button[aria-pressed='true'] { border-color: var(--main-color); background: var(--main-50); color: var(--main-color); }
-button:focus-visible, summary:focus-visible { outline: 2px solid var(--main-color); outline-offset: 2px; }
-.directory > button:hover, .small-button:hover, .record-button:hover, .step-row:hover, .result-row:hover { background: var(--gray-25); }
-.result-head, .result-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.1fr) minmax(62px, .55fr); gap: 10px; align-items: center; padding: 9px 12px; }
-.result-head { color: var(--color-text-secondary); font-size: 12px; }
-.result-row { width: 100%; border: 0; border-bottom: 1px solid var(--gray-150); background: transparent; color: var(--color-text); font: inherit; text-align: left; cursor: pointer; }
-.result-row[aria-pressed='true'], .step-row[aria-pressed='true'] { background: var(--main-50); box-shadow: inset 3px 0 var(--main-color); }
-.group-heading { justify-content: space-between; padding: 7px 12px; background: var(--gray-25); border-block: 1px solid var(--gray-150); color: var(--main-color); }
-.group-heading strong { font-size: 12px; }
-.method-details { padding: 10px 12px; border-bottom: 1px solid var(--gray-150); }
-.method-details > section + section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--gray-150); }
-.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 10px; margin: 10px 0 0; font-size: 12px; }
-.facts dt, .muted { color: var(--color-text-secondary); }
-.facts dd { margin: 0; }
-.written-results summary { padding: 8px 12px; border-bottom: 1px solid var(--gray-150); color: var(--color-text-secondary); cursor: pointer; }
-.step-row { display: flex; gap: 10px; width: 100%; padding: 12px; border: 0; border-bottom: 1px solid var(--gray-150); background: transparent; color: var(--color-text); font: inherit; text-align: left; cursor: pointer; }
-.step-number { flex-shrink: 0; color: var(--main-color); font-weight: 600; }
-.record-button { display: block; width: 100%; padding: 12px; border: 0; border-bottom: 1px solid var(--gray-150); background: transparent; color: var(--color-text); text-align: left; cursor: pointer; }
-.section-heading { padding: 12px; border-bottom: 1px solid var(--gray-150); }
-.empty { padding: 16px 12px; color: var(--color-text-secondary); }
-.inspector { padding: 12px; }
-.inspector-heading { justify-content: space-between; padding-bottom: 12px; border-bottom: 1px solid var(--gray-150); }
-.inspector-heading .button-group { margin-top: 0; }
-.detail-title { margin-top: 10px !important; margin-bottom: 6px !important; }
-.record-status { margin-top: 6px !important; color: var(--main-color); font-size: 12px; }
-.source-content { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--gray-150); }
-.source-location { margin-bottom: 8px !important; font-size: 12px; }
-.source-content :deep(mark), .source-content :deep(.markdown-text-highlight) { color: inherit; background: var(--color-warning-100); }
-.source-content :deep(table) { font-size: 12px; }
-.field-content { padding: 10px; }
-.json-code { margin: 0; padding: 14px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--color-text); font-size: 12px; }
+.paper-workspace { display: grid; grid-template-columns: 150px minmax(0, 1fr); flex: 1; min-height: 0; border: 1px solid var(--gray-150); }
+.paper-sidebar { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--gray-150); }
+.paper-sidebar nav { flex: 1; overflow: auto; padding: 7px 0; }
+.paper-sidebar nav h2 { margin: 12px 12px 3px; color: var(--color-text-secondary); font-size: 12px; font-weight: 400; }
+.paper-sidebar nav button { display: block; width: 100%; padding: 7px 12px; border: 0; border-left: 2px solid transparent; background: transparent; color: var(--color-text); text-align: left; cursor: pointer; }
+.paper-sidebar nav button:hover, .options button:hover { background: var(--gray-50); }
+.paper-sidebar nav button[aria-current='page'] { border-left-color: var(--main-color); background: var(--main-50); color: var(--main-color); font-weight: 600; }
+.paper-sidebar nav .review-nav { margin-top: 10px; border-top: 1px solid var(--gray-150); padding-block: 11px; }
+.sidebar-actions { padding: 10px; border-top: 1px solid var(--gray-150); }
+.paper-content { display: grid; grid-template-columns: minmax(0, 1fr) minmax(235px, 31%); min-height: 0; min-width: 0; }
+.paper-main, .paper-source { min-height: 0; min-width: 0; overflow: auto; padding: 15px; overflow-wrap: anywhere; }
+.paper-source { border-left: 1px solid var(--gray-150); background: var(--gray-50); }
+h2 { margin: 0 0 12px; font-size: 17px; }
+h3 { margin: 0; font-size: 14px; }
+.paper-source h2 { padding-bottom: 8px; border-bottom: 1px solid var(--gray-150); font-size: 14px; }
+.paper-source h3 { margin-bottom: 6px; }
+.paper-source :deep(table) { font-size: 12px; }
+.paper-source :deep(.markdown-preview) { overflow-x: auto; }
+.data-row { margin: 8px 0 14px; border-top: 1px solid var(--gray-150); }
+.data-row > header { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 9px 0; }
+.data-row > header button { flex: none; }
+.options { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 12px; }
+.options button { max-width: 100%; padding: 3px 7px; border: 1px solid var(--gray-150); border-radius: 3px; background: var(--gray-0); color: var(--color-text); font-size: 12px; cursor: pointer; }
+.options button[aria-pressed='true'] { color: var(--main-color); background: var(--main-50); border-color: var(--main-color); }
+.text-link { padding: 0; border: 0; background: transparent; color: var(--main-color); text-align: left; cursor: pointer; }
+.record-actions { display: flex; flex-direction: column; gap: 3px; padding-block: 7px; }
+.record-actions > div { display: flex; gap: 12px; }
+.result-search { margin-bottom: 9px; }
+.muted { color: var(--color-text-secondary); font-size: 12px; }
+summary { cursor: pointer; color: var(--main-color); }
+.reviewed-values { display: grid; grid-template-columns: minmax(90px, 145px) minmax(0, 1fr); margin: 0 0 8px; }
+.reviewed-values dt, .reviewed-values dd { margin: 0; padding-block: 5px; border-bottom: 1px solid var(--gray-150); }
+.reviewed-values small { display: block; color: var(--color-text-secondary); }
 .mobile-return { display: none; }
-@media (max-width: 1100px) {
-  .paper-columns { grid-template-columns: minmax(130px, .65fr) minmax(0, 1.7fr) minmax(235px, 1.2fr); gap: 8px; }
-}
-@media (max-width: 900px) {
-  .paper-columns { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .directory { grid-column: 1 / -1; max-height: 150px; }
-}
 @media (max-width: 760px) {
-  .canonical-workspace { overflow: auto; }
-  .paper-columns { display: flex; flex: initial; flex-direction: column; }
-  .paper-pane { overflow: visible; }
-  .directory { overflow: auto; }
-  .mobile-return { display: inline-block; margin-top: 10px; }
-  .result-head, .result-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 62px; gap: 6px; }
+  .paper-workspace { display: flex; flex-direction: column; overflow: auto; }
+  .paper-sidebar nav { display: flex; gap: 4px; }
+  .paper-sidebar nav section { display: contents; }
+  .paper-sidebar nav h2 { display: none; }
+  .paper-sidebar nav button { flex: none; width: auto; }
+  .paper-sidebar nav .review-nav { margin: 0; border-top: 0; padding-block: 7px; }
+  .paper-content { display: block; }
+  .paper-main, .paper-source { overflow: visible; padding: 12px; }
+  .paper-source { border-top: 1px solid var(--gray-150); border-left: 0; }
+  .mobile-return { display: block; margin-bottom: 6px; }
 }
 </style>

@@ -11,34 +11,66 @@ from yuxi.knowledge.adsorption_review import Measurement
 from yuxi.knowledge.structure_tables import CellPosition
 
 _ESTIMATE = re.compile(r"推算|估算|估计|可求出|\bestimat(?:e|ed|ion)\b|\bderived\b", re.I)
+_MEASURED = re.compile(r"测量|测定|实测|测得|\bmeasur(?:ed|ement)\b", re.I)
+_FIT = re.compile(r"拟合|\bfit(?:ted)?\b", re.I)
+_CITED = re.compile(r"文献|引用|\bcited\b|\bliterature\b|\breference\b", re.I)
 
 type MemberPosition = tuple[str, int]
 type GroundedMember = tuple[dict, list[Measurement]]
+type TableScope = tuple[str | None, str | None, dict, str]
 
 
 def discard_wrong_table_scopes(
-    record: dict, measurements: dict[str, list[Measurement]], resolved_cells: dict[tuple[str, str, CellPosition], str | None],
+    record: dict, measurements: dict[str, list[Measurement]],
+    resolved_cells: dict[tuple[str, str, CellPosition], TableScope | None],
 ) -> None:
-    """按程序已确认的单元格归属移除冲突值，保留同组中有独立出处的结果。"""
+    """让逐行投影拥有映射位置，保留一致的拟合用途和独立文字结果。"""
+    compiled = {}
+    for item in record["observations"]:
+        if item["observation_id"].startswith("obs:table:"):
+            for member, proof in grounded_observation_members(item, measurements[item["observation_id"]]):
+                for ref, position in proof[0][2].items():
+                    compiled[item["run_id"], ref, position] = (item["observation_id"], member)
+
+    fit_roles, aliases = defaultdict(list), {}
     kept = []
     for item in record["observations"]:
         observation_id = item["observation_id"]
+        if observation_id.startswith("obs:table:"):
+            kept.append(item)
+            continue
         members = grounded_observation_members(item, measurements[observation_id])
-        remaining = []
+        remaining, destinations = [], []
         for member, proof in members:
-            sample_id = item.get("sample_state_id")
-            if not any(
-                resolved_cells.get((item["run_id"], ref, position), sample_id) != sample_id
-                for ref, position in proof[0][2].items()
-            ):
+            positions = [(item["run_id"], ref, position) for ref, position in proof[0][2].items()]
+            if not any(position in resolved_cells for position in positions):
                 remaining.append((member, proof))
-            elif len(proof) == 2:
+                continue
+            for position in positions:
+                scope = resolved_cells.get(position)
+                if not scope or position not in compiled:
+                    continue
+                sample_id, entity_id, conditions, metric = scope
+                destination, primary = compiled[position]
+                if (
+                    item.get("sample_state_id") != sample_id
+                    or (member.get("entity_id") or item.get("entity_id")) != entity_id
+                    or _parameter_name(member["metric_id"]) != _parameter_name(metric)
+                    or _conditions_key(item["conditions"]) != _conditions_key(conditions)
+                    or _parameter_key(member["value"]) != _parameter_key(primary["value"])
+                ):
+                    continue
+                destinations.append(destination)
+                if "fit_result" in member:
+                    fit_roles[position].append((member["fit_result"], member["source_cell"]))
+            if len(proof) == 2:
                 text = {key: value for key, value in member.items()
                         if key not in {"value", "sign_convention", "source_cell", "fit_result"}}
                 text["evidence_ids"] = proof[1][3]
                 remaining.append((text, proof[1:]))
         if not remaining:
             del measurements[observation_id]
+            aliases[observation_id] = destinations
             continue
         if remaining != members:
             prior_refs = {ref for member, _ in members for ref in member["evidence_ids"]}
@@ -47,8 +79,14 @@ def discard_wrong_table_scopes(
             refs = [ref for member, _ in remaining for ref in member["evidence_ids"]]
             item["evidence_ids"] = list(dict.fromkeys([*context, *refs]))
             measurements[observation_id] = [check for _, proof in remaining for check in proof]
+            aliases[observation_id] = [observation_id, *destinations]
         kept.append(item)
+    for position, roles in fit_roles.items():
+        if all(role == roles[0] for role in roles):
+            _, primary = compiled[position]
+            primary["fit_result"], primary["source_cell"] = roles[0]
     record["observations"] = kept
+    _redirect_observation_refs(record, lambda ref: aliases.get(ref, [ref]))
 
 
 def deduplicate_paper_observations(record: dict, measurements: dict[str, list[Measurement]], sources: dict) -> None:
@@ -71,16 +109,24 @@ def deduplicate_paper_observations(record: dict, measurements: dict[str, list[Me
     estimate_aliases = _merge_prose_estimates(record, observations, measurements, sources)
     record["observations"] = list(observations.values())
 
-    def aliases(refs):
+    def aliases(ref):
         """沿去重顺序保留有效观测及其剩余成员。"""
-        refs = (exact_aliases.get(ref, ref) for ref in refs)
-        proved = (alias for ref in refs for alias in prose_aliases.get(ref, [ref]))
-        return list(dict.fromkeys(alias for ref in proved for alias in estimate_aliases.get(ref, [ref])))
+        ref = exact_aliases.get(ref, ref)
+        return [alias for proved in prose_aliases.get(ref, [ref]) for alias in estimate_aliases.get(proved, [proved])]
 
+    _redirect_observation_refs(record, aliases)
+
+
+def _redirect_observation_refs(record, aliases):
+    """把系列和机制主张的支持定位到归并后的正式观测。"""
     for series in record["series_sets"]:
-        series["observation_ids"] = aliases(series["observation_ids"])
+        series["observation_ids"] = list(dict.fromkeys(
+            target for ref in series["observation_ids"] for target in aliases(ref)
+        ))
     for claim in record["mechanism_claims"]:
-        claim["supported_by_observation_ids"] = aliases(claim["supported_by_observation_ids"])
+        claim["supported_by_observation_ids"] = list(dict.fromkeys(
+            target for ref in claim["supported_by_observation_ids"] for target in aliases(ref)
+        ))
 
 
 def _merge_anchored_prose(observations, measurements, sources):
@@ -89,23 +135,19 @@ def _merge_anchored_prose(observations, measurements, sources):
     grounded = {}
     for ref, observation in observations.items():
         members = grounded[ref] = grounded_observation_members(observation, measurements[ref])
-        conditions = [
-            (_compact(name).casefold(), {
-                field: value for field, value in condition.items()
-                if field != "evidence_ids" and (field != "raw_text" or not {"value", "minimum"} & condition.keys())
-            })
-            for name, condition in sorted(observation["conditions"].items())
-        ]
+        conditions = _conditions_key(observation["conditions"])
         scope = [observation.get(name) for name in (
-            "run_id", "sample_state_id", "sample_state_ids", "ordered_species_pair", "composition_basis", "series_set_id",
+            "run_id", "sample_state_id", "ordered_species_pair", "composition_basis", "series_set_id",
         )]
+        scope.append(sorted(observation.get("sample_state_ids", [])))
         for index, (member, proof) in enumerate(members):
             anchor = member.get("source_text")
             if not anchor or proof[0][2] or any(
                 name in member for name in ("result", "reported_order", "reported_assignment", "author_interpretation")
             ):
                 continue
-            citations = re.split(r"[。！？\n]+|(?<=[.!?])\s+(?=[A-Z])", sources[anchor["evidence_id"]]["quote"])
+            source = sources[anchor["evidence_id"]]
+            citations = re.split(r"[。！？\n]+|(?<=[.!?])\s+(?=[A-Z])", source["quote"])
             quote = _compact(anchor["quote"])
             sentences = [source for item in citations if quote in (source := _compact(item))]
             if len(sentences) != 1 or sentences[0].count(quote) != 1:
@@ -114,12 +156,16 @@ def _merge_anchored_prose(observations, measurements, sources):
             within_quote = quote.find(metric)
             if within_quote < 0:
                 continue
-            metric_offset = sentences[0].index(quote) + within_quote
             value = {field: item for field, item in member["value"].items() if field != "raw_text"}
+            subject = _parameter_name(anchor.get("subject", ""))
+            # 原出处不同的记录仍须有一致的具名对象或同一句原报告。
+            statement = None if subject else (sentences[0], sentences[0].index(quote) + within_quote)
+            origin = observation.get("data_origin", "")
             key = json.dumps((
                 scope, conditions, member.get("entity_id") or observation.get("entity_id"),
-                member.get("sign_convention"), bool(_ESTIMATE.search(observation.get("data_origin", ""))),
-                _compact(anchor.get("subject", "")), metric, sentences[0], metric_offset, value,
+                member.get("sign_convention"), _compact(observation.get("condition_context", "")),
+                tuple(bool(pattern.search(origin)) for pattern in (_ESTIMATE, _MEASURED, _FIT, _CITED)),
+                source.get("attribution"), subject, metric, statement, value,
             ), ensure_ascii=False, sort_keys=True)
             groups[key].append((ref, index))
 
@@ -163,29 +209,29 @@ def _merge_prose_estimates(record, observations, measurements, sources):
         members = grounded[ref] = grounded_observation_members(observation, measurements[ref])
         for index, (member, proof) in enumerate(members):
             value = member.get("value", {})
-            if value.get("kind") != "scalar" or proof[0][2] or any(
-                name in member for name in ("result", "reported_order", "reported_assignment", "author_interpretation", "fit_result")
-            ):
+            excluded = {"result", "reported_order", "reported_assignment", "author_interpretation", "fit_result"}
+            if value.get("kind") != "scalar" or proof[0][2] or excluded.intersection(member):
                 continue
             position = (ref, index)
             anchor = member.get("source_text")
-            authored = anchor and observation.get("sample_state_id") is None
+            authored = anchor is not None
             raw = _compact(anchor["quote"] if authored else value["raw_text"])
             sample = sample_names.get(observation.get("sample_state_id"), "")
             refs = {
                 evidence for evidence in proof[0][3]
-                if _estimate_citation(sources[evidence], raw, sample)
+                if _estimate_citation(sources[evidence], raw, "" if authored else sample)
             }
             if not refs:
                 continue
             if authored:
                 author_estimates.add(position)
-                label = (_compact(anchor["metric"]), _compact(anchor.get("subject", "")))
+                label = _compact(anchor["metric"])
             else:
                 label = (member["metric_id"], raw)
             key = (
                 observation["run_id"], bool(authored), label, member.get("entity_id") or observation.get("entity_id"),
-                member.get("sign_convention"), value["value"], value["unit_raw"],
+                tuple(sorted(observation.get("sample_state_ids", []))), member.get("sign_convention"),
+                value["value"], value["unit_raw"],
             )
             groups[key].append(position)
             citations[position] = refs
@@ -197,9 +243,15 @@ def _merge_prose_estimates(record, observations, measurements, sources):
         if len(group) < 2 or (not authored and not set.intersection(*(citations[position] for position in group))):
             continue
         contexts = [observations[ref] for ref, _ in group]
-        if len({item["sample_state_id"] for item in contexts} - {None}) > 1 or _condition_conflicts(contexts):
+        if len({item.get("sample_state_id") for item in contexts} - {None}) > 1 or _condition_conflicts(contexts):
             continue
         members = {position: grounded[position[0]][position[1]] for position in group}
+        subjects = {
+            _parameter_name(re.sub(r"^(?:该|上述|所述|the\b)\s*", "", subject, flags=re.I))
+            for member, _ in members.values() if (subject := member.get("source_text", {}).get("subject"))
+        }
+        if len(subjects) > 1:
+            continue
         qualifiers = {"operator", "basis", "uncertainty"}
         specified = {
             field: {member["value"][field] for member, _ in members.values() if field in member["value"]}
@@ -209,7 +261,11 @@ def _merge_prose_estimates(record, observations, measurements, sources):
             continue
         keeper = (unscoped or group)[0]
         if authored:
-            keeper = max(group, key=lambda position: "operator" in members[position][0]["value"])
+            keeper = max(group, key=lambda position: (
+                len(qualifiers.intersection(members[position][0]["value"])),
+                bool(observations[position[0]].get("sample_state_id")),
+                len(observations[position[0]]["conditions"]),
+            ))
         primary, proof = members[keeper]
         if authored and any(field not in primary["value"] for field, values in specified.items() if values):
             continue
@@ -273,7 +329,7 @@ def _estimate_citation(source: dict, raw: str, sample: str) -> bool:
     if source["origin"] != "text":
         return False
     quote = _compact(source["quote"])
-    matches = list(re.finditer(rf"(?<![0-9.+-]){re.escape(raw)}(?![0-9A-Za-z.])", quote))
+    matches = list(re.finditer(rf"(?<![0-9.+-]){re.escape(raw)}(?![0-9A-Za-z]|\.\d)", quote))
     if len(matches) != 1:
         return False
     clause = re.split(r"[,;。！？!?]", quote[:matches[0].end()])[-1]
@@ -283,6 +339,9 @@ def _estimate_citation(source: dict, raw: str, sample: str) -> bool:
 def _condition_conflicts(observations: list[dict]) -> bool:
     """保留同名条件的不同取值。"""
     seen = {}
+    scopes = [_conditions_key(observation["conditions"]).keys() for observation in observations]
+    if any(not (left <= right or right <= left) for left in scopes for right in scopes):
+        return True
     for observation in observations:
         for name, condition in observation["conditions"].items():
             key = _compact(name).casefold()
@@ -296,6 +355,30 @@ def _condition_conflicts(observations: list[dict]) -> bool:
             if seen.setdefault(key, value) != value:
                 return True
     return False
+
+
+def _conditions_key(conditions: dict) -> dict:
+    """比较条件真实取值及限定，忽略原值的排版与引用方式。"""
+    return {_parameter_name(name).casefold(): _parameter_key(condition) for name, condition in conditions.items()}
+
+
+def _parameter_key(parameter: dict) -> dict:
+    """保存数量的值、单位和语义限定以比较原文归属。"""
+    fields = ("value", "minimum", "maximum", "uncertainty", "operator", "basis", "range_semantics")
+    values = {name: parameter[name] for name in fields if name in parameter}
+    if "value" not in values and "minimum" not in values:
+        values["value"] = _compact(parameter["raw_text"])
+    if isinstance(values.get("value"), str):
+        values["value"] = _compact(values["value"])
+    unit = parameter.get("unit_raw", parameter.get("unit"))
+    if unit:
+        values["unit"] = _compact(unit)
+    return values
+
+
+def _parameter_name(text: str) -> str:
+    """忽略同一报告标签的空白和数学排版。"""
+    return re.sub(r"[_$(){}]", "", _compact(text))
 
 
 def _compact(text: str) -> str:

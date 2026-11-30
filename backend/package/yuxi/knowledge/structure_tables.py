@@ -10,8 +10,6 @@ type CellPosition = tuple[int, int]
 
 _HTML_TABLE_TAG = re.compile(r"</?(?:table|thead|tbody|tfoot|tr|th|td)\b", re.I)
 _PIPE_DIVIDER = re.compile(r"\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*")
-_FOOTNOTE = re.compile(r"\[\^|[†‡]|\d\s*\*|<sup\b", re.I)
-_UNIT_POWER = re.compile(r"(?<=[A-Za-zµμÅ])\s*<sup\b[^>]*>\s*[+−-]?\d+\s*</sup\s*>", re.I)
 _ATTR = re.compile(r"""\s+([^\s"'=<>`]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
 
 
@@ -22,6 +20,12 @@ class TableGrid:
     rows: list[list[Span]]
     header_rows: int
     origins: list[list[CellPosition]]
+
+    def cell_span(self, row: int, column: int) -> Span | None:
+        """把数据格位置解析为该原格的字符范围。"""
+        if self.header_rows <= row < len(self.rows) and 0 <= column < len(self.rows[row]):
+            return self.rows[row][column]
+        return None
 
 
 def table_grid(text: str, start: int, end: int) -> TableGrid | None:
@@ -37,7 +41,6 @@ def table_grid(text: str, start: int, end: int) -> TableGrid | None:
     if (
         grid is None or len(grid.rows) <= grid.header_rows or len(grid.rows[0]) < 2
         or any(len(row) != len(grid.rows[0]) for row in grid.rows)
-        or _FOOTNOTE.search(_UNIT_POWER.sub("", block))
     ):
         return TableGrid([], 0, [])
     if start:
@@ -122,6 +125,16 @@ def _html_grid(block: str) -> TableGrid | None:
         return None
     if not head:
         header_rows = next((index for index in range(1, len(rows)) if not header_tags[index]), len(rows))
+        if header_rows == 1 and not header_tags[0] and rows[0]:
+            first_span = max(row_span for _, row_span, _ in rows[0])
+            if first_span == 1 and any(col_span > 1 for _, _, col_span in rows[0]):
+                first_span = 2
+            if 1 < first_span < len(rows) and all(
+                row and any(block[left:right].strip() for (left, right), _, _ in row)
+                and not any(re.fullmatch(r"[+-]?\d+(?:\.\d+)?", block[left:right]) for (left, right), _, _ in row)
+                for row in rows[1:first_span]
+            ):
+                header_rows = first_span
 
     slots: dict[CellPosition, tuple[Span, CellPosition]] = {}
     width = 0

@@ -1,192 +1,461 @@
-"""汇总两轮论文抽取后可定位的校验问题。"""
+"""把独立查漏和数表覆盖与已核实栏目比较。"""
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from collections import defaultdict
-from uuid import uuid4
+from hashlib import sha256
+from itertools import chain
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, Notice
+from yuxi.knowledge.paper_grounding import audit_prose_value, source_value_spans
+
+_FIT_TARGETS = {"model_parameters", "fit_quality_summary"}
+_RESULT_TARGETS = {*_FIT_TARGETS, "observations", "conditions"}
+
+
+def paper_repair_targets(
+    record: dict, notices: list[Notice], sources: dict, audit_facts: list[dict], table_gaps: list[dict],
+) -> list[dict]:
+    """按具体原文问题安排本次任务的局部补读。"""
+    facts, diagnostics = _review_findings(record, notices, sources, audit_facts, table_gaps)
+    return [finding for finding in [*facts.values(), *diagnostics] if finding["evidence_ids"]]
 
 
 def paper_validation_issues(
-    plans: list[dict],
-    record: dict,
-    notices: list[Notice],
-    sources: dict,
-    targets: list[dict],
-) -> list[dict]:
-    """按原文合并缺项和候选剔除原因，保留有效的关联编号。"""
-    findings = {}
-    runs = {item["run_id"] for item in record["experiment_runs"]}
-    ids = {item[key] for name, key in REGISTRIES.items() for item in record[name]}
-    located = _published_fields(record, sources)
-
-    for plan in plans:
-        run_id = plan["run_id"]
-        if run_id not in runs:
-            _add_finding(findings, sources, plan["evidence_ids"], f'未登记计划中的实验「{plan["run_type"]}」。')
+    record: dict, notices: list[Notice], sources: dict, audit_facts: list[dict], table_gaps: list[dict],
+) -> tuple[list[dict], list[dict]]:
+    """生成最终校验说明及带同一事实身份的可处理待办。"""
+    facts, diagnostics = _review_findings(record, notices, sources, audit_facts, table_gaps)
+    valid_ids = {record["record_id"], *(item[key] for name, key in REGISTRIES.items() for item in record[name])}
+    runs = {run["run_id"]: run for run in record["experiment_runs"]}
+    issues, tasks = [], []
+    for index, (identity, finding) in enumerate(chain(facts.items(), ((None, item) for item in diagnostics)), 1):
+        refs, message = finding["evidence_ids"], finding["message"]
+        run_id, candidate_id = finding.get("run_id"), finding.get("record_id")
+        token = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:32] if identity else None
+        issue_id = f"issue:review:{token}" if token else f"issue:filtered:{index}"
+        issues.append({
+            "issue_id": issue_id, "issue_type": finding["issue_type"], "severity": "warning", "message": message,
+            "record_ids": [next((key for key in (candidate_id, run_id) if key in valid_ids), record["record_id"])],
+            **({"evidence_ids": refs} if refs else {}),
+        })
+        if identity is None:
             continue
-        fields_by_ref = defaultdict(list)
-        for expected in plan["results"]:
-            fields_by_ref[expected["evidence_ids"][0]].extend(expected["fields"])
-        for ref, fields in fields_by_ref.items():
-            missing = [
-                field for field in fields
-                if not _published(field, run_id, ref, located)
-            ]
-            if missing:
-                names = list(dict.fromkeys(
-                    f'{field["target"]}.{field["subject"]} · {field["name"]}' if "subject" in field
-                    else f'{field["target"]}.{field["name"]}' for field in missing
-                ))
-                reason = f'「{plan["run_type"]}」此处尚未核实：{"、".join(names)}。'
-                record["missing_information"].append({
-                    "missing_id": f"missing:plan:{uuid4().hex}", "record_id": run_id, "fields": names,
-                    "reason": reason, "status": "needs_review", "evidence_ids": [ref],
-                })
-                _add_finding(
-                    findings, sources, [ref], reason, run_id,
-                )
+        field = finding["field"]
+        run = runs.get(run_id, {})
+        preparation = field["target"] == "synthesis_routes"
+        raw = field.get("raw_text", "")
+        tasks.append({
+            "task_id": issue_id, "kind": "candidate" if finding["kind"] == "conflict" else "missing",
+            "fields": {
+                "kind": "preparation" if preparation else "measurement",
+                "sample": field.get("subject", ""),
+                "test": run.get("technique") or run.get("method") or run.get("run_type", ""),
+                "metric": field["name"],
+                "conditions": raw if preparation else "",
+                "result": "" if preparation else raw,
+                "evidence_ids": refs,
+            },
+            "reason": message, "detail": finding["issue_type"],
+        })
+    return issues, tasks
 
-    for series in record["series_sets"]:
-        if series["source"]["data_availability"] == "needs_review":
-            refs = [ref for ref in series["evidence_ids"] if sources[ref]["origin"] == "table"]
-            if not refs and series.get("axis_consistency_status") == "needs_review":
-                refs = series["evidence_ids"]
-            _add_finding(findings, sources, refs, "曲线轴或数表坐标未能核实。", series["series_set_id"])
 
+def _review_findings(record, notices, sources, audit_facts, table_gaps):
+    """以数据格坐标或正文原文位置归并待办和证据。"""
+    runs = {run["run_id"] for run in record["experiment_runs"]}
+    source_spans = {}
+    entries = _published_fields(record, sources, source_spans)
+    facts, diagnostics = {}, {}
+    audit_owners = defaultdict(dict)
+    subjects_by_ref = defaultdict(set)
+    sources_by_page = defaultdict(list)
+    for ref, source in sources.items():
+        sources_by_page[source["page"]].append((ref, source))
+    for item in audit_facts:
+        if subject := item.get("subject"):
+            subjects_by_ref[item["evidence_ids"][0]].add(subject)
+
+    def diagnostic(finding):
+        """相同位置和原因只记一条技术说明。"""
+        key = (
+            tuple(finding["evidence_ids"]), finding.get("row"), finding.get("column"), finding.get("record_id"),
+            finding["message"],
+        )
+        diagnostics.setdefault(key, finding)
+
+    fit_conflicts = []
     for kind, message, *details in notices:
-        if kind in {"unverified_printed_pages", "printed_page_conflict"} or not details:
+        if kind in {"unverified_printed_pages", "printed_page_conflict"}:
             continue
-        detail = details[0]
-        candidate = detail.get("record")
-        if not isinstance(candidate, dict):
-            continue
-        key = REGISTRIES.get(detail.get("collection"))
-        record_id = candidate.get(key) if key else None
-        if not isinstance(record_id, str) or record_id not in ids:
-            run_id = candidate.get("run_id")
-            record_id = run_id if isinstance(run_id, str) and run_id in runs else None
-        _add_finding(findings, sources, _candidate_refs(candidate), message, record_id)
+        candidate = details[0].get("record") if details else None
+        candidate = candidate if isinstance(candidate, dict) else {}
+        refs = list(dict.fromkeys(ref for ref in _candidate_refs(candidate) if isinstance(ref, str) and ref in sources))
+        key = REGISTRIES.get(details[0].get("collection")) if details else None
+        run_id, candidate_id = candidate.get("run_id"), candidate.get(key)
+        finding = {
+            "kind": "diagnostic", "issue_type": kind, "message": message, "evidence_ids": refs,
+            **({"run_id": run_id} if isinstance(run_id, str) and run_id in runs else {}),
+            **({"record_id": candidate_id} if isinstance(candidate_id, str) else {}),
+        }
+        if (
+            kind == "ambiguous_fit_parameter" and refs and candidate.get("fit_target")
+            and (name := candidate.get("metric"))
+        ):
+            field = {
+                "target": candidate["fit_target"], "name": name,
+                **({"subject": candidate["subject"]} if candidate.get("subject") else {}),
+                "raw_text": " / ".join(candidate.get("values", [])),
+            }
+            fit_conflicts.append({**finding, "kind": "conflict", "field": field})
+        else:
+            diagnostic(finding)
 
-    for target in targets:
-        run_id = target.get("run_id")
-        if target["kind"] == "gap" and any(
-            _published(target["field"], run_id, ref, located) for ref in target["evidence_ids"]
+    for item in audit_facts:
+        ref = item["evidence_ids"][0]
+        source = sources[ref]
+        if source["origin"] == "table":
+            continue
+        located = _audit_location(item, source, sources, source_spans, subjects_by_ref[ref])
+        if located is None:
+            diagnostic({
+                "kind": "diagnostic", "issue_type": "unverified_audit_reference", "evidence_ids": [ref],
+                "message": "独立查漏提交的原文短句、量名、主体或取值无法一同定位。",
+            })
+            continue
+        left, right, raw = located
+        start, end = source["start_char"] + left, source["start_char"] + right
+        run_id, target = item.get("run_id"), item["target"]
+        field = {key: item[key] for key in ("target", "name", "subject") if key in item}
+        if raw:
+            field["raw_text"] = raw
+        visual = end > source["end_char"]
+        matching_refs = [ref] if visual else [
+            other for other, entry in sources_by_page[source["page"]]
+            if entry["start_char"] <= start < end <= entry["end_char"]
+        ]
+        if _published(field, run_id, matching_refs, entries, None if visual else (start, end)):
+            continue
+        if any(
+            (run_id is None or conflict.get("run_id") == run_id) and conflict["field"]["target"] == target
+            and _metric_key(conflict["field"]["name"]) == _metric_key(item["name"])
+            and _metric_key(conflict["field"].get("subject", "")) == _metric_key(item.get("subject", ""))
+            and set(matching_refs).intersection(conflict["evidence_ids"])
+            for conflict in fit_conflicts
         ):
             continue
-        _add_finding(findings, sources, target["evidence_ids"], target["message"], run_id if run_id in runs else None)
+        identity = (
+            ref if visual else "text", source["page"], start, end, target,
+            _metric_key(item["name"]), _metric_key(item.get("subject", "")),
+        )
+        subject = f'「{item["subject"]}」的' if item.get("subject") else ""
+        value = f"（原文 {raw}）" if raw else ""
+        refs = [ref]
+        if item.get("subject") and (subject_ref := item.get("subject_evidence_id")) and subject_ref != ref:
+            refs.append(subject_ref)
+        finding = audit_owners[identity].setdefault(run_id, {
+            "kind": "gap", "issue_type": "unresolved_paper_fact",
+            "message": f'{subject}「{item["name"]}」{value}尚未核实到对应栏目。',
+            "field": field, "evidence_ids": [], **({"run_id": run_id} if run_id else {}),
+        })
+        finding["evidence_ids"] = list(dict.fromkeys([*finding["evidence_ids"], *refs]))
 
-    return [
-        {
-            "issue_id": f"issue:filtered:{index}",
-            "issue_type": "unverified_paper_evidence",
-            "severity": "warning",
-            "message": " ".join(messages),
-            "record_ids": list(record_ids) or [record["record_id"]],
-            "evidence_ids": list(refs),
+    for identity, owners in audit_owners.items():
+        common = owners.pop(None, None) if len(owners) > 1 else None
+        for run_id, finding in owners.items():
+            if common:
+                finding["evidence_ids"] = list(dict.fromkeys([*finding["evidence_ids"], *common["evidence_ids"]]))
+            facts[(*identity, run_id)] = finding
+
+    for finding in fit_conflicts:
+        field = finding["field"]
+        identity = (
+            "fit", finding.get("run_id"), field["target"], _metric_key(field["name"]),
+            _metric_key(field.get("subject", "")), tuple(sorted(finding["evidence_ids"])),
+        )
+        facts.setdefault(identity, finding)
+
+    run_by_record = {record_id: item.get("run_id") for collection, key in REGISTRIES.items()
+                     for item in record[collection] if (record_id := item.get(key))}
+    for missing in record["missing_information"]:
+        if missing["status"] != "needs_review" or not (refs := missing.get("evidence_ids")):
+            continue
+        record_id = missing["record_id"]
+        run_id = record_id if record_id in runs else run_by_record.get(record_id)
+        for name in missing["fields"]:
+            target = "observations"
+            lead, separator, label = name.partition(".")
+            if separator and lead in {*_RESULT_TARGETS, "parameter_definitions", "series_sets", "synthesis_routes"}:
+                target, name = lead, label
+            if not (metric := _metric_key(name)):
+                continue
+            field = {"target": target, "name": name}
+            if _published(field, run_id, refs, entries, None) or any(
+                existing.get("run_id") == run_id and existing["field"]["target"] == target
+                and _metric_key(existing["field"]["name"]) == metric
+                and set(refs).intersection(existing["evidence_ids"]) for existing in facts.values()
+            ):
+                continue
+            identity = ("missing", record_id, target, metric)
+            finding = {
+                "kind": "gap", "issue_type": "unresolved_reported_field", "run_id": run_id, "record_id": record_id,
+                "evidence_ids": refs, "field": field, "message": f'「{name}」仍需核对。{missing["reason"]}',
+            }
+            if any(metric in _metric_key(sources[ref]["quote"]) for ref in refs):
+                facts.setdefault(identity, finding)
+            else:
+                diagnostic({**finding, "kind": "diagnostic"})
+
+    for gap in table_gaps:
+        ref, row, column = gap["evidence_id"], gap.get("row"), gap.get("column")
+        metric, raw = gap.get("metric", ""), gap.get("raw_value", "")
+        point = row is not None and column is not None
+        message = gap["reason"]
+        if point:
+            value = f"「{metric}」原值 {raw}。" if raw else ""
+            message = f"原表第 {row + 1} 行第 {column + 1} 列。{value}{message}"
+        finding = {
+            "kind": "table", "issue_type": "unresolved_table_evidence", "message": message, "evidence_ids": [ref],
+            **({key: gap[key] for key in ("row", "column", "run_id", "role") if key in gap}),
         }
-        for index, (refs, (messages, record_ids)) in enumerate(findings.items(), 1)
-    ]
+        if point and raw and (gap.get("manual") or gap.get("role") == "unclassified"):
+            identity = ("table", ref, row, column)
+            finding.update(
+                kind="conflict",
+                field={"target": "observations", "name": metric, "raw_text": raw},
+            )
+            existing = facts.setdefault(identity, finding)
+            if existing is not finding and message not in existing["message"]:
+                existing["message"] += f" {gap['reason']}"
+        else:
+            diagnostic(finding)
+
+    for series in record["series_sets"]:
+        if series["source"]["data_availability"] != "needs_review":
+            continue
+        refs = list(dict.fromkeys([
+            *series["evidence_ids"], *series["x"].get("evidence_ids", []), *series["y"].get("evidence_ids", []),
+        ]))
+        if not refs:
+            continue
+        table_refs = [ref for ref in refs if sources[ref]["origin"] == "table"]
+        if not table_refs and series.get("axis_consistency_status") != "needs_review":
+            continue
+        figure = series["source"].get("figure") or series["series_kind"]
+        identity = ("curve", series["series_set_id"])
+        facts[identity] = {
+            "kind": "conflict", "issue_type": "unresolved_curve_binding", "run_id": series["run_id"],
+            "record_id": series["series_set_id"], "evidence_ids": list(dict.fromkeys([*table_refs, *refs])),
+            "field": {"target": "series_sets", "name": figure},
+            "message": f"「{figure}」仍缺少可核实的图轴与原文对应关系。",
+        }
+    return facts, list(diagnostics.values())
 
 
-def _published_fields(record, sources):
-    """按栏目、实验及已经发布的原文定位查找候选。"""
+def _audit_location(item, source, sources, source_spans, subjects):
+    """定位独立读出的实际字面陈述，拒绝仅有出处编号的猜测。"""
+    ref = item["evidence_ids"][0]
+    quote = item["quote"]
+    text = source["quote"] + (f'\n{source["figure_text"]}' if source.get("figure_text") else "")
+    quoted = _literal_occurrences(quote, text)
+    name = _metric_key(item["name"])
+    if not quoted or not name or name not in _metric_key(quote):
+        return None
+    raw = item.get("raw_text", "")
+    if value_span_id := item.get("value_span_id"):
+        value = _value_spans(ref, source, source_spans).get(value_span_id)
+        if value is None or (raw and _raw_key(raw) != _raw_key(value["raw_text"])):
+            return None
+        left, right = value["start"], value["end"]
+        raw = value["raw_text"]
+        quoted = [match for match in quoted if match[0] <= left < right <= match[1]]
+    elif not raw and item["target"] in _FIT_TARGETS:
+        return None
+    if len(quoted) != 1:
+        return None
+    start, end = quoted[0]
+    if raw and not value_span_id:
+        values = _literal_occurrences(raw, text, value=True)
+        selected = [(left, right) for left, right in values if start <= left < right <= end]
+        if len(selected) != 1:
+            return None
+        left, right = selected[0]
+    if subject := item.get("subject"):
+        if subject_ref := item.get("subject_evidence_id"):
+            context = sources.get(subject_ref)
+            if context is None or context["page"] != source["page"] or (
+                subject_ref != ref and not 0 <= source["start_char"] - context["end_char"] <= 4
+            ):
+                return None
+            subject_text = context["quote"]
+        else:
+            subject_text = text[:end]
+        if not (name := _metric_key(subject)) or name not in _metric_key(subject_text):
+            return None
+    if raw:
+        start, end = left, right
+        if source["origin"] == "text" and item["target"] in {"observations", *_FIT_TARGETS} and re.search(r"\d", raw):
+            if not value_span_id:
+                value_span_id = next((
+                    key for key, span in _value_spans(ref, source, source_spans).items()
+                    if (span["start"], span["end"]) == (start, end)
+                ), None)
+            subject_ref = item.get("subject_evidence_id")
+            if value_span_id is None or not audit_prose_value(
+                source, metric=item["name"], quote=quote, value_span_id=value_span_id,
+                subject=item.get("subject"), subjects=subjects,
+                subject_source=sources[subject_ref] if subject_ref and subject_ref != ref else None,
+            ):
+                return None
+    return start, end, raw
+
+
+def _published_fields(record, sources, source_spans):
+    """按出处登记已进入正式栏目的量名、主体及原值。"""
     entries = defaultdict(list)
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
+    names = {item["sample_state_id"]: item["reported_name"] for item in record["sample_states"]}
     entities = {item["entity_id"]: item["reported_name"] for item in record["chemical_entities"]}
-    states = {item["sample_state_id"]: item["reported_name"] for item in record["sample_states"]}
     observation_runs = {item["observation_id"]: item["run_id"] for item in record["observations"]}
-    source_labels = {ref: _metric_key(source["quote"]) for ref, source in sources.items()}
-    source_values = {ref: _raw_key(source["quote"]) for ref, source in sources.items()}
 
-    def add(run_id, refs, target, names, subjects=(), raw=""):
-        """为同一出处登记该字段的量名、对象和原文值。"""
+    def add(target, refs, labels, run_id=None, subjects=(), raw="", proof=None):
+        """登记已发布的原文对照键。"""
         entry = (
-            {_metric_key(name) for name in names if name},
-            {_metric_key(subject) for subject in subjects if subject},
-            _raw_key(raw),
+            run_id, {_metric_key(label) for label in labels if label},
+            {_metric_key(subject) for subject in subjects if subject}, _raw_key(raw),
         )
         for ref in refs:
-            entries[(run_id, ref, target)].append(entry)
+            if proof and ref != proof["evidence_id"] and ref == proof.get("subject_evidence_id"):
+                continue
+            locations = None
+            if raw and sources[ref]["origin"] == "text" and re.search(r"\d", raw):
+                source = sources[ref]
+                start = source["start_char"]
+                if proof and proof.get("evidence_id") == ref and "value_span_id" in proof:
+                    value = _value_spans(ref, source, source_spans).get(proof["value_span_id"])
+                    if value:
+                        locations = {(start + value["start"], start + value["end"])}
+                if locations is None:
+                    spans = _literal_occurrences(raw, source["quote"], value=True)
+                    if len(spans) == 1:
+                        left, right = spans[0]
+                        locations = {(start + left, start + right)}
+            entries[(target, ref)].append((*entry, locations))
 
-    def add_condition(run_id, refs, name, value, subjects=()):
-        """在实验的多处引用中只登记出现该条件及原值的出处。"""
-        raw = value["raw_text"]
-        label, raw_value = _metric_key(name), _raw_key(raw)
-        selected = [ref for ref in refs if label in source_labels[ref] and _raw_matches(raw_value, source_values[ref])]
-        add(run_id, selected, "conditions", [name], subjects, raw)
+    def conditions(run_id, refs, values, subjects=()):
+        """条件必须在对应出处中同时出现名称与值。"""
+        for name, value in values.items():
+            raw = value.get("raw_text", "") if isinstance(value, dict) else str(value)
+            selected = [ref for ref in refs if _metric_key(name) in _metric_key(sources[ref]["quote"]) and (
+                not raw or _literal_occurrences(raw, sources[ref]["quote"], value=True)
+            )]
+            add("conditions", selected, [name], run_id, subjects, raw)
 
+    for target, key in (
+        ("chemical_entities", "reported_name"), ("material_identities", "reported_family_name"),
+        ("sample_batches", "reported_name"), ("sample_states", "reported_name"),
+    ):
+        for item in record[target]:
+            add(target, item["evidence_ids"], [item[key], item.get("abbreviation")], subjects=[item[key]])
+    for route in record["synthesis_routes"]:
+        samples = [names[ref] for ref in route["target_sample_state_ids"]]
+        add("synthesis_routes", route["evidence_ids"], [route["route_name"]], subjects=samples)
+        for operation in route["operations"]:
+            add("synthesis_routes", operation["evidence_ids"], [operation["operation_type"]], subjects=samples)
+            conditions(None, operation["evidence_ids"], operation["conditions"], samples)
     for run_id, run in runs.items():
-        for name, value in run["conditions"].items():
-            add_condition(run_id, run["evidence_ids"], name, value)
+        refs = run["evidence_ids"]
+        subjects = [
+            *(names[ref] for ref in run["sample_state_ids"]),
+            *(entities[ref] for ref in run["species_entity_ids"]),
+        ]
+        add("experiment_runs", refs, [run["run_type"], run["method"], run.get("technique")], run_id, subjects)
+        conditions(run_id, refs, run["conditions"], subjects)
+        conditions(run_id, refs, {
+            name: value for name, value in run.items() if isinstance(value, dict) and "raw_text" in value
+        }, subjects)
         for name, definition in run.get("parameter_definitions", {}).items():
-            refs = [ref for ref in run["evidence_ids"] if _metric_key(name) in source_labels[ref]]
-            add(run_id, refs, "parameter_definitions", [name], raw=definition)
+            add("parameter_definitions", refs, [name], run_id, subjects, definition)
     for series in record["series_sets"]:
-        add(series["run_id"], series["evidence_ids"], "series_sets",
-            [series["source"].get("figure"), series["source"].get("table"), series["series_kind"]])
+        subjects = [
+            name for member in series["series_members"]
+            for name in (member.get("label"), names.get(member["sample_state_id"]), entities.get(member["entity_id"]))
+        ]
+        add("series_sets", series["evidence_ids"], [series["source"].get("figure"), series["series_kind"]],
+            series["run_id"], subjects)
+        for axis in (series["x"], series["y"]):
+            add("series_sets", axis.get("evidence_ids", series["evidence_ids"]), [axis["quantity"], axis.get("symbol")],
+                series["run_id"], subjects, axis.get("unit_raw") or axis["unit"] or "")
     for claim in record["mechanism_claims"]:
-        destinations = {observation_runs[ref] for ref in claim["supported_by_observation_ids"] if ref in observation_runs}
+        destinations = {
+            observation_runs[ref] for ref in claim["supported_by_observation_ids"] if ref in observation_runs
+        }
         for run_id in destinations or {None}:
-            add(run_id, claim["evidence_ids"], "mechanism_claims", [claim["claim"], claim["claim_type"]], raw=claim["claim"])
+            add("mechanism_claims", claim["evidence_ids"], [claim["claim"], claim["claim_type"]],
+                run_id, raw=claim["claim"])
     for observation in record["observations"]:
         run_id = observation["run_id"]
-        state = states.get(observation.get("sample_state_id"))
-        for name, value in observation["conditions"].items():
-            add_condition(run_id, observation["evidence_ids"], name, value, [state])
+        state = names.get(observation.get("sample_state_id"))
+        conditions(run_id, observation["evidence_ids"], observation["conditions"], [state])
         for result in observation.get("results", [observation]):
-            proof = result.get("source_text", {})
-            value = result.get("value", {})
-            metric = result["metric_id"]
-            basis = value.get("basis", "")
+            proof, value = result.get("source_text", {}), result.get("value", {})
+            metric, basis = result["metric_id"], value.get("basis", "")
             entity = entities.get(result.get("entity_id") or observation.get("entity_id"))
             subjects = [proof.get("subject"), entity, state]
             raw = value.get("raw_text", result.get("result", ""))
-            add(run_id, result["evidence_ids"], "observations", [metric, proof.get("metric"), basis, metric + basis],
-                subjects, raw)
+            refs = result["evidence_ids"]
+            add("observations", refs, [metric, proof.get("metric"), basis, metric + basis],
+                run_id, subjects, raw, proof)
             if fit := result.get("fit_result"):
                 column, name = fit["target"], fit["name"]
                 reported = runs[run_id].get(column) or {}
-                names = {_metric_key(name), *(_metric_key(f"{subject} · {name}") for subject in subjects if subject)}
-                if any(_metric_key(key) in names and published == value for key, published in reported.items()):
-                    add(run_id, result["evidence_ids"], column, [name, metric, proof.get("metric")], subjects, raw)
+                keys = {_metric_key(name), *(_metric_key(f"{subject} · {name}") for subject in subjects if subject)}
+                if any(_metric_key(key) in keys and published == value for key, published in reported.items()):
+                    add(column, refs, [name, metric, proof.get("metric")], run_id, subjects, raw, proof)
     return entries
 
 
-def _published(field, run_id, ref, entries):
-    """检查同一事实是否已经进入目标栏目。"""
+def _published(field, run_id, refs, entries, location):
+    """在同一可定位原文上检查目标栏目和实际报告值。"""
     target = field["target"]
     name = _metric_key(field["name"])
     subject = _metric_key(field.get("subject", ""))
     raw = _raw_key(field.get("raw_text", ""))
-    candidates = entries.get((run_id, ref, target), [])
-    if target == "mechanism_claims":
-        candidates = [*candidates, *entries.get((None, ref, target), [])]
     return any(
-        name in names and (not subject or subject in subjects or any(item.startswith(subject + name) for item in names))
-        and (not raw or _raw_matches(raw, actual))
-        for names, subjects, actual in candidates
+        (run_id is None or run_id == owner or owner is None and target not in _RESULT_TARGETS)
+        and (name in labels or target not in _RESULT_TARGETS and any(name in label for label in labels))
+        and (not subject or subject in subjects or any(label.startswith(subject + name) for label in labels))
+        and (not raw or raw == actual and (locations is None or location in locations)
+             or target == "mechanism_claims" and raw in actual)
+        for ref in refs for owner, labels, subjects, actual, locations in entries[(target, ref)]
     )
 
 
-def _add_finding(findings, sources, refs, message, record_id=None):
-    """只接受本次原文目录的出处并合并重复说明。"""
-    key = tuple(sorted({ref for ref in refs if isinstance(ref, str) and ref in sources}))
-    if key:
-        messages, record_ids = findings.setdefault(key, ({}, {}))
-        messages[message] = None
-        if record_id:
-            record_ids[record_id] = None
+def _value_spans(ref, source, cache):
+    """同一原文只需建立一次数值位置索引。"""
+    if ref not in cache:
+        cache[ref] = {entry["value_span_id"]: entry for entry in source_value_spans(source)}
+    return cache[ref]
+
+
+def _literal_occurrences(literal, text, *, value=False):
+    """定位照录片段，并为数值拒绝小数和计量单位的局部匹配。"""
+    pattern = r"\s+".join(map(re.escape, literal.split()))
+    if not pattern:
+        return []
+    if value and re.search(r"\d", literal):
+        pattern = rf"(?<![\d.])(?<![<>≤≥≈~+−-]){pattern}(?![\dA-Za-zµμ%‰°℃℉]|[.,]\d|\s*[/·⋅^×])"
+    return [match.span() for match in re.finditer(pattern, text)]
 
 
 def _candidate_refs(candidate):
-    """候选只剔除部分成员时优先采用该部分的出处。"""
+    """候选只剔除部分成员时采用该部分的出处。"""
     refs = []
-    for field in ("results", "operations"):
-        if isinstance(members := candidate.get(field), list):
+    for key in ("results", "operations"):
+        if isinstance(members := candidate.get(key), list):
             for member in members:
                 if isinstance(member, dict) and isinstance(evidence := member.get("evidence_ids"), list):
                     refs.extend(evidence)
@@ -195,15 +464,10 @@ def _candidate_refs(candidate):
 
 
 def _metric_key(metric):
-    """统一原文指标名的排版空白。"""
+    """统一原文量名的排版。"""
     return re.sub(r"[\s_$(){}]", "", unicodedata.normalize("NFKC", metric).casefold())
 
 
 def _raw_key(text):
-    """统一原值排版，同时保留单位大小写与数量符号。"""
-    return re.sub(r"\s", "", unicodedata.normalize("NFKC", text)).replace("−", "-").lstrip("~≈约")
-
-
-def _raw_matches(raw, actual):
-    """约束相邻的数值和单位字符，排除数值或单位前缀命中。"""
-    return raw and re.search(rf"(?<![\d.]){re.escape(raw)}(?![\dA-Za-zµμ%‰°℃℉/·⋅^~]|[.-]\d)", actual)
+    """统一报告原值排版，保留计量单位和数量限定。"""
+    return re.sub(r"[\s$]", "", unicodedata.normalize("NFKC", text)).replace("−", "-")

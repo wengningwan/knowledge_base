@@ -3,7 +3,7 @@ import { splitMathSegments, renderMathHtml } from '@/utils/documentReview'
 import { highlightMarkdownText } from '@/utils/markdown_highlight'
 import { createMarkdownRenderer } from '@/utils/markdown_preview'
 
-export const experimentFields = {
+const experimentFields = {
   schema_id: '格式标识', schema_version: '格式版本', record_id: '记录编号',
   extraction_metadata: '提取信息', document: '论文题录', evidence: '原文证据',
   chemical_entities: '化学物质', material_identities: '材料类型', sample_batches: '样品批次',
@@ -54,12 +54,66 @@ const labels = {
   sign_convention_ambiguity: '符号定义有疑点', suspected_unit_error: '单位疑点',
   signed_value_from_figure: '图中的有符号结合能', magnitude_reported_in_prose: '正文报告的结合能大小',
   interaction_distance_from_figure: '图中的相互作用距离', data_points: '曲线数值点',
-  unit_raw: '原始单位', unit: '单位', sample_mass: '样品用量', particle_size: '颗粒尺寸'
+  unit_raw: '原始单位', unit: '单位', sample_mass: '样品用量', particle_size: '颗粒尺寸',
+  title: '论文标题', authors: '作者', journal: '期刊', volume: '卷', year: '发表年份', pages: '页码或文章编号',
+  doi: 'DOI', keywords: '关键词', article_type: '论文类型', received_date: '收稿日期', revised_date: '修回日期',
+  accepted_date: '接收日期', online_date: '在线发表日期', research_article: '研究论文',
+  reported_name: '原文名称', canonical_name: '统一名称', entity_class: '物质类别', formula_ascii: '化学式（普通写法）',
+  display_formula: '化学式', standard_or_grade: '规格或等级', supplier: '供应商', purity: '纯度',
+  reported_family_name: '原文材料名称', material_class: '材料类型', abbreviation: '简称', factor_assignments: '样品变量',
+  batch_number: '报告批号', state: '样品状态', physical_form: '物理形态', sample_state_ids: '关联样品',
+  sample_state_id: '样品', sample_batch_id: '样品批次', parent_state_ids: '前序样品', material_id: '材料',
+  entity_id: '关联物质', species_entity_ids: '关联物质', target_sample_state_ids: '目标样品',
+  input_sample_state_ids: '输入样品', output_sample_state_ids: '输出样品', preparation_route_id: '制备路线',
+  route_name: '路线名称', operations: '制备步骤', sequence: '步骤顺序', operation_type: '操作类型',
+  reagent_uses: '投料', role: '用途', amount: '用量', concentration: '浓度', ratio: '配比', equipment: '设备',
+  input_run_ids: '前序实验或拟合', source_run_ids: '前序实验', source_model_run_ids: '使用的模型',
+  run_type: '实验类型', technique: '实验技术', method: '方法', measurement_method: '测定方法', instrument: '仪器',
+  sample_preparation: '测试样品制备', preconditioning: '测前处理', calculation_settings: '计算设置',
+  model_name: '模型名称', equation_reported: '原文公式', parameter_definitions: '参数定义',
+  model_parameters: '模型参数值', model_parameters_missing_reason: '参数缺失原因', fit_quality_summary: '拟合质量',
+  conditions: '条件', condition_context: '条件说明', run_id: '实验', series_set_id: '关联曲线',
+  series_set_ids: '关联曲线', series_kind: '曲线类型', series_members: '各条曲线', branches: '曲线分支',
+  source: '数据来源', figure: '图号', data_availability: '数据可用情况', reported_points: '有数值点',
+  figure_only_not_digitized: '只有图，未提取数值点', not_reported: '原文未报告', unavailable: '资料未提供',
+  needs_review: '待核对', x: '横轴', y: '纵轴', quantity: '物理量', symbol: '符号', expression: '计算表达式',
+  x_axis_reported_in_figure: '图中的横轴', x_axis_described_in_text_and_model: '正文和模型中的横轴',
+  axis_consistency_status: '图轴与正文一致性', consistent: '一致', unknown: '未知',
+  metric_id: '指标', observation_type: '观测类型', reported_result: '文字结果', quantitative_measurement: '数值测量',
+  results: '结果', result: '结果描述', data_origin: '数据产生方式', value: '数值', kind: '数据形态', basis: '取值口径',
+  range_semantics: '范围含义', uncertainty: '不确定度', composition_basis: '组成计量口径',
+  claim: '解释内容', claim_type: '解释类型', causal_strength: '因果确定程度', reported_order: '原文顺序',
+  author_interpretation: '作者解释', correlational_interpretation: '相关性解释',
+  reported_background_values: '引用的背景数值', normalization_note: '归一化说明', supported_by_observation_ids: '相关观测',
+  provenance_scope: '来源归属', this_work: '本文研究', cited_work: '引用研究', mixed: '本文与引用混合',
+  extraction_origin: '证据载体', text: '正文', table: '表格', figure_caption: '图注', measured: '实测',
+  predicted: '模型预测', simulation: '模拟计算', derived: '计算推得', scalar: '单个数值', range: '范围',
+  yield: '产率', replicate_count: '重复实验次数', operation_labels: '操作名称', input_intermediate_ids: '中间投料',
+  output_intermediate_id: '中间产物', simultaneous_processes: '同时进行的操作', per_sample_values: '各样品取值',
+  temperature_by_sample: '各样品温度', cooling_protocol: '冷却方式', repeat_count: '重复次数',
+  endpoint_test_method: '终点判定方法', composition: '组成', probe: '探测介质', image_metadata: '图像信息',
+  analysis_method: '分析方法', analysis_methods: '分析方法', excitation: '激发条件', temperature_program: '温度程序',
+  high_resolution_regions: '高分辨测量范围', component_mode: '组分模式', adsorptives: '吸附质', temperatures: '各测量温度',
+  free_space_measurement: '空余体积测定', ordered_species_pair: '组分比', selectivity_definition: '选择性定义', feed: '进料',
+  pressure_domain: '压力范围', pressure_basis: '压力口径', pressure_max_explicit_in_results: '结果中的最高压力',
+  loading_unit_reported: '负载量单位', loading_definition: '负载量定义', mass_basis: '质量基准', equilibrium_criterion: '平衡判据',
+  input_temperatures: '计算所用温度', loading_domain: '负载量范围', bed_type: '床层类型', bed: '床层条件',
+  flow: '流动条件', detector: '检测器', breakthrough_threshold: '穿透阈值', subject_scope: '计算对象', software: '软件',
+  level_of_theory: '计算理论水平', binding_energy_definition: '结合能定义', input_files: '计算输入文件',
+  method_reported: '原文所述方法', purity_value: '纯度数值', purity_unit: '纯度单位', reported_ratio_part: '原文配比',
+  mole_fraction: '摩尔分数', mole_fraction_derived: '推得的摩尔分数', figure_panels: '图中分图', magnifications: '放大倍数',
+  scale_bars: '比例尺', accelerating_voltage: '加速电压', working_distance: '工作距离', sample_specific_assignment: '绑定到具体样品',
+  model_description: '模型说明', manufacturer: '制造商', manufacturer_reported: '原文制造商', manufacturer_normalized: '统一制造商名称',
+  model: '型号', normalization_status: '名称统一状态', derived_metric: '推得指标', sign_convention: '正负号约定',
+  reported_assignment: '原文归属', numerator_entity_id: '分子对应物质', denominator_entity_id: '分母对应物质',
+  preferential_component_entity_id: '优先组分', minimum: '最小值', maximum: '最大值'
 }
 
-/** 将规范字段翻译为阅读标签，原始键仍由字段树保留。 */
+/** 将规范字段翻译为阅读标签，论文自定义术语沿用文件写法。 */
 export function experimentLabel(key) {
-  return experimentFields[key] || labels[key] || String(key ?? '').replaceAll('_', ' ')
+  if (Object.hasOwn(experimentFields, key)) return experimentFields[key]
+  if (Object.hasOwn(labels, key)) return labels[key]
+  return String(key ?? '').replaceAll('_', ' ')
 }
 
 /** 统一数量概览中的单位写法。 */
@@ -73,11 +127,12 @@ export function experimentValue(value) {
   if (value == null) return '未记录'
   if (Array.isArray(value)) return value.map(experimentValue).join(' · ')
   if (typeof value !== 'object') return experimentUnit(value)
-  if (value.reported_value != null) return [value.reported_value, experimentUnit(value.reported_unit)].join(' ').trim()
   if (value.raw_text) return value.raw_text
-  const unit = experimentUnit(value.unit_canonical || value.unit_raw || value.unit)
+  const unit = experimentUnit(value.unit_raw ?? value.reported_unit ?? value.unit ?? (value.normalized_value == null ? value.unit_canonical : null))
+  if (value.reported_value != null) return [value.reported_value, unit].join(' ').trim()
   if (value.minimum != null && value.maximum != null) return (value.minimum + '–' + value.maximum + ' ' + unit).trim()
-  if (value.value != null) return ((value.operator && value.operator !== '=' ? value.operator : '') + String(value.value) + ' ' + unit).trim()
+  const operator = { eq: '', '=': '', approx: '≈', gt: '>', ge: '≥', lt: '<', le: '≤' }[value.operator] ?? value.operator ?? ''
+  if (value.value != null) return (operator + String(value.value) + ' ' + unit).trim()
   return Object.entries(value).map(([key, item]) => experimentLabel(key) + ' ' + experimentValue(item)).join(' · ')
 }
 
@@ -243,40 +298,7 @@ export function experimentEvidenceMarkdown(quote, record, evidenceId) {
   return experimentEvidencePreview(quote, record, evidenceId).content
 }
 
-/** 按实验用途归类审核记录，保留未知方法的原始名称。 */
-export function experimentCategory(method) {
-  if (['equilibrium_isotherm', 'mixture_prediction', 'isosteric_heat_derivation', 'isotherm_model_fit'].includes(method)) return 'adsorption'
-  if (['breakthrough', 'computational_adsorption'].includes(method)) return 'breakthrough'
-  return 'measurement'
-}
-
-/** 提取已报告的测试条件供就地展开。 */
-export function experimentMethodFacts(run) {
-  const prep = run.preconditioning
-  const program = run.temperature_program
-  const instrument = run.instrument
-  return [
-    ['仪器', typeof instrument === 'string' ? instrument :
-      instrument?.model || instrument?.manufacturer_reported || instrument?.manufacturer || instrument?.manufacturer_normalized],
-    ['方法', run.measurement_method || run.method],
-    ['测试温度', (run.temperatures || [run.probe?.temperature || run.temperature]).filter(value => value != null).map(experimentValue).join('、')],
-    ['测试压力', run.pressure == null ? '' : experimentValue(run.pressure)],
-    ['测试前处理', prep && Object.entries(prep).filter(([, value]) => value != null).map(([key, value]) => experimentLabel(key) + ' ' + experimentValue(value)).join(' · ')],
-    ['升温范围', program && [program.start, program.end].filter(value => value != null).map(experimentValue).join(' 至 ')],
-    ['升温速率', program?.heating_rate && experimentValue(program.heating_rate)]
-  ].filter(([, value]) => value)
-}
-
-/** 使用当前批次的温度呈现制备条件。 */
-export function experimentStepConditions(operation, sample) {
-  const { temperature_by_sample, ...conditions } = operation.conditions || {}
-  const temperature = temperature_by_sample?.[sample?.sample_batch_id]
-  if (temperature != null) conditions.temperature = temperature
-  return Object.entries(conditions).filter(([, value]) => value != null)
-    .map(([key, value]) => experimentLabel(key) + ' ' + experimentValue(value)).join(' · ')
-}
-
-/** 读取规范观测的指标和取值，供显示单位核对。 */
+/** 读取规范观测的指标和取值，供结果查找。 */
 export function experimentObservationValues(observation) {
   const values = []
   const add = (metric, value) => {
