@@ -36,7 +36,6 @@
           <article v-for="item in displayedObservations" :key="item.observation_id" class="data-row">
             <header>
               <h3>{{ observationTitle(item) }}</h3>
-              <button v-if="refsFor(item).length || usableLinks(item).some(record => record.evidence_ids.length)" type="button" class="text-link" @click="openObservationSource(item)">查看出处</button>
             </header>
             <template v-if="hasCorrection(item)">
               <p v-if="!usableLinks(item).length" class="muted">该观测的记录已排除。</p>
@@ -46,19 +45,19 @@
                     {{ experimentLabel(record.metric) }}<small v-if="record.sample">{{ record.sample }}</small>
                     <small v-if="reviewStatus[record.status]">{{ reviewStatus[record.status] }}</small>
                   </dt>
-                  <dd><ExperimentStructureFields :value="{ result: record.result, method: record.test, conditions: record.conditions }" :names="names" /></dd>
+                  <dd><ExperimentStructureFields :value="{ result: record.result, method: record.test, conditions: record.conditions }" :names="names"
+                    :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" /></dd>
                 </template>
               </dl>
               <details>
                 <summary>查看原提取内容</summary>
-                <ExperimentStructureFields :value="item" :names="names" />
+                <ExperimentStructureFields :value="item" :names="names" :active-row="selection.rowId" @source="openFieldSource(item, $event)" />
               </details>
             </template>
-            <ExperimentStructureFields v-else :value="observationFields(item)" :names="names" />
-            <div v-if="usableLinks(item).length" class="record-actions">
+            <ExperimentStructureFields v-else :value="observationFields(item)" :names="names" :active-row="selection.rowId" @source="openFieldSource(item, $event)" />
+            <div v-if="canManage && usableLinks(item).length" class="record-actions">
               <div v-for="record in usableLinks(item)" :key="record.record_id">
-                <button v-if="usableLinks(item).length > 1 && record.evidence_ids.length" type="button" class="text-link" @click="openReviewSource(record)">{{ experimentLabel(record.metric) }}的出处</button>
-                <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改<template v-if="usableLinks(item).length > 1"> {{ experimentLabel(record.metric) }}{{ record.sample ? ' · ' + record.sample : '' }}</template></button>
+                <button type="button" class="text-link" @click="openEditor(record)">修改<template v-if="usableLinks(item).length > 1"> {{ experimentLabel(record.metric) }}{{ record.sample ? ' · ' + record.sample : '' }}</template></button>
               </div>
             </div>
           </article>
@@ -67,15 +66,14 @@
               <h3>{{ [record.sample, experimentLabel(record.metric)].filter(Boolean).join(' · ') }}</h3>
               <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
             </header>
-            <ExperimentStructureFields :value="{ result: record.result, conditions: record.conditions, method: record.test }" :names="names" />
-            <button v-if="record.evidence_ids.length" type="button" class="text-link" @click="openReviewSource(record)">查看出处</button>
+            <ExperimentStructureFields :value="{ result: record.result, conditions: record.conditions, method: record.test }" :names="names"
+              :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" />
           </article>
           <p v-if="!displayedObservations.length && !displayedManualMeasurements.length" class="muted">没有匹配的观测结果。</p>
         </template>
 
         <template v-else>
           <section v-for="collection in currentCollections" :key="collection">
-            <h3 v-if="view === 'samples'">{{ collectionTitles[collection] }}</h3>
             <div v-if="collectionItems(collection).length > 1" class="options" aria-label="选择记录">
               <button v-for="(item, index) in collectionItems(collection)" :key="index" type="button"
                 :aria-pressed="index === chosenIndex(collection)" @click="chooseItem(collection, index)">{{ recordTitle(collection, item) }}</button>
@@ -84,32 +82,30 @@
               <article class="data-row">
                 <header>
                   <h3>{{ collection === 'document' ? '论文信息' : recordTitle(collection, item) }}</h3>
-                  <button v-if="refsFor(item).length" type="button" class="text-link" @click="openSource(item)">查看出处</button>
                 </header>
                 <ExperimentCurvePreview v-if="collection === 'series_sets'" :key="item.series_set_id" :curve="item" :names="names" />
-                <ExperimentStructureFields :value="readingFields(collection, item)" :names="names" />
+                <ExperimentStructureFields :value="readingFields(collection, item)" :names="names" :active-row="selection.rowId" @source="openFieldSource(item, $event)" />
               </article>
               <template v-if="collection === 'synthesis_routes'">
                 <article v-for="step in item.operations" :key="step.operation_id" class="data-row">
                   <header>
                     <h3>{{ step.sequence }}. {{ step.operation_labels?.map(experimentLabel).join('、') || step.label || experimentLabel(step.operation_type) }}</h3>
-                    <button v-if="refsFor(step).length" type="button" class="text-link" @click="openSource(step)">查看出处</button>
                   </header>
-                  <ExperimentStructureFields :value="stepFields(step)" :names="names" />
+                  <ExperimentStructureFields :value="stepFields(step)" :names="names" :active-row="selection.rowId" @source="openFieldSource(step, $event)" />
                   <dl v-if="hasCorrection(step)" class="reviewed-values">
                     <template v-for="record in usableLinks(step)" :key="record.record_id">
                       <dt>{{ record.sample }}</dt>
                       <dd>
                         {{ experimentLabel(record.metric) }}<small v-if="reviewStatus[record.status]">{{ reviewStatus[record.status] }}</small>
-                        <ExperimentStructureFields :value="{ method: record.test, conditions: record.conditions }" :names="names" />
+                        <ExperimentStructureFields :value="{ method: record.test, conditions: record.conditions }" :names="names"
+                          :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" />
                       </dd>
                     </template>
                   </dl>
                   <p v-if="hasCorrection(step) && !usableLinks(step).length" class="muted">该步骤的样品记录已排除。</p>
-                  <div v-if="usableLinks(step).length" class="record-actions">
+                  <div v-if="canManage && usableLinks(step).length" class="record-actions">
                     <div v-for="record in usableLinks(step)" :key="record.record_id">
-                      <button type="button" class="text-link" @click="openReviewSource(record)">{{ record.sample }}的出处</button>
-                      <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
+                      <button type="button" class="text-link" @click="openEditor(record)">修改 {{ record.sample }}</button>
                     </div>
                   </div>
                 </article>
@@ -123,15 +119,15 @@
                 <h3>{{ [record.sample, experimentLabel(record.metric)].filter(Boolean).join(' · ') }}</h3>
                 <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
               </header>
-              <ExperimentStructureFields :value="{ conditions: record.conditions, method: record.test }" :names="names" />
-              <button v-if="record.evidence_ids.length" type="button" class="text-link" @click="openReviewSource(record)">查看出处</button>
+              <ExperimentStructureFields :value="{ conditions: record.conditions, method: record.test }" :names="names"
+                :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" />
             </article>
           </template>
         </template>
       </main>
 
       <aside ref="sourcePane" class="paper-source" aria-label="原文摘录">
-        <h2>原文摘录</h2>
+        <h2>原文摘录<template v-if="selection.label"> · {{ selection.label }}</template></h2>
         <button type="button" class="text-link mobile-return" @click="mainPane?.scrollIntoView({ block: 'start' })">返回结果</button>
         <div v-if="selection.sources.length > 1 || (selection.sources.length && !activeSource)" class="options" aria-label="选择出处">
           <button v-for="source in selection.sources" :key="source.evidence_id" type="button"
@@ -140,7 +136,7 @@
         <section v-if="activeSource">
           <p class="muted">{{ activeSource.page ? 'PDF 第 ' + activeSource.page + ' 页' : '' }}<template v-if="activeSource.printed_page"> · 印刷第 {{ activeSource.printed_page }} 页</template></p>
           <h3>{{ activeSource.location || activeSource.section || sourceLabel(activeSource) }}</h3>
-          <MarkdownPreview :content="sourcePreview.content" :highlight-text="sourcePreview.highlight"
+          <MarkdownPreview :content="activeSource.preview.content" :highlight-text="activeSource.preview.highlight"
             compact @rendered="revealHighlight" />
         </section>
         <p v-else class="muted">{{ sourcePlaceholder }}</p>
@@ -156,12 +152,12 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
 import {
-  experimentEvidenceMatches, experimentEvidencePreview, experimentEvidenceTargets, experimentLabel,
-  experimentObservationValues, experimentSourceImage, experimentValue
+  experimentEvidencePreview, experimentFieldEvidenceTargets, experimentLabel, experimentObservationValues,
+  experimentPreviewMatches, experimentSourceImage, experimentValue
 } from '@/utils/experimentPresentation'
 import ExperimentCorrectionQueue from './ExperimentCorrectionQueue.vue'
 import ExperimentCurvePreview from './ExperimentCurvePreview.vue'
@@ -176,19 +172,20 @@ const props = defineProps({
 })
 
 const titles = {
-  document: '论文题录', entities: '物质名录', samples: '材料与样品', preparation: '制备步骤',
+  document: '论文题录', entities: '物质名录', materials: '材料类别', sampleRecipes: '样品配方', sampleStates: '样品状态',
+  preparation: '制备步骤',
   experiments: '实验与计算', curves: '图与曲线', observations: '观测与结果', claims: '机理解释'
 }
 const viewCollections = {
-  document: ['document'], entities: ['chemical_entities'], samples: ['material_identities', 'sample_batches', 'sample_states'],
+  document: ['document'], entities: ['chemical_entities'], materials: ['material_identities'],
+  sampleRecipes: ['sample_batches'], sampleStates: ['sample_states'],
   preparation: ['synthesis_routes'], experiments: ['experiment_runs'], curves: ['series_sets'],
   observations: ['observations'], claims: ['mechanism_claims']
 }
-const collectionTitles = { material_identities: '材料类别', sample_batches: '样品配方与批次', sample_states: '样品状态' }
 const reviewStatus = { edited: '已修改', confirmed: '已人工确认' }
 const groups = [
   { title: '论文', views: ['document'] },
-  { title: '材料与制备', views: ['entities', 'samples', 'preparation'] },
+  { title: '材料与制备', views: ['entities', 'materials', 'sampleRecipes', 'sampleStates', 'preparation'] },
   { title: '实验与结果', views: ['experiments', 'curves', 'observations', 'claims'] }
 ]
 const view = ref('document')
@@ -196,7 +193,7 @@ const chosen = ref({})
 const query = ref('')
 const selectedGroup = ref('')
 const reviewOpened = ref(false)
-const emptySelection = () => ({ opened: false, sources: [], recordId: '', sourceId: '', targets: [] })
+const emptySelection = () => ({ rowId: '', label: '', sources: [], sourceId: '' })
 const selection = ref(emptySelection())
 const sourcePane = ref(null)
 const mainPane = ref(null)
@@ -241,21 +238,9 @@ const canonicalEvidence = computed(() => new Map((props.paper.evidence || []).ma
   ...source, quote: source.quote_raw, page: source.pdf_page
 }])))
 const reviewEvidence = computed(() => new Map((props.snapshot.evidence || []).map(source => [source.evidence_id, source])))
-const selectedRecord = computed(() => records.value.find(record => record.record_id === selection.value.recordId))
 const tableSource = source => /^\s*(?:<table\b|\|)/i.test(source.quote)
 const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId))
-const sourcePlaceholder = computed(() => {
-  if (selection.value.sources.length) return '请选择要查看的出处。'
-  if (!selection.value.opened) return '点击记录的「查看出处」。'
-  return view.value === 'entities' ? '暂无可定位到该物质的原文摘录。' : '这条记录未关联原文摘录。'
-})
-const sourcePreview = computed(() => {
-  const source = activeSource.value
-  const image = source && experimentSourceImage(source)
-  if (image) return { content: `![原图](${image})`, highlight: '' }
-  const targets = targetsForSource(selection.value.targets, source?.evidence_id)
-  return experimentEvidencePreview(source?.quote, selectedRecord.value, source?.evidence_id, targets)
-})
+const sourcePlaceholder = computed(() => selection.value.rowId ? '这一行暂无可定位的原文摘录。' : '点击数据行查看原文出处。')
 const searchTerms = computed(() => searchable(query.value).trim().split(/\s+/).filter(Boolean))
 const observationGroups = computed(() => {
   const groups = new Map()
@@ -285,6 +270,7 @@ const displayedManualMeasurements = computed(() => manualMeasurements.value.filt
 
 if (!collectionItems('document').length) view.value = navigation.value[0]?.views[0] || 'review'
 reviewOpened.value = view.value === 'review'
+watch(query, () => { selection.value = emptySelection() })
 
 function collectionItems(collection) {
   return collection === 'document' ? (props.paper.document ? [props.paper.document] : []) : props.paper[collection] || []
@@ -377,14 +363,15 @@ function sourceLabel(source) {
 function changeView(key) {
   view.value = key
   if (key === 'review') reviewOpened.value = true
-  if (key === 'curves') openSource(selectedItems('series_sets')[0], false)
+  if (key === 'curves') openCurveSource(selectedItems('series_sets')[0])
   else selection.value = emptySelection()
   if (mainPane.value) mainPane.value.scrollTop = 0
 }
 
 function chooseItem(collection, index) {
   chosen.value[collection] = index
-  openSource(collectionItems(collection)[index], false)
+  if (collection === 'series_sets') openCurveSource(collectionItems(collection)[index])
+  else selection.value = emptySelection()
 }
 
 function chooseGroup(id) {
@@ -405,43 +392,54 @@ function curveImageSource(item, sources) {
   return !figure || !linkedFigure || figure === linkedFigure ? images[0] : null
 }
 
-function targetsForSource(targets, evidenceId) {
-  return targets.filter(target => target.evidenceIds.includes(evidenceId))
+function imageExcerpt(source) {
+  return { ...source, preview: { content: `![原图](${experimentSourceImage(source)})`, highlight: '' } }
 }
 
-function openSource(item, reveal = true) {
-  const entity = view.value === 'entities'
-  const targets = entity
-    ? [item.reported_name, item.canonical_name, item.display_formula, item.formula_ascii].filter(Boolean)
-      .map(text => ({ text, evidenceIds: item.evidence_ids, entityName: true }))
-    : experimentEvidenceTargets(item)
-  const locatesValue = source => experimentEvidenceMatches(source.quote, null, source.evidence_id, targetsForSource(targets, source.evidence_id))
-  const linked = refsFor(item)
-  const sources = entity ? linked.filter(locatesValue) : linked
-  const excerpts = item.series_set_id ? sources.filter(source => !experimentSourceImage(source)) : sources
-  const active = entity ? sources.find(source => !tableSource(source)) || sources[0]
-    : curveImageSource(item, sources) || excerpts.find(source => tableSource(source) && locatesValue(source)) ||
-      excerpts.find(source => !tableSource(source) && locatesValue(source)) || excerpts.find(tableSource) || excerpts[0]
-  selection.value = {
-    ...emptySelection(), opened: true, sources, targets, sourceId: active?.evidence_id || ''
+function openCurveSource(item) {
+  const image = curveImageSource(item, refsFor(item))
+  selection.value = image ? { ...emptySelection(), sources: [imageExcerpt(image)], sourceId: image.evidence_id } : emptySelection()
+  positionSource(false)
+}
+
+/** 只有指标和取值都一致的结果行可以沿用已核对的表格坐标。 */
+function checkedCellsFor(item, row) {
+  if (!item.observation_id || !['value', 'result'].includes(row.field)) return new Map()
+  const metric = row.metric === 'result' ? item.metric_id : row.metric || item.metric_id
+  const value = experimentValue(row.value)
+  const cells = new Map()
+  for (const record of usableLinks(item)) {
+    if (experimentLabel(record.metric) !== experimentLabel(metric) || record.result !== value) continue
+    for (const [id, position] of Object.entries(record.table_cells || {})) {
+      const ref = reviewEvidence.value.get(id)?.canonical_evidence_id
+      if (!ref) continue
+      const previous = cells.get(ref)
+      const same = previous && previous[0] === position[0] && previous[1] === position[1]
+      cells.set(ref, !cells.has(ref) || same ? position : null)
+    }
   }
-  positionSource(reveal)
+  return cells
 }
 
-/** 单条测量的出处可以使用服务器核对过的表格位置。 */
-function openObservationSource(item) {
-  const [record, second] = usableLinks(item).filter(record => record.evidence_ids.length)
-  if (record && (!second || !refsFor(item).length)) openReviewSource(record)
-  else openSource(item)
-}
+/** 只从该字段关联的证据生成预览，切换字段时替换整组出处。 */
+function openFieldSource(item, row) {
+  const sourceMap = item.record_id ? reviewEvidence.value : canonicalEvidence.value
+  const targets = experimentFieldEvidenceTargets({ ...row, metric: row.metric || item.metric_id || row.field })
+  const checkedCells = checkedCellsFor(item, row)
+  const linked = row.evidenceIds.map(id => sourceMap.get(id)).filter(source => source && checkedCells.get(source.evidence_id) !== null)
+  const excerpts = linked.map(source => {
+    const position = checkedCells.get(source.evidence_id)
+    const record = position ? { result: experimentValue(row.value), table_cells: { [source.evidence_id]: position } }
+      : item.record_id && row.field === 'result' ? item : null
+    return { ...source, preview: experimentEvidencePreview(source.quote, record, source.evidence_id, targets) }
+  }).filter(source => experimentPreviewMatches(source.preview))
 
-function openReviewSource(record) {
-  const sources = record.evidence_ids.map(id => reviewEvidence.value.get(id)).filter(Boolean)
-  const located = record.kind === 'measurement'
-    ? sources.filter(source => experimentEvidenceMatches(source.quote, record, source.evidence_id)) : []
-  const excerpts = located.length ? located : sources
-  const active = excerpts.find(tableSource) || excerpts[0]
-  selection.value = { ...emptySelection(), opened: true, sources: excerpts, recordId: record.record_id, sourceId: active?.evidence_id || '' }
+  const curves = item.series_set_id && row.field === 'figure' ? [item]
+    : /^series_set_ids?$/.test(row.field) ? collectionItems('series_sets').filter(curve => row.referenceIds.includes(curve.series_set_id)) : []
+  const images = curves.map(curve => curveImageSource(curve, refsFor(curve))).filter(Boolean).map(imageExcerpt)
+  const sources = [...new Map([...excerpts, ...images].map(source => [source.evidence_id, source])).values()]
+  const active = images[0] || excerpts.find(tableSource) || excerpts[0]
+  selection.value = { rowId: row.id, label: row.label, sources, sourceId: active?.evidence_id || '' }
   positionSource(true)
 }
 
@@ -459,7 +457,7 @@ function positionSource(reveal) {
 
 /** 原文高亮只滚动右栏，桌面上继续保留当前阅读位置。 */
 function revealHighlight(content) {
-  if (content !== sourcePreview.value.content) return
+  if (content !== activeSource.value?.preview.content) return
   const pane = sourcePane.value
   const mark = pane?.querySelector('mark')
   if (!mark || window.matchMedia('(max-width: 760px)').matches) return
@@ -485,7 +483,7 @@ function onSaved(record) {
   editorOpen.value = false
   message.success(record.status === 'pending' ? '已保存到人工校对。' : record.status === 'excluded' ? '已排除该记录。' : '实验记录已保存。')
   if (record.status === 'pending') changeView('review')
-  else if (selection.value.recordId === record.record_id) openReviewSource(record)
+  else selection.value = emptySelection()
 }
 </script>
 

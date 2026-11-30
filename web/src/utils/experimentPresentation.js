@@ -296,30 +296,16 @@ function locateTableResult(table, record, evidenceId) {
   return matches.length === 1 ? matches[0] : null
 }
 
-const excerptFields = new Set(['title', 'reported_name', 'reported_family_name', 'route_name', 'method', 'result', 'claim', 'equation_reported', 'operation_type'])
-const separateSources = new Set(['evidence_ids', 'operations', 'data_points'])
-
-/** 收集当前记录有出处的原文写法及量值，步骤及数值点沿自己的记录查看。 */
-export function experimentEvidenceTargets(item) {
-  const targets = []
-  function visit(value, key, evidenceIds) {
-    if (Array.isArray(value)) {
-      value.forEach(entry => visit(entry, key, evidenceIds))
-    } else if (value && typeof value === 'object') {
-      const refs = value.evidence_ids || evidenceIds
-      if (value.raw_text) {
-        targets.push({ text: value.raw_text, metric: key, value: value.value, unit: value.unit_raw ?? value.unit, operator: value.operator, evidenceIds: refs })
-      } else {
-        for (const [field, entry] of Object.entries(value)) {
-          if (!separateSources.has(field)) visit(entry, field === 'value' ? value.metric_id || field : field, refs)
-        }
-      }
-    } else if (typeof value === 'string' && excerptFields.has(key) && value.trim().length > 2) {
-      targets.push({ text: value, evidenceIds })
+/** 仅使用点击行中的文本或原始取值生成定位目标。 */
+export function experimentFieldEvidenceTargets({ field, metric, value }) {
+  return [value].flat().filter(entry => typeof entry === 'number' || typeof entry === 'string' || entry?.raw_text).map(entry => {
+    if (typeof entry === 'number') return { text: String(entry), value: entry, metric }
+    if (typeof entry === 'string') return { text: entry, metric, tableText: !/^[\s+−-]*\d/.test(entry), method: field === 'method' }
+    return {
+      text: entry.raw_text, metric, value: entry.value ?? entry.reported_value,
+      unit: entry.unit_raw ?? entry.reported_unit ?? entry.unit, operator: entry.operator
     }
-  }
-  visit(item, '', [])
-  return targets
+  })
 }
 
 /** 表格中的限定数值沿用字面出处，等值可按数值与单位核对。 */
@@ -327,11 +313,42 @@ function exactQuantity(target) {
   return Number.isFinite(target.value) && (!target.operator || ['=', 'eq'].includes(target.operator))
 }
 
-/** 从明确取值生成与原文空格形式一致的检索词。 */
-function excerptTerms(target) {
-  return exactQuantity(target) && target.unit
-    ? [target.value + ' ' + target.unit, target.value + target.unit]
-    : [target.text]
+/** 统一等式的排版记号，保留变量、运算及连接顺序。 */
+function equationKey(value) {
+  return value.trim().replace(/,?\s*\\(?:quad|qquad)\s*\(\d+\)\s*$/, '')
+    .replace(/\\(?:tag|label)\{[^{}]+\}\s*$/, '')
+    .replace(/\\(?:lg|ln|log)\b/g, match => match.slice(1))
+    .replace(/\\operatorname\{(lg|ln|log)\}/g, '$1')
+    .replace(/\\frac\{(\d+)\}\{([A-Za-z])\}/g, '$1/$2')
+    .replace(/_\{([A-Za-z0-9]+)\}/g, '_$1')
+    .replace(/\^\((\d+\/[A-Za-z])\)/g, '^{$1}')
+    .replace(/\((\d+\/[A-Za-z])\)/g, '$1')
+    .replace(/(?:\\cdot|[·×*])\s*(?=[A-Za-z])/g, '')
+    .replace(/\s+/g, '')
+}
+
+/** 对齐原文等式时高亮完整公式；方法可定位有足够内容的原文分句。 */
+function excerptTerms(target, quote) {
+  if (exactQuantity(target) && target.unit) return [target.value + ' ' + target.unit, target.value + target.unit]
+  const terms = [target.text]
+  if (target.text.includes('=')) {
+    const pieces = splitMathSegments(target.text).flatMap(part => part.type === 'math' ? [part.latex] :
+      [...part.text.matchAll(inlineNotation)].map(match => match[0]))
+    const equations = [target.text, ...pieces].filter(value => value.includes('=')).map(equationKey)
+    for (const part of splitMathSegments(quote)) {
+      if (part.type === 'math' && equations.includes(equationKey(part.latex))) terms.push('$' + part.latex.trim() + '$')
+    }
+  }
+  if (target.method) {
+    for (const clause of target.text.split(/[，,。；;\n]/)) {
+      const word = clause.replace(/\s/g, '')
+      if (word.length < 8) continue
+      const pattern = Array.from(word, char => char.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')).join('\\s*')
+      const match = new RegExp(pattern).exec(quote)
+      if (match) terms.push(match[0])
+    }
+  }
+  return terms
 }
 
 /** 同一表格只标记指标、原始单位和取值共同定位的唯一单元格。 */
@@ -361,10 +378,8 @@ function locateCanonicalTableResults(table, targets) {
   return matched
 }
 
-/** 表格核对唯一交点，正文复用逐字高亮定位当前结果。 */
-export function experimentEvidenceMatches(quote, record, evidenceId, targets = []) {
-  if (!quote || (!record?.result && !targets.length)) return false
-  const preview = experimentEvidencePreview(quote, record, evidenceId, targets)
+/** 只保留实际能在预览中形成高亮的出处。 */
+export function experimentPreviewMatches(preview) {
   if (preview.matched) return true
   if (!preview.highlight.length) return false
   const html = DOMPurify.sanitize(evidenceMarkdownRenderer.render(preview.content))
@@ -386,7 +401,8 @@ export function experimentEvidencePreview(quote, record, evidenceId, targets = [
   if (!table) {
     const content = /^(?:\\(?:frac|ln)\b|[A-Za-z]\s*=.*\\frac\b)/.test(text.trim())
       ? '$$\n' + text + '\n$$' : mathMarkdown(text)
-    return { content, table: false, highlight: record ? record.result || record.metric : targets.flatMap(excerptTerms) }
+    const highlight = targets.length ? targets.flatMap(target => excerptTerms(target, text)) : record?.result || record?.metric || ''
+    return { content, table: false, highlight }
   }
   const target = locateTableResult(table, record, evidenceId)
   const marked = new Set(record ? (target ? [target] : []) : locateCanonicalTableResults(table, targets))
@@ -398,7 +414,7 @@ export function experimentEvidencePreview(quote, record, evidenceId, targets = [
         (marked.has(cell) ? '<mark class="markdown-text-highlight">' + content + '</mark>' : content) + '</' + tag + '>'
     }).join('') + '</tr>'
   ).join('') + '</table>'
-  const highlight = targets.filter(target => target.entityName).map(target => target.text)
+  const highlight = targets.filter(target => target.tableText).map(target => target.text)
   return { content, table: true, matched: marked.size > 0, highlight }
 }
 

@@ -5,33 +5,46 @@
       <summary>查看文件中的换算值</summary>
       <ExperimentText :text="converted" />
     </details>
-    <ExperimentStructureFields v-if="Object.keys(quantityContext).length" :value="quantityContext" :names="names" />
+    <ExperimentStructureFields v-if="Object.keys(quantityContext).length" :value="quantityContext" :names="names"
+      :active-row="activeRow" :evidence-ids="scopeIds" @source="emit('source', $event)" />
   </div>
   <ul v-else-if="list.length" class="paper-values">
     <li v-for="(item, index) in list" :key="index">
-      <ExperimentStructureFields :value="item" :names="names" :field="field" />
+      <ExperimentStructureFields :value="item" :names="names" :field="field"
+        :active-row="activeRow" :evidence-ids="scopeIds" @source="emit('source', $event)" />
     </li>
   </ul>
   <dl v-else-if="pairs.length" class="paper-facts">
-    <template v-for="[key, item] in pairs" :key="key">
-      <dt>{{ names.get(key) || experimentLabel(key) }}</dt>
-      <dd><ExperimentStructureFields :value="item" :names="names" :field="key" /></dd>
-    </template>
+    <div v-for="[key, item] in pairs" :key="key" class="fact-row"
+      :class="{ 'has-source': isFieldRow(item), 'is-selected': activeRow === rowId(key) }" @click="clickRow($event, key, item)">
+      <dt>
+        <button v-if="isFieldRow(item)" type="button" :aria-pressed="activeRow === rowId(key)" @click.stop="selectRow(key, item)">{{ rowLabel(key) }}</button>
+        <template v-else>{{ rowLabel(key) }}</template>
+      </dt>
+      <dd>
+        <ExperimentStructureFields :value="item" :names="names" :field="key"
+          :active-row="activeRow" :evidence-ids="scopeIds" @source="emit('source', $event)" />
+      </dd>
+    </div>
   </dl>
   <span v-else-if="text && field === 'doi'">{{ text }}</span>
   <ExperimentText v-else-if="text" :text="text" :formula="formulaField" />
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, useId } from 'vue'
 import { experimentLabel, experimentUnit, experimentValue } from '@/utils/experimentPresentation'
 import ExperimentText from './ExperimentText.vue'
 
 const props = defineProps({
   value: { default: null },
   field: { type: String, default: '' },
-  names: { type: Map, required: true }
+  names: { type: Map, required: true },
+  activeRow: { type: String, default: '' },
+  evidenceIds: { type: Array, default: () => [] }
 })
+const emit = defineEmits(['source'])
+const scope = useId()
 const formulaField = computed(() => /(?:equation|expression|公式|方程|表达式)/i.test(props.field))
 const internal = new Set(['evidence_ids', 'record_id', 'document_id', 'observation_id', 'claim_id', 'operation_id',
   'reagent_use_id', 'route_id', 'observation_ids', 'normalized_value', 'normalized_unit', 'unit_canonical'])
@@ -43,10 +56,14 @@ const categories = new Set(['article_type', 'provenance_scope', 'extraction_orig
   'composition_basis', 'normalization_status'])
 const isReference = key => key.endsWith('_id') && key !== 'metric_id' || key.endsWith('_ids')
 const object = computed(() => props.value && typeof props.value === 'object' && !Array.isArray(props.value) ? props.value : null)
+const scopeIds = computed(() => object.value?.evidence_ids || props.evidenceIds)
+const rowId = key => scope + ':' + key
+const rowLabel = key => props.names.get(key) || experimentLabel(key)
+const isQuantity = value => value && (typeof value.value === 'number' || typeof value.value === 'string' || value.reported_value != null ||
+  value.minimum != null && value.maximum != null || value.raw_text != null)
 const quantity = computed(() => {
   const value = object.value
-  if (!value || !(value.value != null || value.reported_value != null ||
-    value.minimum != null && value.maximum != null || value.raw_text != null)) return ''
+  if (!isQuantity(value)) return ''
   const unit = value.unit_raw ?? value.reported_unit ?? value.unit ?? (value.normalized_value == null ? value.unit_canonical : null)
   const reported = experimentValue(value)
   return value.raw_text && unit && /^[-+−<>~≤≥≈\d.eE\s]+$/.test(value.raw_text) ? reported + ' ' + experimentUnit(unit) : reported
@@ -60,6 +77,28 @@ const converted = computed(() => {
   return numbers.minimum != null && numbers.maximum != null ? experimentValue({ ...numbers, unit }) : ''
 })
 const quantityContext = computed(() => Object.fromEntries(pairs.value.filter(([key]) => !quantityFields.has(key))))
+
+/** 标量、带量值的对象和简单列表各自对应一行。 */
+function isFieldRow(value) {
+  if (Array.isArray(value)) return value.every(item => item == null || typeof item !== 'object')
+  return typeof value !== 'object' || isQuantity(value)
+}
+
+/** 本行的证据优先于上层，关联编号按页面所显示的名称定位。 */
+function selectRow(field, value) {
+  const referenceIds = isReference(field) ? [value].flat() : []
+  emit('source', {
+    id: rowId(field), field, label: rowLabel(field),
+    metric: field === 'value' ? object.value?.metric_id : field,
+    value: referenceIds.length ? referenceIds.map(id => props.names.get(id)).filter(Boolean) : value,
+    evidenceIds: value?.evidence_ids || scopeIds.value,
+    referenceIds
+  })
+}
+
+function clickRow(event, field, value) {
+  if (isFieldRow(value) && event.target.closest('.fact-row') === event.currentTarget && !event.target.closest('button, a, summary')) selectRow(field, value)
+}
 
 /** 只呈现有值的字段，引用使用同一修订的记录名称。 */
 function visible(value, key = '') {
@@ -87,12 +126,18 @@ const text = computed(() => Array.isArray(props.value) ? props.value.filter(item
 </script>
 
 <style scoped lang="less">
-.paper-facts { display: grid; grid-template-columns: minmax(90px, 145px) minmax(0, 1fr); margin: 0; }
-.paper-facts > dt, .paper-facts > dd { margin: 0; padding: 6px 0; border-bottom: 1px solid var(--gray-150); overflow-wrap: anywhere; }
-.paper-facts > dt { padding-right: 12px; color: var(--color-text-secondary); }
-.paper-facts .paper-facts { grid-template-columns: minmax(80px, 125px) minmax(0, 1fr); }
-.paper-facts .paper-facts > dt, .paper-facts .paper-facts > dd { padding-block: 3px; }
-.paper-facts .paper-facts > dt:last-of-type, .paper-facts .paper-facts > dd:last-child { border: 0; }
+.paper-facts { --fact-columns: minmax(90px, 145px) minmax(0, 1fr); margin: 0; }
+.fact-row { display: grid; grid-template-columns: var(--fact-columns); border-bottom: 1px solid var(--gray-150); }
+.fact-row > dt, .fact-row > dd { margin: 0; padding: 6px 0; overflow-wrap: anywhere; }
+.fact-row > dt { padding-right: 12px; color: var(--color-text-secondary); }
+.fact-row > dt > button { padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
+.fact-row.has-source { cursor: pointer; }
+.fact-row.has-source:hover { background: var(--gray-50); }
+.fact-row.is-selected, .fact-row.is-selected:hover { background: var(--main-50); }
+.fact-row.is-selected > dt { color: var(--main-color); }
+.paper-facts .paper-facts { --fact-columns: minmax(80px, 125px) minmax(0, 1fr); }
+.paper-facts .paper-facts > .fact-row > dt, .paper-facts .paper-facts > .fact-row > dd { padding-block: 3px; }
+.paper-facts .paper-facts > .fact-row:last-child { border-bottom: 0; }
 .paper-values { margin: 0; padding-left: 16px; }
 .paper-values > li + li { margin-top: 7px; }
 .conversion { margin-top: 3px; font-size: 12px; color: var(--color-text-secondary); }
