@@ -308,14 +308,9 @@ export function experimentFieldEvidenceTargets({ field, metric, value }) {
   })
 }
 
-/** 只在解析正文的题录区域找对应原文，避免从正文借用同一数字或词语。 */
-export function experimentBibliographyPreview(markdown, row) {
-  const lines = markdown.split(/\r?\n/, 80)
-  const section = lines.findIndex(line => /^\s*[#>*\s]*(?:摘\s*要|Abstract|引\s*言|Introduction)(?=\s|[*:：]|$)/i.test(line))
-  const excerpt = row.field === 'keywords'
-    ? lines.filter(line => /^\s*[#>*\s]*(?:关\s*键\s*词|key\s*words)\s*[*:：]/i.test(line)).join('\n\n')
-    : section > 0 ? lines.slice(0, section).join('\n').trim() : ''
-  if (!excerpt) return null
+/** 在 JSON 原文证据中核对题录值，保留日期在原文中的写法。 */
+export function experimentBibliographyPreview(source, row) {
+  const excerpt = source.quote
   const targets = experimentFieldEvidenceTargets(row)
   if (row.field.endsWith('_date') && /^\d{4}-\d{2}-\d{2}$/.test(row.value)) {
     const [year, month, day] = row.value.split('-')
@@ -323,7 +318,7 @@ export function experimentBibliographyPreview(markdown, row) {
     const original = excerpt.match(pattern)?.[0]
     if (original) targets.push({ text: original })
   }
-  const preview = experimentEvidencePreview(excerpt, null, '', targets)
+  const preview = experimentEvidencePreview(excerpt, null, source.evidence_id, targets)
   return experimentPreviewMatches(preview) ? preview : null
 }
 

@@ -338,11 +338,16 @@
                 </div>
               </a-form-item>
 
-              <a-form-item v-if="isMilvus" label="知识库聊天模型" name="llm_model_spec">
+              <a-form-item
+                v-if="isMilvus"
+                label="入库模型"
+                name="llm_model_spec"
+                extra="本知识库入库过程中的大模型调用使用此模型。"
+              >
                 <ModelSelectorComponent
                   :model_spec="editForm.llm_model_spec"
                   model-type="chat"
-                  placeholder="选择用于生成实验卡片的本地聊天模型"
+                  placeholder="选择入库模型"
                   clearable
                   @select-model="editForm.llm_model_spec = $event"
                 />

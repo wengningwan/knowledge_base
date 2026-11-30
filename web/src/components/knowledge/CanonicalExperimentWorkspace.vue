@@ -135,8 +135,8 @@
         <h2>原文摘录<template v-if="selection.label"> · {{ selection.label }}</template></h2>
         <button type="button" class="text-link mobile-return" @click="mainPane?.scrollIntoView({ block: 'start' })">返回结果</button>
         <p v-if="selection.note" class="muted">{{ selection.note }}</p>
-        <div v-if="visibleSources.length > 1" class="options" aria-label="选择出处">
-          <button v-for="source in visibleSources" :key="source.evidence_id" type="button"
+        <div v-if="selection.sources.length > 1" class="options" aria-label="选择出处">
+          <button v-for="source in selection.sources" :key="source.evidence_id" type="button"
             :aria-pressed="source.evidence_id === activeSource?.evidence_id" @click="chooseSource(source.evidence_id)">{{ experimentSourceImage(source) ? '原图 · ' : '' }}{{ sourceLabel(source) }}</button>
         </div>
         <section v-if="activeSource">
@@ -144,15 +144,6 @@
           <h3>{{ activeSource.location || activeSource.section || sourceLabel(activeSource) }}</h3>
           <MarkdownPreview :content="activeSource.preview.content" :highlight-text="activeSource.preview.highlight"
             compact @rendered="revealHighlight" />
-        </section>
-        <section v-else-if="selection.bibliographyRow" aria-label="题录原文">
-          <template v-if="documentSource.pdfUrl && needsBibliographyPdf">
-            <p class="muted">在 PDF 首页对照题录。<a :href="documentSource.pdfUrl" target="_blank" rel="noopener noreferrer">打开原件</a></p>
-            <PdfPreview :url="documentSource.pdfUrl" :page="1" :horizontal-padding="24" page-only class="bibliography-pdf" />
-          </template>
-          <p v-else-if="documentSource.pdfError && needsBibliographyPdf" class="muted">{{ documentSource.pdfError }}</p>
-          <p v-else-if="!bibliographyTextSettled || needsBibliographyPdf" class="muted" role="status">正在读取题录原文…</p>
-          <p v-else class="muted">当前无法读取题录出处。</p>
         </section>
         <p v-else class="muted">{{ sourcePlaceholder }}</p>
       </aside>
@@ -167,10 +158,9 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
-import PdfPreview from '@/components/common/PdfPreview.vue'
 import {
   experimentBibliographyPreview, experimentEvidencePreview, experimentFieldEvidenceTargets, experimentLabel,
   experimentPreviewMatches, experimentSourceImage, experimentValue
@@ -184,10 +174,8 @@ const props = defineProps({
   paper: { type: Object, required: true },
   snapshot: { type: Object, required: true },
   canManage: { type: Boolean, default: false },
-  saveReview: { type: Function, required: true },
-  documentSource: { type: Object, required: true }
+  saveReview: { type: Function, required: true }
 })
-const emit = defineEmits(['load-source'])
 
 const titles = {
   document: '论文题录', entities: '物质名录', materials: '材料类别', sampleRecipes: '样品配方', sampleStates: '样品状态',
@@ -211,7 +199,7 @@ const chosen = ref({})
 const selectedGroup = ref('')
 const selectedObservation = ref('')
 const reviewOpened = ref(false)
-const emptySelection = () => ({ rowId: '', curveId: '', label: '', note: '', bibliographyRow: null, sources: [], sourceId: '' })
+const emptySelection = () => ({ rowId: '', curveId: '', label: '', note: '', sources: [], sourceId: '' })
 const selection = ref(emptySelection())
 const sourcePane = ref(null)
 const mainPane = ref(null)
@@ -257,22 +245,11 @@ const canonicalEvidence = computed(() => new Map((props.paper.evidence || []).ma
 }])))
 const reviewEvidence = computed(() => new Map((props.snapshot.evidence || []).map(source => [source.evidence_id, source])))
 const tableSource = source => /^\s*(?:<table\b|\|)/i.test(source.quote)
-const bibliographyTextSettled = computed(() => props.documentSource.content.loaded || Boolean(props.documentSource.content.error))
-const bibliographySource = computed(() => {
-  const row = selection.value.bibliographyRow
-  const text = props.documentSource.content
-  if (!row || !text.source_sha256 || text.source_sha256 !== props.snapshot.source_sha256) return null
-  const preview = experimentBibliographyPreview(text.content, row)
-  return preview ? { evidence_id: 'bibliography', location: '题录原文', preview } : null
-})
-const visibleSources = computed(() => bibliographySource.value ? [bibliographySource.value] : selection.value.sources)
-const activeSource = computed(() => visibleSources.value.find(source => source.evidence_id === selection.value.sourceId) || visibleSources.value[0])
-const needsBibliographyPdf = computed(() => Boolean(selection.value.bibliographyRow && bibliographyTextSettled.value &&
-  !bibliographySource.value && props.documentSource.canPreviewPdf))
-watch(needsBibliographyPdf, needed => { if (needed) emit('load-source', 'pdf') })
+const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId))
 const sourcePlaceholder = computed(() => {
   if (selection.value.curveId) return '这条曲线暂无可定位的图文出处。'
   if (selection.value.note) return '暂无可核对该物质的原文摘录。'
+  if (view.value === 'document' && selection.value.rowId) return '当前结构化结果中未找到这一项的原文证据。'
   if (selection.value.rowId) return '这一行暂无可定位的原文摘录。'
   return view.value === 'curves' ? '点击曲线标题查看原图和出处。' : '点击数据行查看原文出处。'
 })
@@ -467,12 +444,30 @@ function checkedCellsFor(item, row) {
   return cells
 }
 
+/** 题录只核对结构化结果中当前论文的证据，避免正文中的同值数字被当作题录。 */
+function openBibliographySource(item, row) {
+  const evidence = canonicalEvidence.value
+  const candidates = row.evidenceIds.length ? row.evidenceIds.map(id => evidence.get(id)).filter(Boolean)
+    : [...evidence.values()].filter(source => {
+      const location = [source.section, source.location].join(' ')
+      if (source.section === row.label || source.location === row.label ||
+        /题录|论文信息|文献信息|出版信息|title block|front matter|article (?:information|metadata)|bibliograph/i.test(location)) return true
+      return source.page === 1 && (['title', 'doi'].includes(row.field) ||
+        row.field === 'keywords' && /^\s*[#*\s]*(?:关键词|key\s*words)\s*[*:：]/i.test(source.quote))
+    })
+  const sources = candidates.filter(source => source.document_id === item.document_id && !experimentSourceImage(source))
+    .flatMap(source => {
+      const preview = experimentBibliographyPreview(source, row)
+      return preview ? [{ ...source, preview }] : []
+    })
+  selection.value = { ...emptySelection(), rowId: row.id, label: row.label, sources, sourceId: sources[0]?.evidence_id || '' }
+  positionSource(true)
+}
+
 /** 只从该字段关联的证据生成预览，切换字段时替换整组出处。 */
 function openFieldSource(item, row) {
   if (view.value === 'document') {
-    selection.value = { ...emptySelection(), rowId: row.id, label: row.label, bibliographyRow: row }
-    emit('load-source', 'text')
-    positionSource(true)
+    openBibliographySource(item, row)
     return
   }
   const classification = view.value === 'entities' && row.field === 'entity_class'
@@ -571,7 +566,6 @@ h3 { margin: 0; font-size: 14px; }
 .record-actions > div { display: flex; gap: 12px; }
 .observation-picker { width: 100%; margin-bottom: 9px; }
 .curve-source-trigger:hover, .curve-source-trigger[aria-pressed='true'] { text-decoration: underline; }
-.bibliography-pdf { min-height: 0; }
 .muted { color: var(--color-text-secondary); font-size: 12px; }
 summary { cursor: pointer; color: var(--main-color); }
 .reviewed-values { display: grid; grid-template-columns: minmax(90px, 145px) minmax(0, 1fr); margin: 0 0 8px; }

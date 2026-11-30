@@ -159,8 +159,6 @@
         :kb-id="kbId"
         :file-id="file.file_id"
         :can-manage="canManage"
-        :document-source="experimentDocumentSource"
-        @load-source="loadExperimentDocumentSource"
       />
       <KeepAlive :max="1">
         <DocumentReviewPanel
@@ -401,12 +399,6 @@ const hasSourcePreview = computed(() => canPreviewOriginal(file.value))
 const reviewPdfUrl = computed(() =>
   hasSourcePreview.value && sourcePreviewCandidateType.value === 'pdf' ? sourcePreview.value.url : ''
 )
-const experimentDocumentSource = computed(() => ({
-  content: contentState.value,
-  canPreviewPdf: hasSourcePreview.value && sourcePreviewCandidateType.value === 'pdf',
-  pdfUrl: reviewPdfUrl.value,
-  pdfError: sourcePreview.value.message
-}))
 const hasMarkdownPreview = computed(() => canPreviewParsed(file.value) || hasContent.value)
 const hasChunkPreview = computed(() => canPreviewChunks(file.value))
 const availableViewModes = computed(() => {
@@ -601,7 +593,7 @@ const afterOpenChange = (open) => {
 
 const loadSourcePreview = async () => {
   if (!file.value?.file_id || !props.kbId || !props.fileId || !hasSourcePreview.value) return
-  if (sourcePreview.value.loading || sourcePreview.value.url || sourcePreview.value.content || sourcePreview.value.message) return
+  if (sourcePreview.value.url || sourcePreview.value.content || sourcePreview.value.message) return
 
   const requestId = ++sourceRequestSeq
   sourcePreview.value.loading = true
@@ -631,11 +623,6 @@ const loadSourcePreview = async () => {
       sourcePreview.value.loading = false
     }
   }
-}
-
-/** 题录按需读取当前正文或同一文件的原件预览。 */
-function loadExperimentDocumentSource(kind) {
-  return kind === 'pdf' ? loadSourcePreview() : parseLoader.content()
 }
 
 /** 打开下载菜单时读取当前文件的可下载结构化版本。 */
