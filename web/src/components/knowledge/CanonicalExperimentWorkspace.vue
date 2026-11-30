@@ -12,9 +12,6 @@
           人工校对<span v-if="pendingCount"> · {{ pendingCount }}</span>
         </button>
       </nav>
-      <div v-if="canManage" class="sidebar-actions">
-        <a-button size="small" @click="openEditor(view === 'preparation' ? { kind: 'preparation' } : null)">新增实验记录</a-button>
-      </div>
     </aside>
 
     <ExperimentCorrectionQueue
@@ -136,21 +133,21 @@
       <aside ref="sourcePane" class="paper-source" aria-label="原文摘录">
         <h2>原文摘录</h2>
         <button type="button" class="text-link mobile-return" @click="mainPane?.scrollIntoView({ block: 'start' })">返回结果</button>
-        <div v-if="selection.sources.length > 1" class="options" aria-label="选择出处">
+        <div v-if="selection.sources.length > 1 || (selection.sources.length && !activeSource)" class="options" aria-label="选择出处">
           <button v-for="source in selection.sources" :key="source.evidence_id" type="button"
-            :aria-pressed="source.evidence_id === activeSource?.evidence_id" @click="chooseSource(source.evidence_id)">{{ sourceLabel(source) }}</button>
+            :aria-pressed="source.evidence_id === activeSource?.evidence_id" @click="chooseSource(source.evidence_id)">{{ experimentSourceImage(source) ? '原图 · ' : '' }}{{ sourceLabel(source) }}</button>
         </div>
         <section v-if="activeSource">
           <p class="muted">{{ activeSource.page ? 'PDF 第 ' + activeSource.page + ' 页' : '' }}<template v-if="activeSource.printed_page"> · 印刷第 {{ activeSource.printed_page }} 页</template></p>
           <h3>{{ activeSource.location || activeSource.section || sourceLabel(activeSource) }}</h3>
-          <MarkdownPreview :content="sourcePreview.content" :highlight-text="sourcePreview.table ? '' : selectedRecord?.result || ''"
+          <MarkdownPreview :content="sourcePreview.content" :highlight-text="sourcePreview.highlight"
             compact @rendered="revealHighlight" />
         </section>
-        <p v-else class="muted">{{ selection.opened ? '这条记录未关联原文摘录。' : '点击记录的「查看出处」。' }}</p>
+        <p v-else class="muted">{{ selection.sources.length ? '请选择要查看的出处。' : selection.opened ? '这条记录未关联原文摘录。' : '点击记录的「查看出处」。' }}</p>
       </aside>
     </div>
 
-    <a-modal :open="editorOpen" :title="addingRecord ? '新增实验记录' : '修改实验记录'" :width="1000" :footer="null" :mask-closable="false"
+    <a-modal :open="editorOpen" title="修改实验记录" :width="1000" :footer="null" :mask-closable="false"
       :closable="!reviewEditor?.saving" :keyboard="!reviewEditor?.saving" destroy-on-close @cancel="closeEditor">
       <ExperimentReviewWorkspace v-if="editorOpen" ref="reviewEditor" :snapshot="snapshot" :can-manage="canManage"
         :save-review="saveReview" editor-only @saved="onSaved" @cancel="closeEditor" />
@@ -162,7 +159,10 @@
 import { computed, nextTick, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
-import { experimentEvidenceMatches, experimentEvidencePreview, experimentLabel, experimentObservationValues, experimentValue } from '@/utils/experimentPresentation'
+import {
+  experimentEvidenceMatches, experimentEvidencePreview, experimentEvidenceTargets, experimentLabel,
+  experimentObservationValues, experimentSourceImage, experimentValue
+} from '@/utils/experimentPresentation'
 import ExperimentCorrectionQueue from './ExperimentCorrectionQueue.vue'
 import ExperimentCurvePreview from './ExperimentCurvePreview.vue'
 import ExperimentReviewWorkspace from './ExperimentReviewWorkspace.vue'
@@ -196,12 +196,12 @@ const chosen = ref({})
 const query = ref('')
 const selectedGroup = ref('')
 const reviewOpened = ref(false)
-const selection = ref({ opened: false, sources: [], recordId: '', sourceId: '' })
+const emptySelection = () => ({ opened: false, sources: [], recordId: '', sourceId: '', targets: [] })
+const selection = ref(emptySelection())
 const sourcePane = ref(null)
 const mainPane = ref(null)
 const reviewEditor = ref(null)
 const editorOpen = ref(false)
-const addingRecord = ref(false)
 
 const records = computed(() => props.snapshot.review?.records || [])
 const pendingCount = computed(() => (props.snapshot.review?.tasks || []).filter(task => !task.resolution).length)
@@ -242,9 +242,15 @@ const canonicalEvidence = computed(() => new Map((props.paper.evidence || []).ma
 }])))
 const reviewEvidence = computed(() => new Map((props.snapshot.evidence || []).map(source => [source.evidence_id, source])))
 const selectedRecord = computed(() => records.value.find(record => record.record_id === selection.value.recordId))
-const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId) ||
-  selection.value.sources.find(source => /^\s*(?:<table\b|\|)/i.test(source.quote)) || selection.value.sources[0])
-const sourcePreview = computed(() => experimentEvidencePreview(activeSource.value?.quote, selectedRecord.value, activeSource.value?.evidence_id))
+const tableSource = source => /^\s*(?:<table\b|\|)/i.test(source.quote)
+const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId))
+const sourcePreview = computed(() => {
+  const source = activeSource.value
+  const image = source && experimentSourceImage(source)
+  if (image) return { content: `![原图](${image})`, highlight: '' }
+  const targets = targetsForSource(selection.value.targets, source?.evidence_id)
+  return experimentEvidencePreview(source?.quote, selectedRecord.value, source?.evidence_id, targets)
+})
 const searchTerms = computed(() => searchable(query.value).trim().split(/\s+/).filter(Boolean))
 const observationGroups = computed(() => {
   const groups = new Map()
@@ -366,7 +372,8 @@ function sourceLabel(source) {
 function changeView(key) {
   view.value = key
   if (key === 'review') reviewOpened.value = true
-  selection.value = { opened: false, sources: [], recordId: '', sourceId: '' }
+  if (key === 'curves') openSource(selectedItems('series_sets')[0], false)
+  else selection.value = emptySelection()
   if (mainPane.value) mainPane.value.scrollTop = 0
 }
 
@@ -377,11 +384,36 @@ function chooseItem(collection, index) {
 
 function chooseGroup(id) {
   selectedGroup.value = id
-  selection.value = { opened: false, sources: [], recordId: '', sourceId: '' }
+  selection.value = emptySelection()
+}
+
+/** 优先显示曲线引用中图号一致的原图，唯一的直接图片引用也可直接打开。 */
+function curveImageSource(item, sources) {
+  if (!item.series_set_id) return null
+  const images = sources.filter(experimentSourceImage)
+  const number = label => /^(?:图|fig(?:ure)?\.?)\s*([a-z]?\d+(?:[.-]\d+)*)/i.exec(label?.trim())?.[1].toLowerCase()
+  const figure = number(item.source?.figure)
+  const matching = figure ? images.filter(source => number(source.location) === figure) : []
+  if (matching.length === 1) return matching[0]
+  if (images.length !== 1) return null
+  const linkedFigure = number(images[0].location)
+  return !figure || !linkedFigure || figure === linkedFigure ? images[0] : null
+}
+
+function targetsForSource(targets, evidenceId) {
+  return targets.filter(target => target.evidenceIds.includes(evidenceId))
 }
 
 function openSource(item, reveal = true) {
-  selection.value = { opened: true, sources: refsFor(item), recordId: '', sourceId: '' }
+  const sources = refsFor(item)
+  const targets = experimentEvidenceTargets(item)
+  const locatesValue = source => experimentEvidenceMatches(source.quote, null, source.evidence_id, targetsForSource(targets, source.evidence_id))
+  const excerpts = item.series_set_id ? sources.filter(source => !experimentSourceImage(source)) : sources
+  const active = curveImageSource(item, sources) || excerpts.find(source => tableSource(source) && locatesValue(source)) ||
+    excerpts.find(source => !tableSource(source) && locatesValue(source)) || excerpts.find(tableSource) || excerpts[0]
+  selection.value = {
+    ...emptySelection(), opened: true, sources, targets, sourceId: active?.evidence_id || ''
+  }
   positionSource(reveal)
 }
 
@@ -396,7 +428,9 @@ function openReviewSource(record) {
   const sources = record.evidence_ids.map(id => reviewEvidence.value.get(id)).filter(Boolean)
   const located = record.kind === 'measurement'
     ? sources.filter(source => experimentEvidenceMatches(source.quote, record, source.evidence_id)) : []
-  selection.value = { opened: true, sources: located.length ? located : sources, recordId: record.record_id, sourceId: '' }
+  const excerpts = located.length ? located : sources
+  const active = excerpts.find(tableSource) || excerpts[0]
+  selection.value = { ...emptySelection(), opened: true, sources: excerpts, recordId: record.record_id, sourceId: active?.evidence_id || '' }
   positionSource(true)
 }
 
@@ -425,9 +459,8 @@ function revealHighlight(content) {
   }
 }
 
-async function openEditor(record = null) {
+async function openEditor(record) {
   if (!props.canManage) return
-  addingRecord.value = !record?.record_id
   editorOpen.value = true
   await nextTick()
   reviewEditor.value?.editRecord(record)
@@ -454,7 +487,6 @@ function onSaved(record) {
 .paper-sidebar nav button:hover, .options button:hover { background: var(--gray-50); }
 .paper-sidebar nav button[aria-current='page'] { border-left-color: var(--main-color); background: var(--main-50); color: var(--main-color); font-weight: 600; }
 .paper-sidebar nav .review-nav { margin-top: 10px; border-top: 1px solid var(--gray-150); padding-block: 11px; }
-.sidebar-actions { padding: 10px; border-top: 1px solid var(--gray-150); }
 .paper-content { display: grid; grid-template-columns: minmax(0, 1fr) minmax(235px, 31%); min-height: 0; min-width: 0; }
 .paper-main, .paper-source { min-height: 0; min-width: 0; overflow: auto; padding: 15px; overflow-wrap: anywhere; }
 .paper-source { border-left: 1px solid var(--gray-150); background: var(--gray-50); }
@@ -463,6 +495,7 @@ h3 { margin: 0; font-size: 14px; }
 .paper-source h2 { padding-bottom: 8px; border-bottom: 1px solid var(--gray-150); font-size: 14px; }
 .paper-source h3 { margin-bottom: 6px; }
 .paper-source :deep(table) { font-size: 12px; }
+.paper-source :deep(.markdown-text-highlight) { color: inherit; background: var(--color-warning-100); border-radius: 2px; }
 .paper-source :deep(.markdown-preview) { overflow-x: auto; }
 .data-row { margin: 8px 0 14px; border-top: 1px solid var(--gray-150); }
 .data-row > header { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 9px 0; }

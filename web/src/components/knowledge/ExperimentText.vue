@@ -1,12 +1,12 @@
 <template>
-  <span class="experiment-text" v-html="experimentTextHtml(text)"></span>
+  <span class="experiment-text" v-html="experimentTextHtml(text, formula)"></span>
 </template>
 
 <script setup>
 import { experimentTextHtml } from '@/utils/experimentPresentation'
 import 'katex/dist/katex.min.css'
 
-defineProps({ text: { type: [String, Number], default: '' } })
+defineProps({ text: { type: [String, Number], default: '' }, formula: Boolean })
 </script>
 
 <style scoped lang="less">

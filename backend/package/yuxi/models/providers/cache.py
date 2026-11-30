@@ -44,6 +44,7 @@ class ModelInfo:
     request_body_overrides: dict[str, Any] = field(default_factory=dict)
     # 开启后聊天模型请求注入带 HMAC 签名的 x-yuxi-uid 头，供外部网关按用户计量。
     include_user_uid: bool = False
+    supports_image_input: bool = False
 
     # Embedding 专属
     dimension: int | None = None
@@ -66,6 +67,7 @@ class ModelInfo:
             "extra": self.extra,
             "request_body_overrides": self.request_body_overrides,
             "include_user_uid": self.include_user_uid,
+            "supports_image_input": self.supports_image_input,
             "dimension": self.dimension,
             "batch_size": self.batch_size,
         }
@@ -84,6 +86,7 @@ class ModelInfo:
             extra=data.get("extra", {}),
             request_body_overrides=data.get("request_body_overrides", {}),
             include_user_uid=bool(data.get("include_user_uid", False)),
+            supports_image_input=bool(data.get("supports_image_input", False)),
             dimension=data.get("dimension"),
             batch_size=data.get("batch_size", 40),
         )
@@ -156,6 +159,7 @@ class ModelCache:
             for model in provider.enabled_models or []:
                 model_type = model.get("type", "chat")
                 base_url = model.get("base_url_override") or self._get_base_url_for_type(provider, model_type)
+                input_modalities = model.get("input_modalities")
 
                 info = ModelInfo(
                     provider_id=provider.provider_id,
@@ -169,6 +173,7 @@ class ModelCache:
                     extra=dict(provider.extra_json or {}),
                     request_body_overrides=dict(model.get("request_body_overrides") or {}),
                     include_user_uid=bool(provider.include_user_uid),
+                    supports_image_input=isinstance(input_modalities, list) and "image" in input_modalities,
                     dimension=model.get("dimension"),
                     batch_size=model.get("batch_size", 40),
                 )

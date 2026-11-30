@@ -3,17 +3,20 @@ const SKIP_TAGS = 'script, style, iframe, svg, .html-preview-render, [aria-hidde
 
 /** 在已清洗的 Markdown 节点中标记逐字取值，保留原有行内格式和公式结构。 */
 export function highlightMarkdownText(root, rawText) {
-  const keyword = rawText.trim().replace(
+  const keywords = [...new Set((Array.isArray(rawText) ? rawText : [rawText]).map(term => term.trim().replace(
     /\$\$([^$]+)\$\$|\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]/g,
     (_, display, inline, bracket) => '$' + (display ?? inline ?? bracket) + '$'
-  )
-  if (!keyword) return
+  )))].filter(Boolean).sort((a, b) => b.length - a.length)
+  if (!keywords.length) return
 
-  const textPattern = keyword.split(/\s+/).map((part) => part.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')).join('\\s+')
-  const numeric = /^[+−-]?(?:\d|\.\d)/.test(keyword)
-  const startBoundary = numeric ? '(?<![\\w+−-])(?<!\\d[.,])' : /^\w/.test(keyword) ? '(?<!\\w)' : ''
-  const endBoundary = numeric && /\d$/.test(keyword) ? '(?!\\w|[.,]\\d|%)' : /\w$/.test(keyword) ? '(?!\\w)' : ''
-  const pattern = new RegExp(startBoundary + textPattern + endBoundary, 'g')
+  const alternatives = keywords.map(keyword => {
+    const textPattern = keyword.split(/\s+/).map((part) => part.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')).join('\\s+')
+    const numeric = /^[+−-]?(?:\d|\.\d)/.test(keyword)
+    const startBoundary = numeric ? '(?<![\\w+−-])(?<!\\d[.,])' : /^\w/.test(keyword) ? '(?<!\\w)' : ''
+    const endBoundary = numeric && /\d$/.test(keyword) ? '(?!\\w|[.,]\\d|%)' : /\w$/.test(keyword) ? '(?!\\w)' : ''
+    return startBoundary + textPattern + endBoundary
+  })
+  const pattern = new RegExp(alternatives.join('|'), 'g')
 
   let text = ''
   const parts = []

@@ -29,7 +29,7 @@ const props = defineProps({
     default: false
   },
   highlightText: {
-    type: String,
+    type: [String, Array],
     default: ''
   },
   codeCopy: {

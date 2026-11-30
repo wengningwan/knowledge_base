@@ -12,7 +12,6 @@ from copy import deepcopy
 from decimal import Decimal
 from time import monotonic
 
-from yuxi.config.options import system_options
 from yuxi.knowledge.adsorption_contract import (
     REGISTRIES,
     STRUCTURE_PROMPT_VERSION,
@@ -79,6 +78,7 @@ _OBSERVATION_INSTRUCTIONS = (
     "轴与正文确实冲突时保留两处说明及证据。"
     "同一数表的曲线成员与相应观测使用相同样品和物质编号。原表横轴为行条件时逐行照录。"
     "曲线坐标由程序用观测及同行条件生成，data_points 填 null。只有图片时保留曲线和轴，不估读坐标。"
+    "image_unavailable 中的出处没有附图，使用现有文字证据并保留无法确认的内容。"
     "机理解释用作者主张及适用的限定语，保留原文引用的背景值。填写用到证据的归属，区分本文、引用、混合、未知。"
     "只有原文明示未报告或相关资料不可用时登记 missing_information，填写受影响记录、字段、原因和出处。"
 )
@@ -96,18 +96,13 @@ async def extract_paper_record(
     )
     document_id = f"doc:{file_id}"
     record = {"record_id": file_id, **{name: [] for name in REGISTRIES}}
+    model = select_model(model_spec, safe_error_logging=True, timeout=None, max_tokens=12000, max_retries=0)
     executor = await PdfModelExecutor(
-        model_spec, control=control, stage="paper_structure",
-        model=select_model(model_spec, safe_error_logging=True, timeout=None, max_tokens=12000, max_retries=0),
+        model_spec, control=control, stage="paper_structure", model=model,
     ).initialize()
-    defaults = await system_options.get()
-    vision_spec = str(defaults.get("default_document_review_model") or "").strip()
-    vision_executor = executor if vision_spec == model_spec else None
-    vision_lock = asyncio.Lock()
 
     async def model_job(job):
         """从自己的原文范围读取模型响应，按实际阶段报告失败。"""
-        nonlocal vision_executor
         phase, batch, fields, instruction, context, refs, visual_refs = job
         include_rows = batch.startswith(("fill-", "repair-")) and batch != "fill-preparation"
         include_values = include_rows or batch.startswith("audit-")
@@ -115,22 +110,21 @@ async def extract_paper_record(
             "record_id": file_id, "document_id": document_id, "catalog": context,
             "sources": [source_input(ref, sources[ref], rows=include_rows, values=include_values) for ref in refs],
         }
-        active, images = executor, []
+        images = []
         try:
-            if vision_spec and visual_refs:
+            if visual_refs and model.info["supports_image_input"]:
                 images, regions = await render_paper_evidence(pdf_content, sources, visual_refs)
                 if images:
-                    async with vision_lock:
-                        if vision_executor is None:
-                            vision_executor = await PdfModelExecutor(
-                                vision_spec, control=control, stage="paper_structure",
-                            ).initialize()
-                    active = vision_executor
                     payload["images"] = regions
+            elif visual_refs:
+                logger.info(
+                    "[knowledge_structure] task_id={} batch_id={} model={} image_input_not_declared sources={}",
+                    control.task_id, batch, model_spec, len(visual_refs),
+                )
             if visual_refs:
                 available = {ref for region in payload.get("images", []) for ref in region["evidence_refs"]}
                 payload["image_unavailable"] = [ref for ref in visual_refs if ref not in available]
-            return await _request_stage(active, control, batch, stage_schema(fields), instruction, payload, images)
+            return await _request_stage(executor, control, batch, stage_schema(fields), instruction, payload, images)
         except ModelRequestError as error:
             reason = {
                 "credentials_rejected": "模型供应商拒绝了当前凭据",
@@ -138,6 +132,7 @@ async def extract_paper_record(
                 "connection_failed": "无法连接模型服务",
                 "provider_timeout": "模型服务响应超时",
                 "provider_unavailable": "模型服务暂时不可用",
+                "image_not_supported": "所选模型不支持当前图像输入",
             }.get(error.reason, "模型服务请求失败")
             logger.warning(
                 "[knowledge_structure] task_id={} batch_id={} model_request_failed reason={} http_status={}",
@@ -348,7 +343,6 @@ async def extract_paper_record(
     cards, evidence = project_experiment_cards(final, sources, measurements)
     await control.check_cancelled()
     await control.set_progress(95, "原文核验和规范 JSON 校验完成")
-    vision_stats = {"vision_execution": vision_executor.stats()} if vision_executor not in (None, executor) else {}
     return {
         "schema_version": STRUCTURE_VERSION, "prompt_version": STRUCTURE_PROMPT_VERSION,
         "canonical": final, "cards": cards, "evidence": evidence,
@@ -360,7 +354,6 @@ async def extract_paper_record(
             "observation_task_count": len(fill_jobs), "audit_task_count": len(audit_jobs),
             "repair_task_count": len(repair_jobs), "review_task_count": len(correction_tasks),
             "model_execution": executor.stats(),
-            **vision_stats,
             "elapsed_seconds": round(monotonic() - started, 2),
         },
     }

@@ -1,6 +1,6 @@
 <template>
   <div v-if="quantity">
-    <ExperimentText :text="quantity" />
+    <ExperimentText :text="quantity" :formula="formulaField" />
     <details v-if="converted" class="conversion">
       <summary>查看文件中的换算值</summary>
       <ExperimentText :text="converted" />
@@ -18,7 +18,7 @@
       <dd><ExperimentStructureFields :value="item" :names="names" :field="key" /></dd>
     </template>
   </dl>
-  <ExperimentText v-else-if="text" :text="text" />
+  <ExperimentText v-else-if="text" :text="text" :formula="formulaField" />
 </template>
 
 <script setup>
@@ -31,6 +31,7 @@ const props = defineProps({
   field: { type: String, default: '' },
   names: { type: Map, required: true }
 })
+const formulaField = computed(() => /(?:equation|expression|公式|方程|表达式)/i.test(props.field))
 const internal = new Set(['evidence_ids', 'record_id', 'document_id', 'observation_id', 'claim_id', 'operation_id',
   'reagent_use_id', 'route_id', 'observation_ids', 'normalized_value', 'normalized_unit', 'unit_canonical'])
 const quantityFields = new Set(['kind', 'value', 'reported_value', 'raw_text', 'operator', 'unit',

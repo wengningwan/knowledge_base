@@ -2,6 +2,7 @@ import DOMPurify from 'dompurify'
 import { splitMathSegments, renderMathHtml } from '@/utils/documentReview'
 import { highlightMarkdownText } from '@/utils/markdown_highlight'
 import { createMarkdownRenderer } from '@/utils/markdown_preview'
+import { isKnowledgeImageProxyPath } from '@/utils/knowledge_images'
 
 const experimentFields = {
   schema_id: '格式标识', schema_version: '格式版本', record_id: '记录编号',
@@ -105,7 +106,7 @@ const labels = {
   scale_bars: '比例尺', accelerating_voltage: '加速电压', working_distance: '工作距离', sample_specific_assignment: '绑定到具体样品',
   model_description: '模型说明', manufacturer: '制造商', manufacturer_reported: '原文制造商', manufacturer_normalized: '统一制造商名称',
   model: '型号', normalization_status: '名称统一状态', derived_metric: '推得指标', sign_convention: '正负号约定',
-  reported_assignment: '原文归属', numerator_entity_id: '分子对应物质', denominator_entity_id: '分母对应物质',
+  reported_assignment: '原文归属', label: '名称', numerator_entity_id: '分子对应物质', denominator_entity_id: '分母对应物质',
   preferential_component_entity_id: '优先组分', minimum: '最小值', maximum: '最大值'
 }
 
@@ -143,11 +144,44 @@ function escapeText(value) {
   })[char])
 }
 
-/** 复用数学分段和 KaTeX，普通文本始终转义。 */
-export function experimentTextHtml(value) {
-  return splitMathSegments(String(value ?? '')).map(part =>
-    part.type === 'math' ? renderMathHtml(part) : escapeText(part.text)
-  ).join('')
+const scriptValue = String.raw`(?:\{[^{}\n]+\}|\([\w.+/−-]+\)|[+-]?\d+|[A-Za-z]+)`
+const indexedSymbol = String.raw`[A-Za-z][A-Za-z0-9]*(?:_${scriptValue}(?:\^${scriptValue})?|\^${scriptValue}(?:_${scriptValue})?)(?![\w^])`
+const ratioSymbol = String.raw`\d+\/[A-Za-z](?![\w])`
+const mathTerm = String.raw`(?:(?:lg|ln|log)[ \t]+)?(?:${indexedSymbol}|\(?${ratioSymbol}\)?)`
+const inlineNotation = new RegExp(String.raw`(?<![\w])${mathTerm}(?:[ \t]*(?:[=+−*/·-][ \t]*)?(?:${mathTerm}|\d+(?:\.\d+)?(?![\w.])))*`, 'g')
+
+/** 补足纯文本记号的数学写法，继续由同一 KaTeX 渲染器排版。 */
+function renderNotation(text) {
+  const latex = text.replace(/([_^])\(([^()]+)\)/g, '$1{$2}')
+    .replace(/([_^])([A-Za-z]+|[+-]?\d+)/g, '$1{$2}')
+    .replace(/(\d+)\/([A-Za-z]|\d+)(?![\w.])/g, '\\frac{$1}{$2}')
+    .replace(/\b(lg|ln|log)[ \t]+/g, '\\operatorname{$1} ')
+    .replace(/·/g, '\\cdot ').replace(/−/g, '-')
+  return renderMathHtml({ latex, displayMode: false })
+}
+
+/** 公式片段使用 KaTeX，前后说明仍为转义后的原文。 */
+export function experimentTextHtml(value, formula = false) {
+  return splitMathSegments(String(value ?? '')).map(part => {
+    if (part.type === 'math') return renderMathHtml(part)
+    const text = part.text
+    if (formula && /^[\dA-Za-z \t=+−*/·^_(){}.-]+$/.test(text.trim()) &&
+      /[=^_]/.test(text) && !/\b(?!(?:lg|ln|log)\b)[A-Za-z]{2,}\b/.test(text)) return renderNotation(text.trim())
+    let end = 0
+    const html = []
+    for (const match of text.matchAll(inlineNotation)) {
+      html.push(escapeText(text.slice(end, match.index)), renderNotation(match[0]))
+      end = match.index + match[0].length
+    }
+    html.push(escapeText(text.slice(end)))
+    return html.join('')
+  }).join('')
+}
+
+/** 原图必须来自这条出处关联的知识库图片。 */
+export function experimentSourceImage(source) {
+  const path = /^!\[[^\]\n]*\]\(([^)\s]+)\)$/.exec(source.quote.trim())?.[1]
+  return isKnowledgeImageProxyPath(path) ? path : ''
 }
 
 /** 将公式定界统一交给既有 Markdown 渲染器。 */
@@ -177,15 +211,17 @@ function tableCellHtml(cell) {
 }
 
 /** 忽略 PDF 空白与数学排版，保留标识和数值符号。 */
-function evidenceText(value) {
-  return String(value ?? '').normalize('NFKC')
+function evidenceText(value, preserveCase = false) {
+  const text = String(value ?? '').normalize('NFKC')
     .replace(/\\(?:mathrm|textrm|text|mathbf|mathit|left|right)\b/g, '')
     .replace(/\\%/g, '%').replace(/\\[,;! ]/g, '')
     .replace(/\\[()[\]]/g, '').replace(/[$_{}]/g, '')
-    .replace(/−/g, '-').replace(/\s+/g, '').toLowerCase()
+    .replace(/−/g, '-').replace(/\s+/g, '')
+  return preserveCase ? text : text.toLowerCase()
 }
 
 const tableMetricAliases = {
+  yield: ['得率', '再生得率', '收率', 'regeneration yield'],
   C_percent: ['C', 'Carbon'], O_percent: ['O', 'Oxygen'], N_percent: ['N', 'Nitrogen'],
   O_over_C_percent: ['O/C'], N_over_C_percent: ['N/C'],
   'textural.surface_area.specific': ['S_BET', 'BET', 'BET surface area', 'Specific surface area'],
@@ -210,7 +246,8 @@ function canonicalTableMetric(metric) {
 /** 指标只与完整表头匹配，避免其他指标的同值被标记。 */
 function matchesMetric(header, metric) {
   const label = tableMetricName(header)
-  return label && [metric, experimentLabel(metric), ...(tableMetricAliases[metric] || [])]
+  const aliases = Object.hasOwn(tableMetricAliases, metric) ? tableMetricAliases[metric] : []
+  return label && [metric, experimentLabel(metric), ...aliases]
     .some(name => tableMetricName(name) === label)
 }
 
@@ -225,6 +262,13 @@ function evidenceValue(value, metric) {
   return (decimal[1] === '-' ? '-' : '') + integer + (fraction ? '.' + fraction : '')
 }
 
+/** 无已校对坐标时，仅使用单元格与行列一一对应的表格。 */
+function isRegularTable(rows) {
+  const width = rows[0]?.cells.length
+  return width && rows.every(row => row.cells.length === width &&
+    Array.from(row.cells).every(cell => cell.colSpan === 1 && cell.rowSpan === 1))
+}
+
 /** 规则表格只接受样品、指标和结果的唯一交点。 */
 function locateTableResult(table, record, evidenceId) {
   if (!record?.result) return null
@@ -233,10 +277,7 @@ function locateTableResult(table, record, evidenceId) {
     const position = record.table_cells[evidenceId]
     return position ? rows[position[0]]?.cells[position[1]] || null : null
   }
-  if (!record.sample || !record.metric) return null
-  const regular = rows.every(row => row.cells.length === rows[0].cells.length &&
-    Array.from(row.cells).every(cell => cell.colSpan === 1 && cell.rowSpan === 1))
-  if (!regular) return null
+  if (!record.sample || !record.metric || !isRegularTable(rows)) return null
   const matches = []
   const sample = evidenceText(record.sample)
   const metric = canonicalTableMetric(record.metric)
@@ -255,19 +296,84 @@ function locateTableResult(table, record, evidenceId) {
   return matches.length === 1 ? matches[0] : null
 }
 
+const excerptFields = new Set(['title', 'reported_name', 'reported_family_name', 'route_name', 'method', 'result', 'claim', 'equation_reported', 'operation_type'])
+const separateSources = new Set(['evidence_ids', 'operations', 'data_points'])
+
+/** 收集当前记录有出处的原文写法及量值，步骤及数值点沿自己的记录查看。 */
+export function experimentEvidenceTargets(item) {
+  const targets = []
+  function visit(value, key, evidenceIds) {
+    if (Array.isArray(value)) {
+      value.forEach(entry => visit(entry, key, evidenceIds))
+    } else if (value && typeof value === 'object') {
+      const refs = value.evidence_ids || evidenceIds
+      if (value.raw_text) {
+        targets.push({ text: value.raw_text, metric: key, value: value.value, unit: value.unit_raw ?? value.unit, operator: value.operator, evidenceIds: refs })
+      } else {
+        for (const [field, entry] of Object.entries(value)) {
+          if (!separateSources.has(field)) visit(entry, field === 'value' ? value.metric_id || field : field, refs)
+        }
+      }
+    } else if (typeof value === 'string' && excerptFields.has(key) && value.trim().length > 2) {
+      targets.push({ text: value, evidenceIds })
+    }
+  }
+  visit(item, '', [])
+  return targets
+}
+
+/** 表格中的限定数值沿用字面出处，等值可按数值与单位核对。 */
+function exactQuantity(target) {
+  return Number.isFinite(target.value) && (!target.operator || ['=', 'eq'].includes(target.operator))
+}
+
+/** 从明确取值生成与原文空格形式一致的检索词。 */
+function excerptTerms(target) {
+  return exactQuantity(target) && target.unit
+    ? [target.value + ' ' + target.unit, target.value + target.unit]
+    : [target.text]
+}
+
+/** 同一表格只标记指标、原始单位和取值共同定位的唯一单元格。 */
+function locateCanonicalTableResults(table, targets) {
+  const quantities = targets.filter(exactQuantity)
+  if (!quantities.length) return []
+  const rows = Array.from(table.rows)
+  if (!isRegularTable(rows)) return []
+  const headers = rows[0].cells
+
+  function matchesCell(cell, header, target) {
+    const label = evidenceText(header, true)
+    const value = evidenceText(cell, true)
+    const unit = evidenceText(target.unit, true)
+    const suffix = unit && [`/${unit}`, `(${unit})`, `[${unit}]`, ...(unit === '%' ? ['%'] : [])].find(part => label.endsWith(part))
+    if (!matchesMetric(suffix ? label.slice(0, -suffix.length) : label, target.metric)) return false
+    const bare = unit && value.endsWith(unit) ? value.slice(0, -unit.length) : (!unit || suffix ? value : '')
+    return bare && evidenceValue(bare) === evidenceValue(target.value)
+  }
+
+  const matched = []
+  for (const target of quantities) {
+    const cells = rows.slice(1).flatMap(row => Array.from(row.cells).slice(1).filter(cell =>
+      [headers[cell.cellIndex], row.cells[0]].some(header => matchesCell(cell.textContent, header.textContent, target))))
+    if (cells.length === 1) matched.push(cells[0])
+  }
+  return matched
+}
+
 /** 表格核对唯一交点，正文复用逐字高亮定位当前结果。 */
-export function experimentEvidenceMatches(quote, record, evidenceId) {
-  if (!quote || !record?.result) return false
-  const preview = experimentEvidencePreview(quote, record, evidenceId)
+export function experimentEvidenceMatches(quote, record, evidenceId, targets = []) {
+  if (!quote || (!record?.result && !targets.length)) return false
+  const preview = experimentEvidencePreview(quote, record, evidenceId, targets)
   if (preview.table) return preview.matched
   const html = DOMPurify.sanitize(evidenceMarkdownRenderer.render(preview.content))
   const body = new DOMParser().parseFromString(html, 'text/html').body
-  highlightMarkdownText(body, record.result)
+  highlightMarkdownText(body, preview.highlight)
   return Boolean(body.querySelector('mark'))
 }
 
 /** 原表保留顺序和文字，定位结果与高亮共用交点规则。 */
-export function experimentEvidencePreview(quote, record, evidenceId) {
+export function experimentEvidencePreview(quote, record, evidenceId, targets = []) {
   const text = String(quote ?? '')
   let contentHtml = ''
   if (/^\s*<table\b/i.test(text)) {
@@ -279,18 +385,19 @@ export function experimentEvidencePreview(quote, record, evidenceId) {
   if (!table) {
     const content = /^(?:\\(?:frac|ln)\b|[A-Za-z]\s*=.*\\frac\b)/.test(text.trim())
       ? '$$\n' + text + '\n$$' : mathMarkdown(text)
-    return { content, table: false }
+    return { content, table: false, highlight: record ? record.result || record.metric : targets.flatMap(excerptTerms) }
   }
   const target = locateTableResult(table, record, evidenceId)
+  const marked = new Set(record ? (target ? [target] : []) : locateCanonicalTableResults(table, targets))
   const content = '<table>' + Array.from(table.rows, (row, rowIndex) => '<tr>' +
     Array.from(row.cells, (cell, columnIndex) => {
       const tag = rowIndex === 0 || columnIndex === 0 ? 'th' : 'td'
       const content = tableCellHtml(cell)
       return '<' + tag + ' colspan="' + cell.colSpan + '" rowspan="' + cell.rowSpan + '">' +
-        (cell === target ? '<mark>' + content + '</mark>' : content) + '</' + tag + '>'
+        (marked.has(cell) ? '<mark class="markdown-text-highlight">' + content + '</mark>' : content) + '</' + tag + '>'
     }).join('') + '</tr>'
   ).join('') + '</table>'
-  return { content, table: true, matched: Boolean(target) }
+  return { content, table: true, matched: marked.size > 0, highlight: '' }
 }
 
 /** 审核页复用同一份表格匹配和受控渲染。 */
