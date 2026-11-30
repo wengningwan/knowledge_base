@@ -146,7 +146,7 @@ function escapeText(value) {
 
 const scriptValue = String.raw`(?:\{[^{}\n]+\}|\([\w.+/−-]+\)|[+-]?\d+|[A-Za-z]+)`
 const indexedSymbol = String.raw`[A-Za-z][A-Za-z0-9]*(?:_${scriptValue}(?:\^${scriptValue})?|\^${scriptValue}(?:_${scriptValue})?)(?![\w^])`
-const ratioSymbol = String.raw`\d+\/[A-Za-z](?![\w])`
+const ratioSymbol = String.raw`(?<![\w./])\d+\/[A-Za-z](?![\w]|[./][\w])`
 const mathTerm = String.raw`(?:(?:lg|ln|log)[ \t]+)?(?:${indexedSymbol}|\(?${ratioSymbol}\)?)`
 const inlineNotation = new RegExp(String.raw`(?<![\w])${mathTerm}(?:[ \t]*(?:[=+−*/·-][ \t]*)?(?:${mathTerm}|\d+(?:\.\d+)?(?![\w.])))*`, 'g')
 
@@ -365,11 +365,12 @@ function locateCanonicalTableResults(table, targets) {
 export function experimentEvidenceMatches(quote, record, evidenceId, targets = []) {
   if (!quote || (!record?.result && !targets.length)) return false
   const preview = experimentEvidencePreview(quote, record, evidenceId, targets)
-  if (preview.table) return preview.matched
+  if (preview.matched) return true
+  if (!preview.highlight.length) return false
   const html = DOMPurify.sanitize(evidenceMarkdownRenderer.render(preview.content))
   const body = new DOMParser().parseFromString(html, 'text/html').body
   highlightMarkdownText(body, preview.highlight)
-  return Boolean(body.querySelector('mark'))
+  return Boolean(body.querySelector('mark.markdown-text-highlight'))
 }
 
 /** 原表保留顺序和文字，定位结果与高亮共用交点规则。 */
@@ -397,7 +398,8 @@ export function experimentEvidencePreview(quote, record, evidenceId, targets = [
         (marked.has(cell) ? '<mark class="markdown-text-highlight">' + content + '</mark>' : content) + '</' + tag + '>'
     }).join('') + '</tr>'
   ).join('') + '</table>'
-  return { content, table: true, matched: marked.size > 0, highlight: '' }
+  const highlight = targets.filter(target => target.entityName).map(target => target.text)
+  return { content, table: true, matched: marked.size > 0, highlight }
 }
 
 /** 审核页复用同一份表格匹配和受控渲染。 */

@@ -143,7 +143,7 @@
           <MarkdownPreview :content="sourcePreview.content" :highlight-text="sourcePreview.highlight"
             compact @rendered="revealHighlight" />
         </section>
-        <p v-else class="muted">{{ selection.sources.length ? '请选择要查看的出处。' : selection.opened ? '这条记录未关联原文摘录。' : '点击记录的「查看出处」。' }}</p>
+        <p v-else class="muted">{{ sourcePlaceholder }}</p>
       </aside>
     </div>
 
@@ -244,6 +244,11 @@ const reviewEvidence = computed(() => new Map((props.snapshot.evidence || []).ma
 const selectedRecord = computed(() => records.value.find(record => record.record_id === selection.value.recordId))
 const tableSource = source => /^\s*(?:<table\b|\|)/i.test(source.quote)
 const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId))
+const sourcePlaceholder = computed(() => {
+  if (selection.value.sources.length) return '请选择要查看的出处。'
+  if (!selection.value.opened) return '点击记录的「查看出处」。'
+  return view.value === 'entities' ? '暂无可定位到该物质的原文摘录。' : '这条记录未关联原文摘录。'
+})
 const sourcePreview = computed(() => {
   const source = activeSource.value
   const image = source && experimentSourceImage(source)
@@ -405,12 +410,18 @@ function targetsForSource(targets, evidenceId) {
 }
 
 function openSource(item, reveal = true) {
-  const sources = refsFor(item)
-  const targets = experimentEvidenceTargets(item)
+  const entity = view.value === 'entities'
+  const targets = entity
+    ? [item.reported_name, item.canonical_name, item.display_formula, item.formula_ascii].filter(Boolean)
+      .map(text => ({ text, evidenceIds: item.evidence_ids, entityName: true }))
+    : experimentEvidenceTargets(item)
   const locatesValue = source => experimentEvidenceMatches(source.quote, null, source.evidence_id, targetsForSource(targets, source.evidence_id))
+  const linked = refsFor(item)
+  const sources = entity ? linked.filter(locatesValue) : linked
   const excerpts = item.series_set_id ? sources.filter(source => !experimentSourceImage(source)) : sources
-  const active = curveImageSource(item, sources) || excerpts.find(source => tableSource(source) && locatesValue(source)) ||
-    excerpts.find(source => !tableSource(source) && locatesValue(source)) || excerpts.find(tableSource) || excerpts[0]
+  const active = entity ? sources.find(source => !tableSource(source)) || sources[0]
+    : curveImageSource(item, sources) || excerpts.find(source => tableSource(source) && locatesValue(source)) ||
+      excerpts.find(source => !tableSource(source) && locatesValue(source)) || excerpts.find(tableSource) || excerpts[0]
   selection.value = {
     ...emptySelection(), opened: true, sources, targets, sourceId: active?.evidence_id || ''
   }

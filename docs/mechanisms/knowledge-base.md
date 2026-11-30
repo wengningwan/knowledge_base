@@ -157,9 +157,9 @@ Worker 日志按 `task_id`、`batch_id` 和 `request_id` 记录阶段耗时、�
 
 新草稿的内部 revision 版本为 `3`，外部 JSON 根对象省略 `schema_id` 和 `schema_version`。根 `record_id` 使用文件的 `file_id`，引用整份记录时使用同一编号。`extraction_metadata.created_on` 保存生成时的 UTC 日期，重复下载同一 revision 读取保存值。已发布的内部版本 `2` 仍按原样读取。跨主题内容、原文冲突、表格坐标及旧记录兼容的部署验收均为 `Not run`。 [导出契约提案](../develop-guides/decisions/proposed/2026-11-26-paper-structure-export-contract.md) · [字段验收](../develop-guides/paper-structure-export-fields.md#验收)
 
-实验卡片的栏目从当前 revision 的结构化结果显示有值的内容。宽屏下，左侧栏目、中间记录和右侧原文并排显示，中间和右侧可独立滚动。观测可按样品、指标或数值查找。数值使用原文写法和单位，文件同时保存换算数值及其单位时可以展开查看。结构化方法和公式中的数学记号通过 KaTeX 排版。「图与曲线」优先在右栏显示当前曲线关联的原图，数值曲线及数值表使用文件保存的坐标。 [栏目工作台提案](../develop-guides/decisions/proposed/2026-11-30-paper-experiment-workspace.md)
+实验卡片的栏目从当前 revision 的结构化结果显示有值的内容。宽屏下，左侧栏目、中间记录和右侧原文并排显示，中间和右侧可独立滚动。观测可按样品、指标或数值查找。数值使用原文写法和单位，文件同时保存换算数值及其单位时可以展开查看。结构化方法和公式中的数学记号通过 KaTeX 排版，DOI 按原字符串显示。「图与曲线」优先在右栏显示当前曲线关联的原图，数值曲线及数值表使用文件保存的坐标。 [栏目工作台提案](../develop-guides/decisions/proposed/2026-11-30-paper-experiment-workspace.md)
 
-点击记录的「查看出处」可在右栏查看关联的引文和页码。优先展示能够定位当前结果的片段。HTML 和 Markdown 表格优先使用已核对的单元格位置，普通表格也可用指标、单位和取值定位唯一单元格。正文沿逐字高亮规则定位结果，多个片段可切换。合并单元格、多义交点和不能识别的指标保留为人工核对范围。 [表格归属与校对提案](../develop-guides/decisions/proposed/2026-11-23-paper-table-grounding-and-review-queue.md)
+点击记录的「查看出处」可在右栏查看关联的引文和页码。优先展示能够定位当前结果的片段。物质名录只列出可以高亮该记录名称或化学式的关联摘录。HTML 和 Markdown 表格优先使用已核对的单元格位置，普通表格也可用指标、单位和取值定位唯一单元格。正文沿逐字高亮规则定位结果，多个片段可切换。合并单元格、多义交点和不能识别的指标保留为人工核对范围。 [表格归属与校对提案](../develop-guides/decisions/proposed/2026-11-23-paper-table-grounding-and-review-queue.md)
 
 read 权限可查看，manage 权限可修改测量和制备记录、处理校对任务，也可重试当前失败或取消版本。点击「修改」可编辑已有记录，保存校验样品和核心实验字段完整、所选出处属于当前版本。修改记录以 edited 状态参与结果展示和搜索。历史草稿的独立新增记录可保存待确认，或选择出处后直接点「确认本条」。补录确认继续校验样品、核心实验字段及操作或结果能在所选引文中定位，成功后以 confirmed 状态参与结果展示。
 

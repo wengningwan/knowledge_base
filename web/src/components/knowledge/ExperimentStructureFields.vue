@@ -18,6 +18,7 @@
       <dd><ExperimentStructureFields :value="item" :names="names" :field="key" /></dd>
     </template>
   </dl>
+  <span v-else-if="text && field === 'doi'">{{ text }}</span>
   <ExperimentText v-else-if="text" :text="text" :formula="formulaField" />
 </template>
 
