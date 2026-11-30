@@ -24,6 +24,8 @@
           :snapshot="snapshot"
           :can-manage="canManage"
           :save-review="saveReview"
+          :document-source="documentSource"
+          @load-source="emit('load-source', $event)"
         />
       </template>
       <ExperimentReviewWorkspace
@@ -53,8 +55,10 @@ import CanonicalExperimentWorkspace from './CanonicalExperimentWorkspace.vue'
 const props = defineProps({
   kbId: { type: [String, Number], required: true },
   fileId: { type: [String, Number], required: true },
-  canManage: { type: Boolean, default: false }
+  canManage: { type: Boolean, default: false },
+  documentSource: { type: Object, required: true }
 })
+const emit = defineEmits(['load-source'])
 const snapshot = ref(null)
 const loading = ref(false)
 const retrying = ref(false)

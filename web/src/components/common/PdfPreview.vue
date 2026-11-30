@@ -16,7 +16,7 @@
     <div v-else class="pdf-pages-scroll-wrapper">
       <p v-if="pageNotice" class="pdf-status-text" role="status">{{ pageNotice }}</p>
       <div
-        v-for="pageNum in totalPages"
+        v-for="pageNum in visiblePages"
         :key="pageNum"
         class="pdf-page-card"
         :data-page-number="pageNum"
@@ -53,6 +53,7 @@ const props = defineProps({
     type: Number,
     default: null
   },
+  pageOnly: Boolean,
   // 左右保留的安全内边距（px）
   horizontalPadding: {
     type: Number,
@@ -69,6 +70,9 @@ const containerRef = ref(null)
 const loading = ref(true)
 const error = ref('')
 const totalPages = ref(0)
+const visiblePages = computed(() => props.pageOnly
+  ? (Number.isInteger(props.page) && props.page >= 1 && props.page <= totalPages.value ? [props.page] : [])
+  : Array.from({ length: totalPages.value }, (_, index) => index + 1))
 const pageNotice = computed(() => props.page !== null && !loading.value && totalPages.value > 0 &&
   (!Number.isInteger(props.page) || props.page < 1 || props.page > totalPages.value)
   ? `PDF 共 ${totalPages.value} 页，无法定位到第 ${props.page} 页。`
@@ -205,14 +209,15 @@ const renderAllPages = async () => {
 
   lastRenderedWidth = getAvailableContainerWidth()
 
-  for (let i = 1; i <= pdfDoc.numPages && seq === loadSeq; i++) {
-    await renderSinglePage(pdfDoc, i, seq)
+  for (const page of visiblePages.value) {
+    if (seq !== loadSeq) break
+    await renderSinglePage(pdfDoc, page, seq)
   }
 }
 
 /** 页面尺寸确定后定位来源页；越界时保留全文并展示明确提示。 */
 const scrollToSourcePage = () => {
-  if (loading.value || !Number.isInteger(props.page) || props.page < 1 || props.page > totalPages.value) return
+  if (props.pageOnly || loading.value || !Number.isInteger(props.page) || props.page < 1 || props.page > totalPages.value) return
   containerRef.value?.querySelector(`[data-page-number="${props.page}"]`)?.scrollIntoView({ block: 'start' })
 }
 
@@ -297,7 +302,8 @@ watch(
   () => props.page,
   async () => {
     await nextTick()
-    scrollToSourcePage()
+    if (props.pageOnly) await renderAllPages()
+    else scrollToSourcePage()
   }
 )
 

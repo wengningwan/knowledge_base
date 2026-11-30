@@ -308,6 +308,25 @@ export function experimentFieldEvidenceTargets({ field, metric, value }) {
   })
 }
 
+/** 只在解析正文的题录区域找对应原文，避免从正文借用同一数字或词语。 */
+export function experimentBibliographyPreview(markdown, row) {
+  const lines = markdown.split(/\r?\n/, 80)
+  const section = lines.findIndex(line => /^\s*[#>*\s]*(?:摘\s*要|Abstract|引\s*言|Introduction)(?=\s|[*:：]|$)/i.test(line))
+  const excerpt = row.field === 'keywords'
+    ? lines.filter(line => /^\s*[#>*\s]*(?:关\s*键\s*词|key\s*words)\s*[*:：]/i.test(line)).join('\n\n')
+    : section > 0 ? lines.slice(0, section).join('\n').trim() : ''
+  if (!excerpt) return null
+  const targets = experimentFieldEvidenceTargets(row)
+  if (row.field.endsWith('_date') && /^\d{4}-\d{2}-\d{2}$/.test(row.value)) {
+    const [year, month, day] = row.value.split('-')
+    const pattern = new RegExp(`\\b${year}\\s*年\\s*0?${Number(month)}\\s*月\\s*0?${Number(day)}\\s*日`)
+    const original = excerpt.match(pattern)?.[0]
+    if (original) targets.push({ text: original })
+  }
+  const preview = experimentEvidencePreview(excerpt, null, '', targets)
+  return experimentPreviewMatches(preview) ? preview : null
+}
+
 /** 表格中的限定数值沿用字面出处，等值可按数值与单位核对。 */
 function exactQuantity(target) {
   return Number.isFinite(target.value) && (!target.operator || ['=', 'eq'].includes(target.operator))
@@ -421,31 +440,4 @@ export function experimentEvidencePreview(quote, record, evidenceId, targets = [
 /** 审核页复用同一份表格匹配和受控渲染。 */
 export function experimentEvidenceMarkdown(quote, record, evidenceId) {
   return experimentEvidencePreview(quote, record, evidenceId).content
-}
-
-/** 读取规范观测的指标和取值，供结果查找。 */
-export function experimentObservationValues(observation) {
-  const values = []
-  const add = (metric, value) => {
-    if (value != null) values.push({ metric, value })
-  }
-  if (Array.isArray(observation.results)) {
-    for (const item of observation.results) {
-      if (typeof item === 'string') {
-        add(observation.observation_type, item)
-        continue
-      }
-      const metric = item.metric_id || item.entity_id || item.peak_name || item.assignment || observation.observation_type
-      add(metric, item.value ?? item.position ?? item.binding_energy_eV)
-      add(metric, item.result)
-    }
-  } else if (observation.results && typeof observation.results === 'object') {
-    for (const [metric, value] of Object.entries(observation.results)) add(metric, value)
-  }
-  for (const text of observation.qualitative_results || []) add('qualitative_results', text)
-  for (const key of ['value', 'selectivity', 'result', 'reported_observation', 'reported_order', 'qualitative_result', 'signed_value_from_figure', 'magnitude_reported_in_prose', 'interaction_distance_from_figure']) {
-    add(observation.metric_id || (['value', 'result'].includes(key) ? observation.observation_type : key), observation[key])
-  }
-  if (observation.observation_type === 'equilibrium_uptake') add(observation.observation_type, observation.loading)
-  return values
 }

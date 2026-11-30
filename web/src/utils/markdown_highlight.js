@@ -12,8 +12,9 @@ export function highlightMarkdownText(root, rawText) {
   const alternatives = keywords.map(keyword => {
     const textPattern = keyword.split(/\s+/).map((part) => part.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')).join('\\s+')
     const numeric = /^[+−-]?(?:\d|\.\d)/.test(keyword)
-    const startBoundary = numeric ? '(?<![\\w+−-])(?<!\\d[.,])' : /^\w/.test(keyword) ? '(?<!\\w)' : ''
-    const endBoundary = numeric && /\d$/.test(keyword) ? '(?!\\w|[.,]\\d|%)' : /\w$/.test(keyword) ? '(?!\\w)' : ''
+    const groupedTail = /^\d{3}(?!\d)/.test(keyword) ? '(?<!\\d[ \\u00a0\\u2009\\u202f])' : ''
+    const startBoundary = numeric ? '(?<![\\w+−-])(?<!\\d[.,])' + groupedTail : /^\w/.test(keyword) ? '(?<!\\w)' : ''
+    const endBoundary = numeric && /\d$/.test(keyword) ? '(?!\\w|[.,]\\d|%|[ \\u00a0\\u2009\\u202f]\\d{3}(?!\\d))' : /\w$/.test(keyword) ? '(?!\\w)' : ''
     return startBoundary + textPattern + endBoundary
   })
   const pattern = new RegExp(alternatives.join('|'), 'g')

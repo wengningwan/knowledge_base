@@ -18,19 +18,15 @@
     </section>
     <div v-else class="correction-columns">
       <div class="correction-main">
-        <nav class="correction-list" aria-label="校对待办">
-          <button v-for="task in queue" :key="task.task_id" type="button" :disabled="saving" :aria-pressed="activeTask?.task_id === task.task_id" @click="chooseTask(task.task_id)">
-            <small>{{ kindLabels[task.kind] }}</small>
-            <strong>{{ task.fields.sample || '样品待确定' }}</strong>
-            <span>{{ experimentLabel(task.fields.metric) || (task.kind === 'source' ? '原文内容需确认' : '指标待确定') }}</span>
-            <small v-if="task.fields.result" class="candidate-preview">{{ task.fields.result }}</small>
-            <small v-if="task.resolution">{{ outcomeLabels[task.resolution.outcome] }}</small>
-          </button>
-          <p v-if="!queue.length" class="queue-empty">{{ mode === 'pending' ? '当前没有待处理项' : '还没有处理记录' }}</p>
+        <nav v-if="activeTask" class="queue-picker" aria-label="校对事项">
+          <a-select :value="activeTask.task_id" :options="taskOptions" :disabled="saving" show-search
+            option-filter-prop="label" aria-label="选择校对事项" @change="chooseTask" />
+          <a-button :disabled="saving || activeIndex === 0" @click="chooseTask(queue[activeIndex - 1].task_id)">上一条</a-button>
+          <a-button :disabled="saving || activeIndex === queue.length - 1" @click="chooseTask(queue[activeIndex + 1].task_id)">下一条</a-button>
         </nav>
         <template v-if="activeTask">
           <section class="correction-editor" aria-label="处理当前待办">
-            <header><h3>{{ activeTask.resolution ? outcomeLabels[activeTask.resolution.outcome] : kindLabels[activeTask.kind] }}</h3><span>{{ queue.indexOf(activeTask) + 1 }} / {{ queue.length }}</span></header>
+            <header><h3>{{ activeTask.resolution ? outcomeLabels[activeTask.resolution.outcome] : kindLabels[activeTask.kind] }}</h3><span>{{ activeIndex + 1 }} / {{ queue.length }}</span></header>
             <p v-if="activeTask.resolution?.outcome === 'checked'" class="correction-outcome">核对状态和所选出处已保存，原文和实验数据保留原值。</p>
             <p class="correction-reason">{{ activeTask.reason }}</p>
             <div v-if="showRecordFields" class="correction-fields">
@@ -110,6 +106,11 @@ const pending = computed(() => tasks.value.filter(task => !task.resolution))
 const processed = computed(() => tasks.value.filter(task => task.resolution))
 const queue = computed(() => mode.value === 'pending' ? pending.value : processed.value)
 const activeTask = computed(() => queue.value.find(task => task.task_id === selectedId.value) || queue.value[0])
+const activeIndex = computed(() => queue.value.indexOf(activeTask.value))
+const taskOptions = computed(() => queue.value.map((task, index) => ({
+  value: task.task_id,
+  label: [String(index + 1), ...new Set([task.fields.sample, experimentLabel(task.fields.metric)].filter(Boolean)), kindLabels[task.kind]].join(' · ')
+})))
 const canRecord = computed(() => activeTask.value && (activeTask.value.kind !== 'source' || activeTask.value.record_id))
 const showRecordFields = computed(() => canRecord.value && (activeTask.value.kind !== 'missing' || recordingMissing.value))
 const selectedSources = computed(() => (props.snapshot.evidence || []).filter(source => fields.value.evidence_ids.includes(source.evidence_id)))
@@ -243,17 +244,13 @@ h3 { font-size: 14px; }
 .queue-filters button[aria-pressed='true'] { color: var(--main-color); background: var(--gray-0); }
 .queue-filters strong { margin-left: 8px; }
 .correction-columns { display: grid; flex: 1; min-height: 0; grid-template-columns: minmax(0, 1fr) minmax(235px, 31%); }
-.correction-list, .correction-source, .correction-editor { min-height: 0; min-width: 0; overflow: auto; border: 1px solid var(--gray-150); border-radius: 8px; background: var(--gray-0); }
+.correction-source, .correction-editor { min-height: 0; min-width: 0; overflow: auto; border: 1px solid var(--gray-150); border-radius: 8px; background: var(--gray-0); }
 .correction-main { min-height: 0; min-width: 0; overflow: auto; padding: 12px; }
-.correction-list { max-height: 215px; margin-bottom: 12px; }
+.queue-picker { display: flex; gap: 6px; margin-bottom: 12px; }
+.queue-picker :deep(.ant-select) { flex: 1; min-width: 0; }
 .missing-notes { overflow: auto; padding: 12px; }
 .missing-notes dt { font-weight: 600; }
 .missing-notes dd { margin: 3px 0 10px; color: var(--color-text-secondary); }
-.correction-list > button { display: flex; flex-direction: column; gap: 5px; width: 100%; padding: 11px; margin-bottom: 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--color-text); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
-.correction-list > button[aria-pressed='true'] { border-color: var(--main-color); background: var(--main-50); }
-.correction-list > button:hover { background: var(--gray-50); }
-.correction-list small { font-size: 12px; color: var(--color-text-secondary); }
-.candidate-preview { max-height: 3em; overflow: hidden; }
 .correction-source, .correction-editor { padding: 12px; overflow-wrap: anywhere; }
 .correction-source { border: 0; border-left: 1px solid var(--gray-150); border-radius: 0; background: var(--gray-50); }
 .correction-editor { overflow: visible; }
@@ -262,7 +259,7 @@ header > span { color: var(--color-text-secondary); font-size: 12px; }
 .correction-quote { margin-top: 16px; }
 .correction-quote > strong { display: block; margin-bottom: 8px; color: var(--main-color); font-size: 12px; }
 .correction-quote :deep(table) { font-size: 12px; }
-.source-empty, .queue-empty { padding: 18px 6px; color: var(--color-text-secondary); }
+.source-empty { padding: 18px 6px; color: var(--color-text-secondary); }
 .correction-reason { padding: 12px 0; line-height: 1.65; }
 .correction-outcome { margin-top: 12px; color: var(--main-color); font-size: 12px; }
 .correction-fields, .more-fields { display: flex; flex-direction: column; gap: 12px; }
@@ -280,8 +277,6 @@ button:disabled { cursor: default; opacity: .6; }
 @media (max-width: 760px) {
   .correction-workspace { overflow: auto; }
   .correction-columns { display: flex; flex-direction: column; flex: none; }
-  .correction-list { display: flex; overflow: auto; max-height: 150px; flex-shrink: 0; }
-  .correction-list > button { min-width: 165px; }
   .correction-main { overflow: visible; }
   .correction-source { max-height: 40vh; }
   .correction-editor { overflow: visible; }

@@ -6,12 +6,12 @@
       <ExperimentText :text="converted" />
     </details>
     <ExperimentStructureFields v-if="Object.keys(quantityContext).length" :value="quantityContext" :names="names"
-      :active-row="activeRow" :evidence-ids="scopeIds" @source="emit('source', $event)" />
+      :active-row="activeRow" :evidence-ids="scopeIds" :source-enabled="sourceEnabled" @source="emit('source', $event)" />
   </div>
   <ul v-else-if="list.length" class="paper-values">
     <li v-for="(item, index) in list" :key="index">
       <ExperimentStructureFields :value="item" :names="names" :field="field"
-        :active-row="activeRow" :evidence-ids="scopeIds" @source="emit('source', $event)" />
+        :active-row="activeRow" :evidence-ids="scopeIds" :source-enabled="sourceEnabled" @source="emit('source', $event)" />
     </li>
   </ul>
   <dl v-else-if="pairs.length" class="paper-facts">
@@ -23,7 +23,7 @@
       </dt>
       <dd>
         <ExperimentStructureFields :value="item" :names="names" :field="key"
-          :active-row="activeRow" :evidence-ids="scopeIds" @source="emit('source', $event)" />
+          :active-row="activeRow" :evidence-ids="scopeIds" :source-enabled="sourceEnabled" @source="emit('source', $event)" />
       </dd>
     </div>
   </dl>
@@ -41,7 +41,8 @@ const props = defineProps({
   field: { type: String, default: '' },
   names: { type: Map, required: true },
   activeRow: { type: String, default: '' },
-  evidenceIds: { type: Array, default: () => [] }
+  evidenceIds: { type: Array, default: () => [] },
+  sourceEnabled: { type: Boolean, default: true }
 })
 const emit = defineEmits(['source'])
 const scope = useId()
@@ -80,6 +81,7 @@ const quantityContext = computed(() => Object.fromEntries(pairs.value.filter(([k
 
 /** 标量、带量值的对象和简单列表各自对应一行。 */
 function isFieldRow(value) {
+  if (!props.sourceEnabled) return false
   if (Array.isArray(value)) return value.every(item => item == null || typeof item !== 'object')
   return typeof value !== 'object' || isQuantity(value)
 }

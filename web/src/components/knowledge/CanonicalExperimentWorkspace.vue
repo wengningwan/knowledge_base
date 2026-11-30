@@ -27,13 +27,13 @@
       <main ref="mainPane" class="paper-main">
         <h2>{{ titles[view] }}</h2>
         <template v-if="view === 'observations'">
-          <a-input v-model:value="query" class="result-search" allow-clear aria-label="查找观测" placeholder="按样品、指标或数值查找" />
-          <div v-if="observationGroups.length > 1 && !query.trim()" class="options" aria-label="选择实验">
+          <div v-if="observationGroups.length > 1" class="options" aria-label="选择实验">
             <button v-for="group in observationGroups" :key="group.id" type="button" :aria-pressed="activeGroup?.id === group.id"
               @click="chooseGroup(group.id)">{{ group.title }}</button>
           </div>
-          <p v-if="query.trim()" class="muted">{{ displayedObservations.length + displayedManualMeasurements.length }} 项结果</p>
-          <article v-for="item in displayedObservations" :key="item.observation_id" class="data-row">
+          <a-select v-if="observationOptions.length > 1" class="observation-picker" :value="activeObservation?.value"
+            :options="observationOptions" aria-label="选择观测结果" @change="chooseObservation" />
+          <article v-for="item in visibleObservations" :key="item.observation_id" class="data-row">
             <header>
               <h3>{{ observationTitle(item) }}</h3>
             </header>
@@ -61,7 +61,7 @@
               </div>
             </div>
           </article>
-          <article v-for="record in displayedManualMeasurements" :key="record.record_id" class="data-row">
+          <article v-for="record in visibleManualMeasurements" :key="record.record_id" class="data-row">
             <header>
               <h3>{{ [record.sample, experimentLabel(record.metric)].filter(Boolean).join(' · ') }}</h3>
               <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
@@ -69,7 +69,7 @@
             <ExperimentStructureFields :value="{ result: record.result, conditions: record.conditions, method: record.test }" :names="names"
               :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" />
           </article>
-          <p v-if="!displayedObservations.length && !displayedManualMeasurements.length" class="muted">没有匹配的观测结果。</p>
+          <p v-if="!activeObservation" class="muted">暂无观测结果。</p>
         </template>
 
         <template v-else>
@@ -81,10 +81,15 @@
             <template v-for="item in selectedItems(collection)" :key="chosenIndex(collection)">
               <article class="data-row">
                 <header>
-                  <h3>{{ collection === 'document' ? '论文信息' : recordTitle(collection, item) }}</h3>
+                  <h3 v-if="collection === 'series_sets'">
+                    <button type="button" class="text-link curve-source-trigger" :aria-pressed="selection.curveId === item.series_set_id"
+                      @click="openCurveSource(item)">{{ recordTitle(collection, item) }}</button>
+                  </h3>
+                  <h3 v-else>{{ collection === 'document' ? '论文信息' : recordTitle(collection, item) }}</h3>
                 </header>
                 <ExperimentCurvePreview v-if="collection === 'series_sets'" :key="item.series_set_id" :curve="item" :names="names" />
-                <ExperimentStructureFields :value="readingFields(collection, item)" :names="names" :active-row="selection.rowId" @source="openFieldSource(item, $event)" />
+                <ExperimentStructureFields :value="readingFields(collection, item)" :names="names" :active-row="selection.rowId"
+                  :source-enabled="collection !== 'series_sets'" @source="openFieldSource(item, $event)" />
               </article>
               <template v-if="collection === 'synthesis_routes'">
                 <article v-for="step in item.operations" :key="step.operation_id" class="data-row">
@@ -129,8 +134,9 @@
       <aside ref="sourcePane" class="paper-source" aria-label="原文摘录">
         <h2>原文摘录<template v-if="selection.label"> · {{ selection.label }}</template></h2>
         <button type="button" class="text-link mobile-return" @click="mainPane?.scrollIntoView({ block: 'start' })">返回结果</button>
-        <div v-if="selection.sources.length > 1 || (selection.sources.length && !activeSource)" class="options" aria-label="选择出处">
-          <button v-for="source in selection.sources" :key="source.evidence_id" type="button"
+        <p v-if="selection.note" class="muted">{{ selection.note }}</p>
+        <div v-if="visibleSources.length > 1" class="options" aria-label="选择出处">
+          <button v-for="source in visibleSources" :key="source.evidence_id" type="button"
             :aria-pressed="source.evidence_id === activeSource?.evidence_id" @click="chooseSource(source.evidence_id)">{{ experimentSourceImage(source) ? '原图 · ' : '' }}{{ sourceLabel(source) }}</button>
         </div>
         <section v-if="activeSource">
@@ -138,6 +144,15 @@
           <h3>{{ activeSource.location || activeSource.section || sourceLabel(activeSource) }}</h3>
           <MarkdownPreview :content="activeSource.preview.content" :highlight-text="activeSource.preview.highlight"
             compact @rendered="revealHighlight" />
+        </section>
+        <section v-else-if="selection.bibliographyRow" aria-label="题录原文">
+          <template v-if="documentSource.pdfUrl && needsBibliographyPdf">
+            <p class="muted">在 PDF 首页对照题录。<a :href="documentSource.pdfUrl" target="_blank" rel="noopener noreferrer">打开原件</a></p>
+            <PdfPreview :url="documentSource.pdfUrl" :page="1" :horizontal-padding="24" page-only class="bibliography-pdf" />
+          </template>
+          <p v-else-if="documentSource.pdfError && needsBibliographyPdf" class="muted">{{ documentSource.pdfError }}</p>
+          <p v-else-if="!bibliographyTextSettled || needsBibliographyPdf" class="muted" role="status">正在读取题录原文…</p>
+          <p v-else class="muted">当前无法读取题录出处。</p>
         </section>
         <p v-else class="muted">{{ sourcePlaceholder }}</p>
       </aside>
@@ -155,8 +170,9 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
+import PdfPreview from '@/components/common/PdfPreview.vue'
 import {
-  experimentEvidencePreview, experimentFieldEvidenceTargets, experimentLabel, experimentObservationValues,
+  experimentBibliographyPreview, experimentEvidencePreview, experimentFieldEvidenceTargets, experimentLabel,
   experimentPreviewMatches, experimentSourceImage, experimentValue
 } from '@/utils/experimentPresentation'
 import ExperimentCorrectionQueue from './ExperimentCorrectionQueue.vue'
@@ -168,8 +184,10 @@ const props = defineProps({
   paper: { type: Object, required: true },
   snapshot: { type: Object, required: true },
   canManage: { type: Boolean, default: false },
-  saveReview: { type: Function, required: true }
+  saveReview: { type: Function, required: true },
+  documentSource: { type: Object, required: true }
 })
+const emit = defineEmits(['load-source'])
 
 const titles = {
   document: '论文题录', entities: '物质名录', materials: '材料类别', sampleRecipes: '样品配方', sampleStates: '样品状态',
@@ -190,10 +208,10 @@ const groups = [
 ]
 const view = ref('document')
 const chosen = ref({})
-const query = ref('')
 const selectedGroup = ref('')
+const selectedObservation = ref('')
 const reviewOpened = ref(false)
-const emptySelection = () => ({ rowId: '', label: '', sources: [], sourceId: '' })
+const emptySelection = () => ({ rowId: '', curveId: '', label: '', note: '', bibliographyRow: null, sources: [], sourceId: '' })
 const selection = ref(emptySelection())
 const sourcePane = ref(null)
 const mainPane = ref(null)
@@ -239,9 +257,25 @@ const canonicalEvidence = computed(() => new Map((props.paper.evidence || []).ma
 }])))
 const reviewEvidence = computed(() => new Map((props.snapshot.evidence || []).map(source => [source.evidence_id, source])))
 const tableSource = source => /^\s*(?:<table\b|\|)/i.test(source.quote)
-const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId))
-const sourcePlaceholder = computed(() => selection.value.rowId ? '这一行暂无可定位的原文摘录。' : '点击数据行查看原文出处。')
-const searchTerms = computed(() => searchable(query.value).trim().split(/\s+/).filter(Boolean))
+const bibliographyTextSettled = computed(() => props.documentSource.content.loaded || Boolean(props.documentSource.content.error))
+const bibliographySource = computed(() => {
+  const row = selection.value.bibliographyRow
+  const text = props.documentSource.content
+  if (!row || !text.source_sha256 || text.source_sha256 !== props.snapshot.source_sha256) return null
+  const preview = experimentBibliographyPreview(text.content, row)
+  return preview ? { evidence_id: 'bibliography', location: '题录原文', preview } : null
+})
+const visibleSources = computed(() => bibliographySource.value ? [bibliographySource.value] : selection.value.sources)
+const activeSource = computed(() => visibleSources.value.find(source => source.evidence_id === selection.value.sourceId) || visibleSources.value[0])
+const needsBibliographyPdf = computed(() => Boolean(selection.value.bibliographyRow && bibliographyTextSettled.value &&
+  !bibliographySource.value && props.documentSource.canPreviewPdf))
+watch(needsBibliographyPdf, needed => { if (needed) emit('load-source', 'pdf') })
+const sourcePlaceholder = computed(() => {
+  if (selection.value.curveId) return '这条曲线暂无可定位的图文出处。'
+  if (selection.value.note) return '暂无可核对该物质的原文摘录。'
+  if (selection.value.rowId) return '这一行暂无可定位的原文摘录。'
+  return view.value === 'curves' ? '点击曲线标题查看原图和出处。' : '点击数据行查看原文出处。'
+})
 const observationGroups = computed(() => {
   const groups = new Map()
   for (const observation of collectionItems('observations')) {
@@ -251,26 +285,26 @@ const observationGroups = computed(() => {
       groups.get(id).observations.push(observation)
     }
   }
+  if (manualMeasurements.value.length) groups.set('review-records', {
+    id: 'review-records', title: '其他实验记录', observations: [], records: manualMeasurements.value
+  })
   return [...groups.values()]
 })
 const activeGroup = computed(() => observationGroups.value.find(group => group.id === selectedGroup.value) || observationGroups.value[0])
-const displayedObservations = computed(() => {
-  if (!searchTerms.value.length) return activeGroup.value?.observations || []
-  return collectionItems('observations').filter(item => {
-    const values = hasCorrection(item) ? [] : experimentObservationValues(item)
-    return matches([
-      observationTitle(item), names.value.get(item.run_id), item.condition_context,
-      ...values.flatMap(({ metric, value }) => [experimentLabel(metric), experimentValue(value)]),
-      ...usableLinks(item).flatMap(record => [record.sample, experimentLabel(record.metric), record.result, record.conditions])
-    ])
-  })
-})
-const displayedManualMeasurements = computed(() => manualMeasurements.value.filter(record =>
-  matches([record.sample, experimentLabel(record.metric), record.result, record.conditions, record.test])))
+const observationOptions = computed(() => [
+  ...(activeGroup.value?.observations || []).map(item => ({
+    value: item.observation_id, label: [observationTitle(item), item.condition_context].filter(Boolean).join(' · '), item
+  })),
+  ...(activeGroup.value?.records || []).map(record => ({
+    value: record.record_id, label: [record.sample, experimentLabel(record.metric)].filter(Boolean).join(' · '), record
+  }))
+])
+const activeObservation = computed(() => observationOptions.value.find(option => option.value === selectedObservation.value) || observationOptions.value[0])
+const visibleObservations = computed(() => activeObservation.value?.item ? [activeObservation.value.item] : [])
+const visibleManualMeasurements = computed(() => activeObservation.value?.record ? [activeObservation.value.record] : [])
 
 if (!collectionItems('document').length) view.value = navigation.value[0]?.views[0] || 'review'
 reviewOpened.value = view.value === 'review'
-watch(query, () => { selection.value = emptySelection() })
 
 function collectionItems(collection) {
   return collection === 'document' ? (props.paper.document ? [props.paper.document] : []) : props.paper[collection] || []
@@ -318,18 +352,10 @@ function readingFields(collection, item) {
 }
 
 function stepFields(item) {
-  if (!hasCorrection(item)) return item
-  const { conditions, ...fields } = item
-  return fields
-}
-
-function searchable(text) {
-  return String(text ?? '').normalize('NFKC').toLowerCase()
-}
-
-function matches(parts) {
-  const text = searchable(parts.filter(Boolean).join(' '))
-  return searchTerms.value.every(term => text.includes(term))
+  const { sequence, ...fields } = item
+  if (!hasCorrection(item)) return fields
+  const { conditions, ...reviewedFields } = fields
+  return reviewedFields
 }
 
 function chosenIndex(collection) {
@@ -363,19 +389,22 @@ function sourceLabel(source) {
 function changeView(key) {
   view.value = key
   if (key === 'review') reviewOpened.value = true
-  if (key === 'curves') openCurveSource(selectedItems('series_sets')[0])
-  else selection.value = emptySelection()
+  selection.value = emptySelection()
   if (mainPane.value) mainPane.value.scrollTop = 0
 }
 
 function chooseItem(collection, index) {
   chosen.value[collection] = index
-  if (collection === 'series_sets') openCurveSource(collectionItems(collection)[index])
-  else selection.value = emptySelection()
+  selection.value = emptySelection()
 }
 
 function chooseGroup(id) {
   selectedGroup.value = id
+  chooseObservation('')
+}
+
+function chooseObservation(id) {
+  selectedObservation.value = id
   selection.value = emptySelection()
 }
 
@@ -383,23 +412,40 @@ function chooseGroup(id) {
 function curveImageSource(item, sources) {
   if (!item.series_set_id) return null
   const images = sources.filter(experimentSourceImage)
-  const number = label => /^(?:图|fig(?:ure)?\.?)\s*([a-z]?\d+(?:[.-]\d+)*)/i.exec(label?.trim())?.[1].toLowerCase()
-  const figure = number(item.source?.figure)
-  const matching = figure ? images.filter(source => number(source.location) === figure) : []
+  const figure = figureNumber(item.source?.figure)
+  const matching = figure ? images.filter(source => figureNumber(source.location) === figure) : []
   if (matching.length === 1) return matching[0]
   if (images.length !== 1) return null
-  const linkedFigure = number(images[0].location)
+  const linkedFigure = figureNumber(images[0].location)
   return !figure || !linkedFigure || figure === linkedFigure ? images[0] : null
 }
 
-function imageExcerpt(source) {
-  return { ...source, preview: { content: `![原图](${experimentSourceImage(source)})`, highlight: '' } }
+function figureNumber(label) {
+  return /^(?:图|fig(?:ure)?\.?)\s*([a-z]?\d+(?:[.-]\d+)*)/i.exec(label?.trim())?.[1].toLowerCase()
 }
 
+function imageExcerpt(source, caption) {
+  const content = [`![原图](${experimentSourceImage(source)})`, caption?.preview.content].filter(Boolean).join('\n\n')
+  return { ...source, preview: { content, highlight: caption?.preview.highlight || '' } }
+}
+
+/** 曲线标题打开原图、对应图注和明确引用此图的已关联正文。 */
 function openCurveSource(item) {
-  const image = curveImageSource(item, refsFor(item))
-  selection.value = image ? { ...emptySelection(), sources: [imageExcerpt(image)], sourceId: image.evidence_id } : emptySelection()
-  positionSource(false)
+  const linked = refsFor(item)
+  const image = curveImageSource(item, linked)
+  const number = figureNumber(item.source?.figure) || figureNumber(image?.location)
+  const mention = number && new RegExp(`(?:图|\\bfig(?:ure)?\\.?)\\s*${number.replaceAll('.', '\\.')}(?!\\d|[.-]\\d)`, 'gi')
+  const excerpts = mention ? linked.filter(source => !experimentSourceImage(source)).flatMap(source => {
+    const terms = source.quote.match(mention) || []
+    if (!terms.length && figureNumber(source.location) !== number) return []
+    return [{ ...source, preview: experimentEvidencePreview(source.quote, null, source.evidence_id,
+      terms.map(text => ({ text, tableText: true }))) }]
+  }) : []
+  const caption = excerpts.find(source => source.page === image?.page && figureNumber(source.location) === number)
+  const sources = image ? [imageExcerpt(image, caption), ...excerpts.filter(source => source !== caption)] : excerpts
+  selection.value = { ...emptySelection(), curveId: item.series_set_id, label: recordTitle('series_sets', item),
+    sources, sourceId: sources[0]?.evidence_id || '' }
+  positionSource(true)
 }
 
 /** 只有指标和取值都一致的结果行可以沿用已核对的表格坐标。 */
@@ -423,23 +469,31 @@ function checkedCellsFor(item, row) {
 
 /** 只从该字段关联的证据生成预览，切换字段时替换整组出处。 */
 function openFieldSource(item, row) {
+  if (view.value === 'document') {
+    selection.value = { ...emptySelection(), rowId: row.id, label: row.label, bibliographyRow: row }
+    emit('load-source', 'text')
+    positionSource(true)
+    return
+  }
+  const classification = view.value === 'entities' && row.field === 'entity_class'
   const sourceMap = item.record_id ? reviewEvidence.value : canonicalEvidence.value
-  const targets = experimentFieldEvidenceTargets({ ...row, metric: row.metric || item.metric_id || row.field })
+  const targets = experimentFieldEvidenceTargets({ ...row, metric: row.metric || item.metric_id || row.field,
+    value: classification ? [item.reported_name, item.display_formula, item.formula_ascii].filter(Boolean) : row.value })
   const checkedCells = checkedCellsFor(item, row)
   const linked = row.evidenceIds.map(id => sourceMap.get(id)).filter(source => source && checkedCells.get(source.evidence_id) !== null)
-  const excerpts = linked.map(source => {
+  const excerpts = linked.filter(source => !classification || !/^\s*[#*\s]*(?:关键词|key\s*words)\s*[*:：]/i.test(source.quote)).map(source => {
     const position = checkedCells.get(source.evidence_id)
     const record = position ? { result: experimentValue(row.value), table_cells: { [source.evidence_id]: position } }
       : item.record_id && row.field === 'result' ? item : null
     return { ...source, preview: experimentEvidencePreview(source.quote, record, source.evidence_id, targets) }
   }).filter(source => experimentPreviewMatches(source.preview))
 
-  const curves = item.series_set_id && row.field === 'figure' ? [item]
-    : /^series_set_ids?$/.test(row.field) ? collectionItems('series_sets').filter(curve => row.referenceIds.includes(curve.series_set_id)) : []
-  const images = curves.map(curve => curveImageSource(curve, refsFor(curve))).filter(Boolean).map(imageExcerpt)
+  const curves = /^series_set_ids?$/.test(row.field) ? collectionItems('series_sets').filter(curve => row.referenceIds.includes(curve.series_set_id)) : []
+  const images = curves.map(curve => curveImageSource(curve, refsFor(curve))).filter(Boolean).map(source => imageExcerpt(source))
   const sources = [...new Map([...excerpts, ...images].map(source => [source.evidence_id, source])).values()]
   const active = images[0] || excerpts.find(tableSource) || excerpts[0]
-  selection.value = { rowId: row.id, label: row.label, sources, sourceId: active?.evidence_id || '' }
+  selection.value = { ...emptySelection(), rowId: row.id, label: row.label, sources, sourceId: active?.evidence_id || '',
+    note: classification ? '该类别由结构化归类。以下原文提到该物质，可用来核对其用途。' : '' }
   positionSource(true)
 }
 
@@ -515,7 +569,9 @@ h3 { margin: 0; font-size: 14px; }
 .text-link { padding: 0; border: 0; background: transparent; color: var(--main-color); text-align: left; cursor: pointer; }
 .record-actions { display: flex; flex-direction: column; gap: 3px; padding-block: 7px; }
 .record-actions > div { display: flex; gap: 12px; }
-.result-search { margin-bottom: 9px; }
+.observation-picker { width: 100%; margin-bottom: 9px; }
+.curve-source-trigger:hover, .curve-source-trigger[aria-pressed='true'] { text-decoration: underline; }
+.bibliography-pdf { min-height: 0; }
 .muted { color: var(--color-text-secondary); font-size: 12px; }
 summary { cursor: pointer; color: var(--main-color); }
 .reviewed-values { display: grid; grid-template-columns: minmax(90px, 145px) minmax(0, 1fr); margin: 0 0 8px; }
