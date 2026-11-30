@@ -146,10 +146,10 @@ def _merge_anchored_prose(observations, measurements, sources):
                 name in member for name in ("result", "reported_order", "reported_assignment", "author_interpretation")
             ):
                 continue
-            source = sources[anchor["evidence_id"]]
-            citations = re.split(r"[。！？\n]+|(?<=[.!?])\s+(?=[A-Z])", source["quote"])
+            evidence = sources[anchor["evidence_id"]]
+            citations = re.split(r"[。！？\n]+|(?<=[.!?])\s+(?=[A-Z])", evidence["quote"])
             quote = _compact(anchor["quote"])
-            sentences = [source for item in citations if quote in (source := _compact(item))]
+            sentences = [sentence for sentence in map(_compact, citations) if quote in sentence]
             if len(sentences) != 1 or sentences[0].count(quote) != 1:
                 continue
             metric = _compact(anchor["metric"])
@@ -165,7 +165,7 @@ def _merge_anchored_prose(observations, measurements, sources):
                 scope, conditions, member.get("entity_id") or observation.get("entity_id"),
                 member.get("sign_convention"), _compact(observation.get("condition_context", "")),
                 tuple(bool(pattern.search(origin)) for pattern in (_ESTIMATE, _MEASURED, _FIT, _CITED)),
-                source.get("attribution"), subject, metric, statement, value,
+                evidence.get("attribution"), subject, metric, statement, value,
             ), ensure_ascii=False, sort_keys=True)
             groups[key].append((ref, index))
 
