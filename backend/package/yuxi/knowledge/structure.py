@@ -20,6 +20,7 @@ from yuxi.knowledge.adsorption_contract import (
     filter_record_references,
     filter_stage_records,
     output_schema,
+    remap_record_ids,
     stage_schema,
     validate_references,
     validate_shape,
@@ -33,7 +34,7 @@ from yuxi.knowledge.paper_observation_merge import (
     grounded_observation_members,
     reported_estimate_key,
 )
-from yuxi.knowledge.paper_registry import assign_batch_ids
+from yuxi.knowledge.paper_registry import assign_batch_ids, reconcile_paper_registry
 from yuxi.knowledge.paper_sources import (
     compact_source,
     link_bibliography_evidence,
@@ -52,6 +53,21 @@ _MATERIAL_FIELDS = ("chemical_entities", "material_identities", "sample_batches"
 _RESULTS_FIELDS = (
     "experiment_runs", "series_sets", "observations", "mechanism_claims", "missing_information", "evidence_attributions",
 )
+_CATALOG_INSTRUCTIONS = (
+    "先通览论文目录及原文位置，确定全篇实验、样品与数据归属。当前阶段只确认关联，不填写测量数值。"
+    "identity_links 只合并有明确原文支持的同一身份，使用已有编号，alias_id 指向唯一的 canonical_id，"
+    "两侧各引用至少一处原文。摘要、方法、结果和结论可能描述同一实验。合并时选方法和结果较具体的编号。"
+    "对象、批次、状态、测量条件或引用口径不同的实验分别保留；拟合、实测和推算分别保留。"
+    "run_sources 使用已有实验编号，引用该实验已有出处及其他确属同一实验的正文、表或图注，"
+    "同时登记原文可确认的 sample_state_ids 和 species_entity_ids。"
+    "检查每张数表的归属及表头，将原表及连接它的正文提交到 run_sources，同时登记 table_mappings。"
+    "condition_columns、result_columns、metric_column 和 sample_column 使用原表列号。单行运行参数表的 result_columns 留空。"
+    "区分逐行条件、独立指标列和样品状态。若行名组合了条件量值与指标，使用 metric_column，"
+    "并在 row_condition 中登记该列号和条件量名。row_states 用原行号、原行名、已确认状态及比较基准的 baseline_row。"
+    "只有原文明确连接图与数表时才提交对应 series_sets 和 curve_bindings，引用图注、原表和连接图表的正文。"
+    "使用横纵列号引用同行数据，保留原图比例表达，data_points 留空由程序生成。"
+    "条目存在明显矛盾时提交 reported_conflicts，每个 claims 项复制原文中能核对该说法的连续文字或原格字面。"
+)
 _AUDIT_INSTRUCTIONS = (
     "独立阅读这组论文原文，列出可回查的实验、制备、样品、测量条件、模型定义、结果、图或作者解释。"
     "复合结果的峰名、峰位、误差、归属或其他明细按原文名称单独登记，目标可填写 result_details。"
@@ -65,6 +81,7 @@ _AUDIT_INSTRUCTIONS = (
     "原表单独用 table_mappings 登记整表的行列用途和实验编号，程序逐格读取。"
     "区分条件、结果、样品标签、统计口径与真正的注释，包含不同样品、变化率和成组结果。"
     "无法确定实验时省略该表映射，程序仍会保留原表待核位置。"
+    "原文自身矛盾用 reported_conflicts 登记，指明负责的实验与冲突点，每个 claims 项分别提交原文出处和字面引文。"
 )
 
 _OBSERVATION_INSTRUCTIONS = (
@@ -76,12 +93,14 @@ _OBSERVATION_INSTRUCTIONS = (
     "有 table_columns 的数表用 table_mappings 登记列用途，所有列字段填写输入 table_columns 的数字 id。"
     "较大的表只展示部分数据行，table_row_count 是实际行数。列映射适用于全表，程序从原表读取所有数据行。"
     "condition_columns 登记同行实验变量或横轴，result_columns 登记实测或比较值，程序负责从原格取数。"
+    "单行运行参数表可只登记 condition_columns，result_columns 为空，程序把值和出处写到实验条件。"
     "每行是不同指标时填 metric_column。单独命名样品的列填 sample_column。行序号和说明列填 ignored_columns。"
     "动态过程全表记录同一实验时 sample_scope 填 experiment，曲线成员 sample_state_id 填 null，"
     "实验登记可以保留前后状态。条件列本身区分各行状态时填 sample_state_by_condition_column，引用已经声明的条件列。"
-    "状态写在指标行名内时用 row_states 登记数据行 id、状态编号和字面行名 label，保留原行名列。变化率行有明确基准时"
-    "用 baseline_row 指向测量基准行。样品由结果列标题区分时，对每个结果列登记 column_states，比较列的状态填 null。"
-    "使用 row_states 或 column_states 时 sample_scope 填 state。"
+    "行名含有定量条件和指标时，使用 metric_column 并在 row_condition 登记该列和条件量名，"
+    "例如时间值是条件，列标题的独立指标保持为结果量名。row_states 登记原行号和字面行名 label，已登记状态才填 sample_state_id。"
+    "变化率行有明确基准时用 baseline_row 指向测量基准行。样品由结果列标题区分时，对每个结果列登记 column_states，比较列的状态填 null。"
+    "原表分状态时 sample_scope 填 state，只有行条件或比较基准时无需编造样品状态。"
     "映射已覆盖的数值直接由程序读原格。不能整表映射的独立数值可用 source_cell 核对。"
     "table_rows 的 id 是计入表头后的零起始行号。table_columns 的 header 提供各级原表头。"
     "指标与条件名称使用原表头或行名除去单位后的文字，单位保留原文。不同统计口径写在 value.basis。"
@@ -137,7 +156,10 @@ async def extract_paper_record(
         available_sources = title_sources if batch == "plan-document" else sources
         payload = {
             "record_id": file_id, "document_id": document_id, "catalog": context,
-            "sources": [source_input(ref, available_sources[ref], rows=include_rows) for ref in refs],
+            "sources": [
+                source_input(ref, available_sources[ref], rows=include_rows, compact=batch == "catalog")
+                for ref in refs
+            ],
         }
         try:
             return await _request_stage(executor, control, batch, stage_schema(fields), instruction, payload)
@@ -201,8 +223,9 @@ async def extract_paper_record(
             "路线保留实际制备的步骤、投入和条件。只提交本组有依据的记录，编号暂用本组编号。"
             "run_plans 覆盖实际实验、拟合和推算。experiment_name 使用原文中简明的实验方法或目标，"
             "跨段出现的同一实验用同一个名称。subjects 逐个列出样品或测量对象。"
+            "design_conditions 仅填写原文明示且用于区分实验身份的设定，扫描范围或依次变化的值保留为一条条件。"
             "parameter_names 逐项登记条件、指标和复合结果中的子项，包含只在方法、结论或图注报告的内容。"
-            "引用本组全部相关原文，并判断引用的内容是本文实际工作还是文献背景。",
+            "引用本组全部相关原文。每个实验标记 provenance_scope，区分本文实际工作、引用、混合或未定。",
             {}, refs,
         ))
     (document, notices), *inventories = await parallel(plan_jobs, 10, 31, "并发登记论文参数")
@@ -228,6 +251,29 @@ async def extract_paper_record(
         "section": source["section"], "location": source["location"], "quote_raw": source["quote"],
         "extraction_origin": source["origin"],
     } for ref, source in (sources | title_excerpts).items()]
+    catalog_refs = [
+        ref for ref, source in sources.items() if not source["quote"].lstrip().startswith(("![", "<img"))
+    ]
+    ((catalog, problems),) = await parallel([(
+        "确认全篇数据归属", "catalog",
+        ("identity_links", "run_sources", "series_sets", "table_mappings", "reported_conflicts"),
+        _CATALOG_INSTRUCTIONS,
+        {"experiments": plans, "materials": material_catalog(record)}, catalog_refs,
+    )], 32, 40, "确认全篇数据归属")
+    notices.extend(problems)
+    plans, aliases = reconcile_paper_registry(
+        record, plans, catalog.pop("identity_links"), catalog.pop("run_sources"), notices,
+    )
+    remap_record_ids(catalog, aliases)
+    planned_runs = {plan["run_id"] for plan in plans}
+    assign_batch_ids(record, catalog, "catalog", planned_runs)
+    catalog_mappings = [
+        item for item in catalog["table_mappings"]
+        if item["run_id"] in planned_runs and sources[item["evidence_ids"][0]]["origin"] == "table"
+    ]
+    record["series_sets"] = [item for item in catalog["series_sets"] if item["run_id"] in planned_runs]
+    reported_conflicts = catalog["reported_conflicts"]
+
     work = fill_batches(plans, sources)
     materials_catalog = material_catalog(record)
     run_catalog = [
@@ -237,11 +283,17 @@ async def extract_paper_record(
     fill_jobs = []
     for index, (group, refs) in enumerate(work, 1):
         batch = f"fill-{index}"
-        context = {"experiment_plans": group, "existing_experiments": run_catalog, "materials": materials_catalog}
+        local = set(refs)
+        context = {
+            "experiment_plans": group, "existing_experiments": run_catalog, "materials": materials_catalog,
+            "existing_table_mappings": [item for item in catalog_mappings if item["evidence_ids"][0] in local],
+            "existing_series": [item for item in record["series_sets"] if local.intersection(item["evidence_ids"])],
+        }
         fill_jobs.append((
             "并发填写参数", batch, (*_RESULTS_FIELDS, "table_mappings", *_MATERIAL_FIELDS),
             _OBSERVATION_INSTRUCTIONS
-            + "优先沿用目录已有实验、样品和物质编号。已有实验仅补充本组能证明的条件、方法和对象。"
+            + "沿用全篇目录的实验、样品、物质、原表映射和曲线编号。已映射表无需重复提交。"
+              "发现原表映射与原文有明确分歧时指出，已有实验仅补充本组能证明的条件、方法和对象。"
               "本组读到清单外的参数时直接填入对应实验或结果。新增实验、材料和样品须有本组原文依据，"
               "与本组观测一起提交，本组内编号一致。表格映射及实验均引用原表。"
               "制备路线原文若按样品报告温度或配比，记录实际步骤和原料，用 temperature_factor 或 sample_factor 关联配方变量。",
@@ -254,27 +306,36 @@ async def extract_paper_record(
     ]
     audit_catalog = [{key: plan[key] for key in ("run_id", "run_type", "method")} for plan in plans]
     audit_jobs = [
-        ("独立原文查漏", f"audit-{index}", ("audit_facts", "table_mappings"), _AUDIT_INSTRUCTIONS,
+        ("独立原文查漏", f"audit-{index}", ("audit_facts", "table_mappings", "reported_conflicts"), _AUDIT_INSTRUCTIONS,
          {"experiments": audit_catalog, "materials": materials_catalog}, refs)
         for index, refs in enumerate(source_groups(audit_refs, sources), 1)
     ]
-    responses = await parallel([*fill_jobs, *audit_jobs], 32, 72, "并发填值和原文查漏")
+    responses = await parallel([*fill_jobs, *audit_jobs], 41, 72, "并发填值和原文查漏")
     mappings, audit_facts = [], []
     for job, (answer, problems) in zip(fill_jobs, responses[:len(fill_jobs)], strict=True):
         collect_attributions(answer, scopes)
-        assign_batch_ids(record, answer, job[1], {plan["run_id"] for plan in plans})
+        remap_record_ids(answer, aliases)
+        assign_batch_ids(record, answer, job[1], planned_runs)
         mappings.extend(answer.pop("table_mappings", []))
         merge_repair_records(record, answer, sources, notices)
         notices.extend(problems)
     audit_mappings = defaultdict(list)
     for answer, problems in responses[len(fill_jobs):]:
+        remap_record_ids(answer, aliases)
         audit_facts.extend(answer["audit_facts"])
+        reported_conflicts.extend(answer["reported_conflicts"])
         for item in answer["table_mappings"]:
             ref = item["evidence_ids"][0]
             if sources[ref]["origin"] == "table" and item not in audit_mappings[ref]:
                 audit_mappings[ref].append(item)
         notices.extend(problems)
 
+    for item in mappings:
+        ref = item["evidence_ids"][0]
+        if item not in audit_mappings[ref]:
+            audit_mappings[ref].append(item)
+    mapped_catalog = {item["evidence_ids"][0]: item for item in catalog_mappings}
+    mappings = [*catalog_mappings, *(item for item in mappings if item["evidence_ids"][0] not in mapped_catalog)]
     filled_tables = {item["evidence_ids"][0]: item for item in mappings}
     mappings.extend(items[0] for ref, items in audit_mappings.items() if ref not in filled_tables and len(items) == 1)
     await control.set_progress(73, "核验原文证据并定位缺项")
@@ -284,7 +345,8 @@ async def extract_paper_record(
     targets = paper_repair_targets(final, final_notices, sources, audit_facts, table_gaps)
     for ref, alternatives in audit_mappings.items():
         if (original := filled_tables.get(ref)) and any(
-            original[key] != item[key] for item in alternatives for key in ("condition_columns", "result_columns")
+            original.get(key) != item.get(key) for item in alternatives
+            for key in ("run_id", "condition_columns", "result_columns", "sample_scope")
         ):
             targets.append({
                 "kind": "table", "evidence_ids": [ref], "run_id": original["run_id"],
@@ -297,14 +359,16 @@ async def extract_paper_record(
         "message": item["reason"],
         "field": {key: item[key] for key in ("target", "name", "raw_text", "subject") if key in item},
     } for item in unassigned_facts([*notices, *final_notices], final, sources, measurements))
-    repair_jobs = repair_batches(targets, record, plans, sources, mappings)
+    repair_jobs = repair_batches(targets, record, final, plans, sources, mappings)
     repair_responses = await parallel(repair_jobs, 75, 91, "按原文差异局部补读")
     if repair_responses:
         repairs = []
         for job, (answer, problems) in zip(repair_jobs, repair_responses, strict=True):
             collect_attributions(answer, scopes)
-            assign_batch_ids(record, answer, job[1], {plan["run_id"] for plan in plans})
+            remap_record_ids(answer, aliases)
+            assign_batch_ids(record, answer, job[1], planned_runs)
             repairs.extend(answer.pop("table_mappings", []))
+            reported_conflicts.extend(answer.pop("reported_conflicts"))
             merge_repair_records(record, answer, sources, notices)
             notices.extend(problems)
         before = table_results(final, measurements)
@@ -334,6 +398,7 @@ async def extract_paper_record(
     issues, correction_tasks = paper_validation_issues(
         final, problems, sources, audit_facts, table_gaps,
         review_candidates=unassigned_facts(problems, final, sources, measurements),
+        reported_conflicts=reported_conflicts,
     )
     final["validation_issues"] = issues
     for observation in final["observations"]:
@@ -380,16 +445,19 @@ async def extract_paper_record(
     }
 
 
-def source_input(ref, source, *, rows):
+def source_input(ref, source, *, rows, compact=False):
     """给填写模型提供完整引文及原表列名和单元格。"""
     result = {
         "evidence_id": ref, "page": source["page"], "section": source["section"],
         "location": source["location"], "origin": source["origin"], "text": source["quote"],
     }
-    if rows and "figure_text" in source:
+    if compact and len(result["text"]) > 480:
+        result["text"] = result["text"][:320]
+        result["text_tail"] = source["quote"][-160:]
+    if (rows or compact) and "figure_text" in source:
         result["figure_text"] = source["figure_text"]
-    if rows and "figure_analysis" in source:
-        result["figure_analysis"] = source["figure_analysis"][:4_000]
+    if (rows or compact) and "figure_analysis" in source:
+        result["figure_analysis"] = source["figure_analysis"][:600 if compact else 4_000]
     if "chunk_index" in source:
         result["chunk_index"] = source["chunk_index"]
     if source["origin"] == "table":
@@ -397,12 +465,15 @@ def source_input(ref, source, *, rows):
         grid = table_grid(quote, 0, len(quote))
         if grid and grid.rows:
             result.pop("text")
+            result.pop("text_tail", None)
             result["table_columns"] = table_columns(quote, grid)
             result["table_row_count"] = len(grid.rows) - grid.header_rows
-            if rows:
+            if rows or compact:
                 data = table_rows(quote, grid)
                 count = len(data)
-                if count > 30:
+                if compact and count > 8:
+                    result["table_rows"] = [data[index * (count - 1) // 7] for index in range(8)]
+                elif count > 30:
                     chosen = {index * (count - 1) // 29 for index in range(30)}
                     result["table_rows"] = [data[index] for index in sorted(chosen)]
                     result["table_row_labels"] = [
@@ -461,7 +532,7 @@ def source_groups(refs, sources):
         yield group
 
 
-def repair_batches(targets, record, plans, sources, mappings):
+def repair_batches(targets, record, verified, plans, sources, mappings):
     """为每个待核验的位置保留局部原文和可关联的实验目录。"""
     by_ref = defaultdict(list)
     for target in targets:
@@ -471,6 +542,17 @@ def repair_batches(targets, record, plans, sources, mappings):
     runs = {plan["run_id"]: plan for plan in plans} | {run["run_id"]: run for run in record["experiment_runs"]}
     run_catalog = [{key: run[key] for key in ("run_id", "run_type", "method") if key in run} for run in runs.values()]
     materials = material_catalog(record)
+    by_result_ref = defaultdict(list)
+    for observation in verified["observations"]:
+        for item in observation.get("results", [observation]):
+            for ref in item["evidence_ids"]:
+                if sources[ref]["origin"] in {"text", "formula"}:
+                    by_result_ref[ref].append({
+                        "run_id": observation["run_id"], "evidence_id": ref, "name": item["metric_id"],
+                        "raw_text": (item.get("value") or {}).get("raw_text") or item.get("result"),
+                        "sample_state_id": observation.get("sample_state_id"),
+                        "conditions": observation["conditions"],
+                    })
     jobs = []
     for index, group in enumerate(source_groups((ref for ref in ordered if ref in by_ref), sources), 1):
         focused = [target for ref in group for target in by_ref[ref]]
@@ -481,22 +563,24 @@ def repair_batches(targets, record, plans, sources, mappings):
                         if sources[neighbor]["page"] == sources[ref]["page"])
         affected = {target.get("run_id") for target in focused}
         series = [item for item in record["series_sets"] if item["run_id"] in affected or refs.intersection(item["evidence_ids"])]
-        fields = (*_RESULTS_FIELDS, "table_mappings")
+        fields = (*_RESULTS_FIELDS, "table_mappings", "reported_conflicts")
         if any(target.get("field", {}).get("target") in _MATERIAL_FIELDS for target in focused):
             fields = (*fields, *_MATERIAL_FIELDS)
         batch = f"repair-{index}"
         context = {
             "experiment_plans": [], "existing_experiments": run_catalog, "materials": materials,
             "existing_series": series, "targets": focused, "batch_id": batch,
+            "verified_results": [item for ref in group for item in by_result_ref[ref]],
             "existing_table_mappings": [item for item in mappings if item["evidence_ids"][0] in refs],
         }
         jobs.append((
             "局部原文补读", batch, fields,
             _OBSERVATION_INSTRUCTIONS
             + "只核对 targets 所指原文并提交有根据的补充。引用已有实验、样品及曲线时沿用目录编号。"
+              "对照 verified_results，已发布且同一对象、条件和取值的事实只作为补充出处。"
               "需要修复数表时，沿用已有数表映射和未涉及的字段。只修改 targets 指出的轴绑定、列角色或行状态，"
               "用原表编号返回完整映射，保留其他行列角色。调整比较基准时保留原行名列。"
-              "已有实验仅补登记本组原文提供的字段及关联。",
+              "已有实验仅补登记本组原文提供的字段及关联。原文矛盾交给 reported_conflicts，分别引用其原句或原格。",
             context, [ref for ref in ordered if ref in refs],
         ))
     return jobs
@@ -513,6 +597,8 @@ def merge_inventories(record, inventories, sources, scopes, notices):
                 compact_source(proposal.get("experiment_name") or proposal["method"]),
                 compact_source(proposal["method"]),
                 tuple(sorted(compact_source(subject) for subject in proposal.get("subjects", ()))),
+                proposal.get("provenance_scope"),
+                json.dumps(proposal.get("design_conditions", {}), ensure_ascii=False, sort_keys=True),
             )
             plan = plans.setdefault(identity, {"run_id": f"run:planned:{len(plans) + 1}", **proposal})
             for field in ("evidence_ids", "subjects", "parameter_names"):
@@ -632,7 +718,7 @@ def merge_table_repairs(mappings, repairs, verified):
             if original["run_id"] != repair["run_id"]:
                 continue
             stable = {"condition_columns", "metric_column", "sample_column", "sample_scope",
-                      "sample_state_by_condition_column"}
+                      "sample_state_by_condition_column", "row_condition"}
             repair = {**repair, **{key: original[key] for key in stable if key in original}}
             repair["result_columns"] = sorted(set(original["result_columns"]) | set(repair["result_columns"]))
             cells = {position for kind, position, _ in verified[ref] if kind == "cell"}
@@ -661,6 +747,14 @@ def merge_table_repairs(mappings, repairs, verified):
 def table_results(record, measurements):
     """收集已归位的表格事实与点，防止无效补读覆盖可用结果。"""
     verified = defaultdict(set)
+    for run in record["experiment_runs"]:
+        for name, proof in run.get("field_evidence", {}).items():
+            if not name.startswith("/conditions/"):
+                continue
+            key = name.removeprefix("/conditions/").replace("~1", "/").replace("~0", "~")
+            signature = json.dumps([run["run_id"], key, run["conditions"][key]], ensure_ascii=False, sort_keys=True)
+            for ref, position in proof.get("table_cells", {}).items():
+                verified[ref].add(("cell", tuple(position), signature))
     for observation in record["observations"]:
         for member, proof in grounded_observation_members(observation, measurements[observation["observation_id"]]):
             for ref, position in proof[0][2].items():
@@ -752,7 +846,8 @@ def align_run_subjects(record, plans, mappings, sources, notices):
         if run_id not in runs and plan and refs.intersection(plan["evidence_ids"]):
             run = {
                 "run_id": run_id, "run_type": plan["run_type"], "method": plan["method"],
-                "sample_state_ids": [], "species_entity_ids": [], "conditions": {},
+                "sample_state_ids": plan.get("sample_state_ids", [])[:],
+                "species_entity_ids": plan.get("species_entity_ids", [])[:], "conditions": {},
                 "series_set_ids": [], "evidence_ids": plan["evidence_ids"][:],
             }
             runs[run_id] = run
@@ -760,6 +855,10 @@ def align_run_subjects(record, plans, mappings, sources, notices):
         run = runs.get(run_id)
         if not run:
             continue
+        if plan:
+            run["evidence_ids"] = list(dict.fromkeys([*run["evidence_ids"], *plan["evidence_ids"]]))
+            for field in ("sample_state_ids", "species_entity_ids"):
+                run[field] = list(dict.fromkeys([*run[field], *plan.get(field, ())]))
         members = [item, *item.get("results", ()), *item.get("series_members", ())]
         for field, names, singular in (
             ("sample_state_ids", samples, "sample_state_id"),

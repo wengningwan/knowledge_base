@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 4
 READABLE_STRUCTURE_VERSIONS = (2, 3, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-markdown-coverage-v5"
+STRUCTURE_PROMPT_VERSION = "paper-markdown-coverage-v6"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -78,6 +78,29 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         },
     }
     internal_items = {
+        "identity_links": {
+            "type": "object", "required": ["alias_id", "canonical_id", "evidence_ids"],
+            "additionalProperties": False,
+            "properties": {"alias_id": record_id_ref, "canonical_id": record_id_ref, "evidence_ids": evidence_ids_ref},
+        },
+        "run_sources": {
+            "type": "object", "required": ["run_id", "evidence_ids"], "additionalProperties": False,
+            "properties": {
+                "run_id": record_id_ref, "evidence_ids": evidence_ids_ref,
+                "sample_state_ids": {"$ref": "#/$defs/record_identifiers"},
+                "species_entity_ids": {"$ref": "#/$defs/record_identifiers"},
+            },
+        },
+        "reported_conflicts": {
+            "type": "object", "required": ["run_id", "name", "claims", "reason"], "additionalProperties": False,
+            "properties": {
+                "run_id": record_id_ref, "name": nonempty_text, "reason": nonempty_text,
+                "claims": {"type": "array", "minItems": 2, "maxItems": 4, "items": {
+                    "type": "object", "required": ["evidence_ids", "quote"], "additionalProperties": False,
+                    "properties": {"evidence_ids": {**evidence_ids_ref, "maxItems": 1}, "quote": nonempty_text},
+                }},
+            },
+        },
         "bibliography_sources": {
             "type": "object", "required": ["field", "evidence_ids", "quote"], "additionalProperties": False,
             "properties": {
@@ -99,6 +122,8 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "subjects": {"type": "array", "items": nonempty_text, "uniqueItems": True},
                 "experiment_name": nonempty_text,
                 "parameter_names": {"type": "array", "items": nonempty_text, "uniqueItems": True},
+                "design_conditions": {"$ref": "#/$defs/paper_conditions"},
+                "provenance_scope": {"enum": ["this_work", "cited_work", "mixed", "unknown"]},
             },
         },
         "audit_facts": audit_fact,
@@ -109,9 +134,13 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "run_id": record_id_ref, "entity_id": record_id_ref,
                 "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
                 "sample_scope": {"enum": ["experiment", "state"]},
-                "condition_columns": table_indices, "result_columns": {**table_indices, "minItems": 1},
+                "condition_columns": table_indices, "result_columns": table_indices,
                 "ignored_columns": table_indices, "metric_column": table_index, "sample_column": table_index,
                 "sample_state_by_condition_column": table_index,
+                "row_condition": {
+                    "type": "object", "required": ["column", "name"], "additionalProperties": False,
+                    "properties": {"column": table_index, "name": nonempty_text},
+                },
                 "curve_bindings": {"type": "array", "items": {
                     "type": "object", "required": ["series_set_id", "x_column", "y_column"],
                     "additionalProperties": False,
@@ -119,7 +148,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                                    "evidence_ids": evidence_ids_ref},
                 }},
                 "row_states": {"type": "array", "items": {
-                    "type": "object", "required": ["row", "sample_state_id", "label"], "additionalProperties": False,
+                    "type": "object", "required": ["row", "label"], "additionalProperties": False,
                     "properties": {
                         "row": table_index, "sample_state_id": record_id_ref, "label": nonempty_text,
                         "baseline_row": table_index,
@@ -412,7 +441,8 @@ def remap_record_ids(value: dict | list, ids_by_type: dict[str, dict[str, str]])
             value[key] = {batch_ids.get(old, old): parameter for old, parameter in child.items()}
         elif field in ids_by_type and not isinstance(child, dict):
             ids = ids_by_type[field]
-            value[key] = [ids.get(old, old) for old in child] if isinstance(child, list) else ids.get(child, child)
+            value[key] = (list(dict.fromkeys(ids.get(old, old) for old in child))
+                          if isinstance(child, list) else ids.get(child, child))
         elif key not in _DYNAMIC_MAPS and isinstance(child, (dict, list)):
             remap_record_ids(child, ids_by_type)
 
