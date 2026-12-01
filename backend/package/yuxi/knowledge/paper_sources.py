@@ -80,8 +80,15 @@ def read_markdown_paper_sources(
                 entry["page"] = mapped.pop()
         if entry["page"] is not None:
             by_page[entry["page"]].append(entry["quote"])
-        for fragment in _attribution_fragments(document, entry):
-            sources[f"ev:source-{len(sources) + 1}"] = fragment
+        parent, *fragments = _attribution_fragments(document, entry)
+        parent_ref = f"ev:source-{len(sources) + 1}"
+        sources[parent_ref] = parent
+        if fragments:
+            parent["attribution_refs"] = []
+            for fragment in fragments:
+                ref = f"ev:source-{len(sources) + 1}"
+                sources[ref] = fragment
+                parent["attribution_refs"].append(ref)
     if not sources:
         raise ValueError("冻结 Markdown 没有可引用的正文")
     page_numbers = sorted(by_page)
@@ -449,6 +456,10 @@ def _section_heading(line: str) -> tuple[int, str] | None:
     """同时识别 Markdown 标题和没有标题标记的参考文献栏目。"""
     marked = _HEADING.match(line)
     title = re.sub(r"^\d+(?:\.\d+)*[.)、]?\s+", "", marked[2] if marked else line.strip()).strip(" #.：:")
+    normalized = unicodedata.normalize("NFKC", title).casefold()
+    if bilingual := re.fullmatch(r"(.+?)\s*\(\s*(.+?)\s*\)", normalized):
+        if all(label in _BIBLIOGRAPHY_HEADINGS for label in bilingual.groups()):
+            title = bilingual[1]
     if marked:
         return len(marked[1]), title
     if title.casefold() in _BIBLIOGRAPHY_HEADINGS:

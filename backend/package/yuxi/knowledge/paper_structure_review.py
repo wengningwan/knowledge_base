@@ -11,6 +11,7 @@ from itertools import chain
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, Notice
 from yuxi.knowledge.paper_grounding import audit_prose_value, source_value_spans
+from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import table_rows
 
 _FIT_TARGETS = {"model_parameters", "fit_quality_summary"}
@@ -29,14 +30,6 @@ def retain_reported_missing(record: dict, sources: dict) -> None:
             absence.search(sources[ref]["quote"]) for ref in item.get("evidence_ids", ())
         )
     ]
-
-
-def paper_repair_targets(
-    record: dict, notices: list[Notice], sources: dict, audit_facts: list[dict], table_gaps: list[dict],
-) -> list[dict]:
-    """按具体原文问题安排本次任务的局部补读。"""
-    facts, diagnostics = _review_findings(record, notices, sources, audit_facts, table_gaps)
-    return [finding for finding in [*facts.values(), *diagnostics] if finding["evidence_ids"]]
 
 
 def paper_validation_issues(
@@ -101,24 +94,52 @@ def add_reported_conflicts(facts, runs, sources, conflicts):
             continue
         anchors = {}
         ranges = []
+        first_cell = None
         for claim in item["claims"]:
-            ref, quote = claim["evidence_ids"][0], claim["quote"]
-            if ref not in run["evidence_ids"] or not re.search(r"\d", quote):
+            ref = claim["evidence_ids"][0]
+            if ref not in run["evidence_ids"] and not any(
+                ref in sources[parent].get("attribution_refs", ()) for parent in run["evidence_ids"]
+            ):
                 break
-            positions = _literal_occurrences(quote, sources[ref]["quote"])
-            if len(positions) != 1:
+            source = sources[ref]
+            text = source["quote"]
+            if "row" in claim:
+                grid = table_grid(text, 0, len(text)) if source["origin"] == "table" else None
+                row, column = claim["row"], claim["column"]
+                if (
+                    grid is None or row < grid.header_rows or (position := grid.cell_span(row, column)) is None
+                    or grid.origins[row][column] != (row, column)
+                ):
+                    break
+                cells = next(item["cells"] for item in table_rows(text, grid) if item["id"] == row)
+                quote = cells[column]
+                first_cell = first_cell or (ref, row, column)
+            else:
+                if source["origin"] == "table":
+                    break
+                quote = claim["quote"]
+                positions = _literal_occurrences(quote, text)
+                if len(positions) != 1:
+                    break
+                position = positions[0]
+            if not re.search(r"\d", quote):
                 break
-            left, right = (sources[ref]["start_char"] + offset for offset in positions[0])
+            left, right = (source["start_char"] + offset for offset in position)
             if any(left < end and start < right for start, end in ranges):
                 break
             ranges.append((left, right))
-            anchors[ref, *positions[0]] = quote
+            anchors[ref, *position] = quote
         else:
             if len({_raw_key(quote) for quote in anchors.values()}) < 2:
                 continue
             name = item["name"]
-            identity = ("reported_conflict", run_id, _metric_key(name))
+            identity = ("reported_conflict", run_id, tuple(sorted(ranges)))
             refs = list(dict.fromkeys(ref for ref, _, _ in anchors))
+            cell = {}
+            if first_cell:
+                ref, row, column = first_cell
+                refs = [ref, *(other for other in refs if other != ref)]
+                cell = {"row": row, "column": column}
             for key, field in list(facts.items()):
                 raw = _raw_key(field["field"].get("raw_text", ""))
                 if (
@@ -132,6 +153,7 @@ def add_reported_conflicts(facts, runs, sources, conflicts):
                 "evidence_ids": refs, "message": item["reason"],
                 "field": {"target": "reported_conflict", "name": name,
                           "raw_text": " / ".join(anchors.values())},
+                **cell,
             })
 
 

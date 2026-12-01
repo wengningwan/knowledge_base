@@ -26,6 +26,7 @@ _UNIT = rf"{_UNIT_TOKEN}(?:(?:\s*[·⋅/×]\s*|\s+){_UNIT_TOKEN})*"
 _HEADING = re.compile(rf"(.+?)\s*/\s*(?:[（(]\s*({_UNIT})\s*[）)]|({_UNIT}))")
 _QUANTITY = re.compile(rf"([<≤>≥≈~]?)[ ]*({_NUMBER})(?:\s*[~～–—至-]\s*({_NUMBER}))?\s*({_UNIT})?")
 _NUMERIC_CELL = re.compile(r"\s*(?:[<≤>≥≈~]\s*)?[+−-]?(?:\d|\.\d)")
+_RELATIVE_CHANGE_LABEL = re.compile(r"变化率|变动率|增减率|\b(?:percent(?:age)?\s+change|relative\s+change)\b", re.I)
 _EMPTY = {"", "-", "−", "–", "—"}
 _EXHIBITS = {
     "figure": re.compile(r"(?:图|\bfig(?:ure)?\.?)\s*([a-z]?\d+[a-z]?)(?!\w)", re.I | re.ASCII),
@@ -141,10 +142,10 @@ def project_table_observations(
         if not mapping["result_columns"] and len(grid.rows) == grid.header_rows + 1:
             positions = _project_condition_table(mapping, text, grid, headers, run)
             gaps.extend(gap for gap in _unmapped_table(
-                ref, run_id, text, grid, headers, "原表运行参数尚未核对到实验条件。",
+                ref, run["run_id"], text, grid, headers, "原表运行参数尚未核对到实验条件。",
             )[1:] if (gap["row"], gap["column"]) not in positions)
             if positions:
-                covered_tables.add((run_id, ref))
+                covered_tables.add((run["run_id"], ref))
             continue
 
         bindings = mapping.get("curve_bindings", [])
@@ -290,7 +291,8 @@ def _project_table(
     )
     if (row_condition := mapping.get("row_condition")) and row_condition["column"] == metric:
         _add_composite_row_conditions(row_labels, rows, grid, metric, row_condition["name"])
-    comparisons = _row_comparisons(per_row, row_labels, rows, grid, results, headers)
+    comparison_rows = {row for row, (_, _, label, _) in row_labels.items() if _RELATIVE_CHANGE_LABEL.search(label)}
+    comparisons = _row_comparisons(comparison_rows, row_labels, rows, grid, results, headers)
     curves = _table_curves(
         bindings, series_sets, run, sources, ref, headers, conditions, results if metric is None else [],
         experiment_level, entity_id, curve_sources,
@@ -393,9 +395,8 @@ def _project_table(
         carried_metric = (metric_name, metric_unit, metric_basis) if metric_basis and not row_error else None
         carried_conditions, carried_cells = row_conditions, condition_cells
 
-        comparison = per_row[row_index]
         baseline = comparisons.get(row_index)
-        comparison_row = len(comparison) == 1 and "baseline_row" in comparison[0]
+        comparison_row = row_index in comparison_rows
         grouped, quantities = defaultdict(list), {}
         condition_evidence = {
             field_pointer("conditions", name): {"evidence_ids": [ref], "table_cells": {ref: list(position)}}
@@ -716,17 +717,12 @@ def _row_contexts(bindings, rows, grid, headers, metric, sample, conditions, ign
     return checked
 
 
-def _row_comparisons(bindings, labels, rows, grid, results, headers):
+def _row_comparisons(comparison_rows, labels, rows, grid, results, headers):
     """定位唯一比较基准，逐列保留实际可核对的变化。"""
     compared = {}
-    measured = {row: label for row, label in labels.items() if not any(
-        "baseline_row" in binding for binding in bindings[row]
-    )}
-    for row, (sample_id, _, _, _) in labels.items():
-        baseline = bindings[row][0].get("baseline_row") if len(bindings[row]) == 1 else None
-        if baseline is None:
-            continue
-        factor = labels[row][3]
+    measured = {row: label for row, label in labels.items() if row not in comparison_rows}
+    for row in sorted(comparison_rows):
+        sample_id, _, _, factor = labels[row]
         subjects = [
             index for index, item in measured.items() if index < row and (
                 sample_id is not None and item[0] == sample_id
