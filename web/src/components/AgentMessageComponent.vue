@@ -144,23 +144,19 @@ import { buildMentionDisplayLabels } from '@/utils/mention_utils'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
 import { enrichTaskToolCalls } from '@/components/ToolCallingResult/toolRegistry'
 import FileDetailModal from '@/components/FileDetailModal.vue'
+import { parseKnowledgeSourceLink } from '@/utils/knowledgeSourceLinks'
 
 const sourcePaper = ref(null)
 const sourceOpen = ref(false)
 
-/** 仅拦截本站论文出处链接，读取和权限由文件预览接口执行。 */
+/** 仅拦截论文出处链接（含模型拼出的畸形绝对 URL），读取和权限由文件预览接口执行。 */
 function openKnowledgeSource(event) {
   const anchor = event.target instanceof Element ? event.target.closest('a[href]') : null
   if (!anchor) return
-  const href = anchor.getAttribute('href') || ''
-  if (!href.startsWith('/knowledge-source?')) return
-  const url = new URL(href, window.location.origin)
-  if (url.origin !== window.location.origin || url.pathname !== '/knowledge-source') return
+  const paper = parseKnowledgeSourceLink(anchor.getAttribute('href') || '', window.location.origin)
+  if (!paper) return
   event.preventDefault()
-  const kbId = url.searchParams.get('kb_id')
-  const fileId = url.searchParams.get('file_id')
-  if (!kbId || !fileId) return
-  sourcePaper.value = { kb_id: kbId, file_id: fileId }
+  sourcePaper.value = paper
   sourceOpen.value = true
 }
 

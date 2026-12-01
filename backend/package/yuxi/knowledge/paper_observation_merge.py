@@ -166,7 +166,7 @@ def reported_estimate_key(observation, member, sources):
     """识别直接出自原文、具有明确对象的同一推算量。"""
     value = member.get("value") or {}
     anchor = member.get("source_text") or {}
-    subject = _parameter_name(anchor.get("subject") or "").casefold()
+    subject = _estimate_subject(anchor.get("subject") or "").casefold()
     if not subject or value.get("kind") != "scalar" or _CITED.search(observation.get("data_origin") or ""):
         return None
     source = sources.get(anchor.get("evidence_id"))
@@ -176,8 +176,10 @@ def reported_estimate_key(observation, member, sources):
     if reported.removeprefix("约") not in _compact(anchor["quote"]):
         return None
     return (
-        subject, _parameter_name(anchor["metric"]).casefold(), value["value"], _compact(value["unit_raw"] or ""),
-        value.get("operator"), value.get("basis"), value.get("uncertainty"),
+        observation.get("run_id"), subject, _parameter_name(anchor["metric"]).casefold().removeprefix(subject),
+        value["value"], _compact(value["unit_raw"] or ""),
+        None if value.get("operator") in {"≈", "~", "approx"} else value.get("operator"),
+        value.get("basis"), value.get("uncertainty"),
     )
 
 
@@ -392,7 +394,8 @@ def _merge_prose_estimates(record, observations, measurements, sources):
                 continue
             if authored:
                 author_estimates.add(position)
-                label = _compact(anchor["metric"])
+                subject = _estimate_subject(anchor.get("subject", ""))
+                label = _parameter_name(anchor["metric"]).removeprefix(subject)
             else:
                 label = (member["metric_id"], raw)
             key = (
@@ -414,7 +417,7 @@ def _merge_prose_estimates(record, observations, measurements, sources):
             continue
         members = {position: grounded[position[0]][position[1]] for position in group}
         subjects = {
-            _parameter_name(re.sub(r"^(?:该|上述|所述|the\b)\s*", "", subject, flags=re.I))
+            _estimate_subject(subject)
             for member, _ in members.values() if (subject := member.get("source_text", {}).get("subject"))
         }
         if len(subjects) > 1:
@@ -501,6 +504,11 @@ def _estimate_citation(source: dict, raw: str, sample: str) -> bool:
         return False
     clause = re.split(r"[,;。！？!?]", quote[:matches[0].end()])[-1]
     return bool(_ESTIMATE.search(clause) and (not sample or _compact(sample) not in clause))
+
+
+def _estimate_subject(subject: str) -> str:
+    """统一原文指代中明示的对象名称。"""
+    return _parameter_name(re.sub(r"^(?:该|上述|所述|the\b)\s*", "", subject, flags=re.I))
 
 
 def _condition_conflicts(observations: list[dict]) -> bool:

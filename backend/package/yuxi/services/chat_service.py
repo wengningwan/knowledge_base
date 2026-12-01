@@ -50,6 +50,7 @@ from yuxi.services.tool_message_audit_service import ToolMessageAuditCollector
 from yuxi.services.workdir_service import resolve_conversation_workdir_path
 from yuxi.storage.postgres.manager import pg_manager
 from yuxi.storage.postgres.models_business import MODEL_AUDIT_MESSAGE_TYPE, Agent, Conversation, User
+from yuxi.utils.citation_links import repair_knowledge_source_links
 from yuxi.utils.datetime_utils import utc_now_naive
 from yuxi.utils.logging_config import logger
 from yuxi.utils.question_utils import (
@@ -420,8 +421,8 @@ async def _persist_model_request_timing(
         )
 
 
-def _ai_message_content_and_tool_calls(msg_dict: dict) -> tuple[str, list[dict]]:
-    """提取 AIMessage 可展示正文和兼容 ToolCall 投影。"""
+def _ai_message_content_and_tool_calls(msg_dict: dict) -> tuple[str, list[dict], int]:
+    """提取 AIMessage 可展示正文和兼容 ToolCall 投影，正文链接在落库前修复。"""
     content = msg_dict.get("content", "")
     tool_calls_data = msg_dict.get("tool_calls") or []
     if isinstance(content, list):
@@ -436,7 +437,8 @@ def _ai_message_content_and_tool_calls(msg_dict: dict) -> tuple[str, list[dict]]
         )
     elif not isinstance(content, str):
         content = str(content)
-    return content, list(tool_calls_data)
+    content, repaired_links = repair_knowledge_source_links(content)
+    return content, list(tool_calls_data), repaired_links
 
 
 async def _project_ai_tool_calls(
@@ -468,10 +470,12 @@ async def _save_ai_message(
     commit: bool = True,
     project_tool_calls: bool = True,
 ):
-    content, tool_calls_data = _ai_message_content_and_tool_calls(msg_dict)
+    content, tool_calls_data, repaired_links = _ai_message_content_and_tool_calls(msg_dict)
     extra_metadata = dict(msg_dict)
     if trace_info:
         extra_metadata.update(trace_info)
+    if repaired_links:
+        extra_metadata["citation_links_repaired"] = repaired_links
 
     ai_msg = await conv_repo.add_message_by_thread_id(
         thread_id=thread_id,
@@ -537,6 +541,11 @@ async def save_partial_message(
         if full_msg:
             msg_dict = full_msg.model_dump() if hasattr(full_msg, "model_dump") else {}
             content = full_msg.content if hasattr(full_msg, "content") else str(full_msg)
+            repaired_links = 0
+            if isinstance(content, str):
+                content, repaired_links = repair_knowledge_source_links(content)
+                if repaired_links:
+                    extra_metadata["citation_links_repaired"] = repaired_links
             extra_metadata = msg_dict | extra_metadata
         else:
             content = ""
@@ -612,11 +621,13 @@ async def _reconcile_model_audit_message(
     if message is None:
         return None
 
-    content, tool_calls_data = _ai_message_content_and_tool_calls(msg_dict)
+    content, tool_calls_data, repaired_links = _ai_message_content_and_tool_calls(msg_dict)
     metadata = {**dict(message.extra_metadata or {}), **dict(msg_dict)}
     if trace_info:
         metadata.update(trace_info)
     metadata["state_reconciled"] = True
+    if repaired_links:
+        metadata["citation_links_repaired"] = repaired_links
     message.content = content
     message.extra_metadata = metadata
     if message.execution_status == "running":
