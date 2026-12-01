@@ -10,9 +10,9 @@ from importlib.resources import files
 
 from jsonschema import Draft202012Validator
 
-STRUCTURE_VERSION = 3
-READABLE_STRUCTURE_VERSIONS = (2, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-source-evidence-v2"
+STRUCTURE_VERSION = 4
+READABLE_STRUCTURE_VERSIONS = (2, 3, STRUCTURE_VERSION)
+STRUCTURE_PROMPT_VERSION = "paper-markdown-coverage-v4"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -30,7 +30,7 @@ REGISTRIES = {
 _BATCH_MAPS = {"temperature_by_sample", "per_sample_values"}
 _DYNAMIC_MAPS = _BATCH_MAPS | {
     "pdf_page_to_printed_page", "factor_assignments", "parameter_definitions", "model_parameters",
-    "reported_background_values", "fit_quality_summary",
+    "reported_background_values", "fit_quality_summary", "result_details",
 }
 _REFERENCE_ALIASES = {
     "numerator_entity_id": "entity_id",
@@ -43,7 +43,7 @@ _REFERENCE_ALIASES = {
     "species_entity_id": "entity_id",
 }
 _TYPED_REFERENCES = set(REGISTRIES.values()) | {"document_id", "intermediate_id"}
-_INDEPENDENT_MEMBERS = {"observations": "results", "synthesis_routes": "operations"}
+_INDEPENDENT_MEMBERS = {"observations": "results", "synthesis_routes": "operations", "series_sets": "series_members"}
 type Notice = tuple[str, str] | tuple[str, str, dict]
 type RecordPosition = tuple[str, int]
 
@@ -69,7 +69,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         "properties": {
             "target": {"enum": [
                 "conditions", "parameter_definitions", "model_parameters", "fit_quality_summary",
-                "observations", "series_sets", "mechanism_claims", "experiment_runs", "synthesis_routes",
+                "observations", "result_details", "series_sets", "mechanism_claims", "experiment_runs", "synthesis_routes",
                 "chemical_entities", "material_identities", "sample_batches", "sample_states",
             ]},
             "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
@@ -78,6 +78,13 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         },
     }
     internal_items = {
+        "bibliography_sources": {
+            "type": "object", "required": ["field", "evidence_ids", "quote"], "additionalProperties": False,
+            "properties": {
+                "field": schema["$defs"]["paper_document"]["properties"]["field_evidence"]["propertyNames"],
+                "evidence_ids": {**evidence_ids_ref, "maxItems": 1}, "quote": nonempty_text,
+            },
+        },
         "evidence_attributions": {
             "type": "object", "required": ["evidence_id", "provenance_scope"], "additionalProperties": False,
             "properties": {name: evidence_fields[name] for name in ("evidence_id", "provenance_scope")},
@@ -90,6 +97,8 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "method": nonempty_text,
                 "evidence_ids": evidence_ids_ref,
                 "subjects": {"type": "array", "items": nonempty_text, "uniqueItems": True},
+                "experiment_name": nonempty_text,
+                "parameter_names": {"type": "array", "items": nonempty_text, "uniqueItems": True},
             },
         },
         "audit_facts": audit_fact,
@@ -132,6 +141,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
     }
     definitions = {}
     derived_fields = {
+        "paper_document": {"field_evidence"},
         "paper_run": {"series_set_ids", "model_parameters", "fit_quality_summary"},
         "paper_series": {"observation_ids"},
         "paper_series_source": {"data_availability"},
@@ -139,6 +149,19 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         "paper_reagent_ratio": {"per_sample_values"},
         "paper_scalar": {"normalized_value", "unit_canonical"},
         "paper_range": {"normalized_value", "unit_canonical"},
+        "missing_information": {"review_task_ids", "review_resolutions"},
+        "validation_issues": {"review_kind", "candidate", "review_resolution"},
+    }
+    field_sources = {
+        "type": "array", "items": {
+            "type": "object", "required": ["path", "evidence_id", "quote"], "additionalProperties": False,
+            "properties": {
+                "path": schema["$defs"]["field_evidence"]["propertyNames"],
+                "evidence_id": record_id_ref, "quote": nonempty_text,
+                "row": table_index, "column": table_index,
+            },
+            "dependentRequired": {"row": ["column"], "column": ["row"]},
+        },
     }
     source_cell = {
         "type": "object", "required": ["evidence_id", "row", "column"], "additionalProperties": False,
@@ -166,6 +189,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         "paper_state": {"state_factors": {"$ref": "#/$defs/reported_parameters"}},
         "paper_operation_conditions": {"temperature_factor": nonempty_text},
         "paper_reagent_ratio": {"sample_factor": nonempty_text},
+        "observations_result_group": {"results": {"type": "array", "items": {"$ref": "#/$defs/paper_observation_member"}}},
         "observations_quantitative_measurement": result_fields,
         "paper_observation_member": result_fields,
     }
@@ -177,18 +201,30 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 name = value["$ref"].rsplit("/", 1)[-1]
                 if name not in definitions:
                     shape = schema["$defs"][name]
-                    omitted = derived_fields.get(name, set())
-                    if omitted or name in stage_fields:
+                    properties = shape.get("properties", {})
+                    omitted = derived_fields.get(name, set()) | (
+                        properties.keys() & {"field_evidence", "review_status", "sample_reported"}
+                    )
+                    if "review_status" in properties and "method_reported" in properties:
+                        omitted.add("method_reported")
+                    fields_to_add = stage_fields.get(name, {})
+                    if name != "paper_document" and "field_evidence" in properties:
+                        fields_to_add = {**fields_to_add, "field_sources": field_sources}
+                    if omitted or fields_to_add:
                         optional = omitted | ({"source"} if name == "paper_series" else set())
                         shape = {
                             **shape,
                             "properties": {
                                 **{key: field for key, field in shape["properties"].items() if key not in omitted},
                                 **dict.fromkeys(omitted, False),
-                                **stage_fields.get(name, {}),
+                                **fields_to_add,
                             },
                             "required": [key for key in shape.get("required", []) if key not in optional],
                         }
+                        if name in {"observations_quantitative_measurement", "observations_reported_result"}:
+                            shape["required"].append("run_id")
+                            shape.pop("if")
+                            shape.pop("then")
                         if name in {"observations_quantitative_measurement", "paper_observation_member"}:
                             shape = {
                                 **shape,
@@ -297,13 +333,8 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                                 {"collection": name, "record": item}))
             elif name == "evidence_attributions" and item["evidence_id"] not in source_ids:
                 notices.append(("invalid_evidence_attribution", f"{location}不能定位到本次原文。"))
-            elif (
-                name == "observations"
-                and (item["observation_id"].startswith("obs:table:") or (
-                    not stage.startswith("fill-") and not item["observation_id"].startswith(f"obs:{stage}:")
-                ))
-            ):
-                notices.append(("invalid_observation_id", f"{location}的编号不属于当前观测阶段。",
+            elif name == "observations" and item["observation_id"].startswith("obs:table:"):
+                notices.append(("invalid_observation_id", f"{location}使用了程序生成的表格观测编号。",
                                 {"collection": name, "record": item}))
             elif name == "sample_states" and item["sample_state_id"].startswith("state:table:"):
                 notices.append(("invalid_sample_state_id", f"{location}使用了程序生成的表格状态编号。",
@@ -342,6 +373,10 @@ def validate_references(record: dict) -> None:
     """拒绝重复编号、悬空引用、类别错配和不一致的实验曲线关联。"""
     if problems := _reference_problems(record):
         raise ValueError(next(iter(problems.values())))
+    sources = {item["evidence_id"] for item in record["evidence"]
+               if item["document_id"] == record["document"]["document_id"]}
+    if evidence_references(record["document"]) - sources:
+        raise ValueError("论文题录引用了不存在或不属于本文的原文证据")
     series_by_run = _series_by_run(record)
     for run in record["experiment_runs"]:
         if set(run.get("series_set_ids", [])) != set(series_by_run.get(run["run_id"], [])):
@@ -356,9 +391,35 @@ def evidence_references(value: object) -> set[str]:
             refs.update(child)
         elif key in {"source_cell", "source_text"}:
             refs.add(child["evidence_id"])
+        elif key == "field_sources":
+            refs.update(hint["evidence_id"] for hint in child)
         elif key == "subject_evidence_id":
             refs.add(child)
     return refs
+
+
+def remap_record_ids(value: dict | list, ids_by_type: dict[str, dict[str, str]]) -> None:
+    """按编号类别重绑批次记录的声明、关联和按样品取值。"""
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, (dict, list)):
+                remap_record_ids(item, ids_by_type)
+        return
+    for key, child in value.items():
+        field = _reference_field(key)
+        if key in _BATCH_MAPS:
+            batch_ids = ids_by_type.get("sample_batch_id", {})
+            value[key] = {batch_ids.get(old, old): parameter for old, parameter in child.items()}
+        elif field in ids_by_type and not isinstance(child, dict):
+            ids = ids_by_type[field]
+            value[key] = [ids.get(old, old) for old in child] if isinstance(child, list) else ids.get(child, child)
+        elif key not in _DYNAMIC_MAPS and isinstance(child, (dict, list)):
+            remap_record_ids(child, ids_by_type)
+
+
+def field_pointer(*parts: str) -> str:
+    """生成同一记录内的 JSON Pointer，保留论文原始字段名。"""
+    return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in parts)
 
 
 def _reference_problems(record: dict, *, notices: list[Notice] | None = None) -> dict[RecordPosition, str]:
@@ -422,15 +483,14 @@ def _reference_problems(record: dict, *, notices: list[Notice] | None = None) ->
                 continue
             if collection == "series_sets":
                 run = runs[item["run_id"]]
-                if any(member["sample_state_id"] is not None and member["sample_state_id"] not in run["sample_state_ids"]
-                       or member["entity_id"] is not None and member["entity_id"] not in run["species_entity_ids"]
-                       for member in item["series_members"]):
+                if notices is None and any(_curve_member_has_unknown_subject(member, run)
+                                           for member in item["series_members"]):
                     problems[position] = "曲线的样品或物质未在对应实验中登记。"
                     continue
-            if collection == "observations" and item["observation_type"] in {
+            if (collection == "observations" and item["observation_type"] in {
                 "quantitative_measurement", "reported_result", "result_group",
-            }:
-                run = runs.get(item["run_id"])
+            } and ("run_id" in item or "review_status" not in item)):
+                run = runs.get(item.get("run_id"))
                 if run is None:
                     problems[position] = "观测引用了不存在的实验。"
                     continue
@@ -441,8 +501,8 @@ def _reference_problems(record: dict, *, notices: list[Notice] | None = None) ->
                     problems[position] = "观测样品未在所关联实验中登记。"
                     continue
                 entities = [item.get("entity_id"), *item.get("ordered_species_pair", {}).values()]
-                if notices is None:
-                    entities.extend(result.get("entity_id") for result in item.get("results", []))
+                if notices is None and isinstance(results := item.get("results"), list):
+                    entities.extend(result.get("entity_id") for result in results)
                 if not (set(entities) - {None}) <= set(run.get("species_entity_ids", [])):
                     problems[position] = "观测物种未在所关联实验中登记。"
                     continue
@@ -467,6 +527,8 @@ def _reference_problems(record: dict, *, notices: list[Notice] | None = None) ->
                     if not reason and collection == "observations" and (entity := member.get("entity_id")):
                         if entity not in run["species_entity_ids"]:
                             reason = "结果的物种未在所关联实验中登记。"
+                    if not reason and collection == "series_sets" and _curve_member_has_unknown_subject(member, run):
+                        reason = "曲线成员的样品或物质未在关联实验中登记。"
                     if reason:
                         notices.append((
                             "invalid_member_reference",
@@ -487,8 +549,7 @@ def _reference_error(item, ids, owners, *, ignore_series=False) -> str | None:
     for key, value in _fields(item):
         if ignore_series and key == "series_set_ids":
             continue
-        name = key[:-1] if key.endswith("_ids") else key
-        field = _REFERENCE_ALIASES.get(name, name)
+        field = _reference_field(key)
         if key in _BATCH_MAPS:
             invalid = value.keys() - ids["sample_batch_id"]
         elif field == "record_id" or field in _TYPED_REFERENCES:
@@ -500,6 +561,19 @@ def _reference_error(item, ids, owners, *, ignore_series=False) -> str | None:
         if invalid:
             return f"{key} 包含不存在或类别错误的编号。"
     return None
+
+
+def _reference_field(key: str) -> str:
+    """还原编号列表和别名对应的编号类别。"""
+    name = key[:-1] if key.endswith("_ids") else key
+    return _REFERENCE_ALIASES.get(name, name)
+
+
+def _curve_member_has_unknown_subject(member, run) -> bool:
+    """辨认尚未在该实验登记的单个曲线成员。"""
+    sample, entity = member["sample_state_id"], member["entity_id"]
+    return (sample is not None and sample not in run["sample_state_ids"]
+            or entity is not None and entity not in run["species_entity_ids"])
 
 
 def _series_by_run(record: dict) -> dict[str, list[str]]:

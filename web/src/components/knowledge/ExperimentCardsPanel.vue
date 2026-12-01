@@ -93,7 +93,7 @@ const refresh = async () => {
     if (['pending', 'running'].includes(result.status)) timer = setTimeout(refresh, 3000)
     if (result.status === 'draft' && result.canonical_available) {
       try {
-        const record = await documentApi.getExperimentJson(kbId, fileId, result.revision_id)
+        const record = await documentApi.getExperimentJson(kbId, fileId, result.revision_id, false)
         if (!disposed && request === sequence) canonical.value = record
       } catch (cause) {
         if (!disposed && request === sequence) canonicalError.value = cause.message || '完整结构化数据读取失败，请重新读取。'

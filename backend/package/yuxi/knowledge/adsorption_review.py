@@ -13,8 +13,7 @@ def project_experiment_cards(record: dict, sources: dict, measurement_values: di
     evidence = [
         {
             "evidence_id": review_ids[ref], "canonical_evidence_id": ref,
-            **{key: value for key, value in item.items()
-               if key not in {"section", "location", "origin", "figure_text"}},
+            **{key: value for key, value in item.items() if key != "figure_text"},
         }
         for ref, item in sources.items()
     ]
@@ -36,7 +35,10 @@ def project_experiment_cards(record: dict, sources: dict, measurement_values: di
             "sample": field(name, state["evidence_ids"]), "preparation_steps": [], "measurements": [],
             "warnings": [], "review_status": "draft",
         })
-        card[key].append({**item, "assignment_evidence_ids": field(name, assignment_refs)["evidence_ids"]})
+        card[key].append({
+            **item, "canonical_sample_id": sample_id,
+            "assignment_evidence_ids": field(name, assignment_refs)["evidence_ids"],
+        })
 
     for route in record["synthesis_routes"]:
         for operation in route["operations"]:
@@ -72,9 +74,16 @@ def project_experiment_cards(record: dict, sources: dict, measurement_values: di
             for name, value in {**run.get("conditions", {}), **differences}.items()
             if (text := _display_value(value)) is not None
         ]
-        for label, text, cells, value_refs in measurement_values[observation["observation_id"]]:
+        slots = [
+            [index, field_name] for index, member in enumerate(observation.get("results", [observation]))
+            for field_name in ("value", "result") if field_name in member
+        ]
+        for slot, (label, text, cells, value_refs) in zip(
+            slots, measurement_values[observation["observation_id"]], strict=True,
+        ):
             measurement = {
                 "canonical_id": observation["observation_id"],
+                "canonical_result_slot": slot,
                 "property": field(label, value_refs), "result": field(text, value_refs),
                 "method": field(method, run["evidence_ids"]) if method else None, "conditions": conditions,
             }

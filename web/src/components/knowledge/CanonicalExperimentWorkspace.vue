@@ -51,10 +51,12 @@
               </dl>
               <details>
                 <summary>查看原提取内容</summary>
-                <ExperimentStructureFields :value="item" :names="names" :active-row="selection.rowId" @source="openFieldSource(item, $event)" />
+                <ExperimentStructureFields :value="item" :names="names" :active-row="selection.rowId"
+                  :bindings="linkedFields(item)" @source="openFieldSource(item, $event)" />
               </details>
             </template>
-            <ExperimentStructureFields v-else :value="observationFields(item)" :names="names" :active-row="selection.rowId" @source="openFieldSource(item, $event)" />
+            <ExperimentStructureFields v-else :value="observationFields(item)" :names="names" :active-row="selection.rowId"
+              :bindings="linkedFields(item)" @source="openFieldSource(item, $event)" />
             <div v-if="canManage && usableLinks(item).length" class="record-actions">
               <div v-for="record in usableLinks(item)" :key="record.record_id">
                 <button type="button" class="text-link" @click="openEditor(record)">修改<template v-if="usableLinks(item).length > 1"> {{ experimentLabel(record.metric) }}{{ record.sample ? ' · ' + record.sample : '' }}</template></button>
@@ -88,15 +90,16 @@
                   <h3 v-else>{{ collection === 'document' ? '论文信息' : recordTitle(collection, item) }}</h3>
                 </header>
                 <ExperimentCurvePreview v-if="collection === 'series_sets'" :key="item.series_set_id" :curve="item" :names="names" />
-                <ExperimentStructureFields :value="readingFields(collection, item)" :names="names" :active-row="selection.rowId"
-                  :source-enabled="collection !== 'series_sets'" @source="openFieldSource(item, $event)" />
+                <ExperimentStructureFields :value="readingFields(collection, item)" :names="names" :active-row="selection.rowId" :bindings="linkedFields(item)"
+                  @source="openFieldSource(item, $event)" />
               </article>
               <template v-if="collection === 'synthesis_routes'">
                 <article v-for="step in item.operations" :key="step.operation_id" class="data-row">
                   <header>
                     <h3>{{ step.sequence }}. {{ step.operation_labels?.map(experimentLabel).join('、') || step.label || experimentLabel(step.operation_type) }}</h3>
                   </header>
-                  <ExperimentStructureFields :value="stepFields(step)" :names="names" :active-row="selection.rowId" @source="openFieldSource(step, $event)" />
+                  <ExperimentStructureFields :value="stepFields(step)" :names="names" :active-row="selection.rowId"
+                    :bindings="linkedFields(step)" @source="openFieldSource(step, $event)" />
                   <dl v-if="hasCorrection(step)" class="reviewed-values">
                     <template v-for="record in usableLinks(step)" :key="record.record_id">
                       <dt>{{ record.sample }}</dt>
@@ -140,8 +143,8 @@
             :aria-pressed="source.evidence_id === activeSource?.evidence_id" @click="chooseSource(source.evidence_id)">{{ experimentSourceImage(source) ? '原图 · ' : '' }}{{ sourceLabel(source) }}</button>
         </div>
         <section v-if="activeSource">
-          <p class="muted">{{ activeSource.page ? 'PDF 第 ' + activeSource.page + ' 页' : '' }}<template v-if="activeSource.printed_page"> · 印刷第 {{ activeSource.printed_page }} 页</template></p>
-          <h3>{{ activeSource.location || activeSource.section || sourceLabel(activeSource) }}</h3>
+          <p v-if="activeSource.page || activeSource.printed_page" class="muted">{{ activeSource.page ? 'PDF 第 ' + activeSource.page + ' 页' : '' }}<template v-if="activeSource.printed_page"> · 印刷第 {{ activeSource.printed_page }} 页</template></p>
+          <h3>{{ sourceLabel(activeSource) }}</h3>
           <MarkdownPreview :content="activeSource.preview.content" :highlight-text="activeSource.preview.highlight"
             compact @rendered="revealHighlight" />
         </section>
@@ -244,6 +247,7 @@ const canonicalEvidence = computed(() => new Map((props.paper.evidence || []).ma
   ...source, quote: source.quote_raw, page: source.pdf_page
 }])))
 const reviewEvidence = computed(() => new Map((props.snapshot.evidence || []).map(source => [source.evidence_id, source])))
+const noFieldLinks = Object.freeze({})
 const tableSource = source => /^\s*(?:<table\b|\|)/i.test(source.quote)
 const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId))
 const sourcePlaceholder = computed(() => {
@@ -311,7 +315,7 @@ function observationFields(item) {
 
 function readingFields(collection, item) {
   if (collection === 'document') {
-    const { pdf_page_to_printed_page, ...fields } = item
+    const { pdf_page_to_printed_page, field_evidence, ...fields } = item
     return fields
   }
   if (collection === 'synthesis_routes') {
@@ -333,6 +337,14 @@ function stepFields(item) {
   if (!hasCorrection(item)) return fields
   const { conditions, ...reviewedFields } = fields
   return reviewedFields
+}
+
+/** 新版结果使用字段自己的原文，旧修订仍可使用已保存的记录出处。 */
+function linkedFields(item) {
+  if (item === props.paper.document && item.field_evidence) {
+    return Object.fromEntries(Object.entries(item.field_evidence).map(([key, binding]) => ['/' + key, binding]))
+  }
+  return item.field_evidence || (props.snapshot.schema_version >= 4 ? noFieldLinks : null)
 }
 
 function chosenIndex(collection) {
@@ -359,7 +371,9 @@ function refsFor(item) {
 }
 
 function sourceLabel(source) {
-  if (source.location && !/^Markdown/i.test(source.location)) return source.location
+  const lines = /^Markdown lines (\d+)-(\d+)$/i.exec(source.location)
+  if (lines) return lines[1] === lines[2] ? `正文第 ${lines[1]} 行` : `正文第 ${lines[1]}–${lines[2]} 行`
+  if (source.location) return source.location
   return source.page ? 'PDF 第 ' + source.page + ' 页' : source.section || '原文'
 }
 
@@ -447,7 +461,9 @@ function checkedCellsFor(item, row) {
 /** 题录只核对结构化结果中当前论文的证据，避免正文中的同值数字被当作题录。 */
 function openBibliographySource(item, row) {
   const evidence = canonicalEvidence.value
-  const candidates = row.evidenceIds.length ? row.evidenceIds.map(id => evidence.get(id)).filter(Boolean)
+  const fields = item.field_evidence
+  const refs = row.binding?.evidence_ids || (fields ? fields[row.field]?.evidence_ids || [] : row.evidenceIds)
+  const candidates = fields || refs.length ? refs.map(id => evidence.get(id)).filter(Boolean)
     : [...evidence.values()].filter(source => {
       const location = [source.section, source.location].join(' ')
       if (source.section === row.label || source.location === row.label ||
@@ -457,7 +473,7 @@ function openBibliographySource(item, row) {
     })
   const sources = candidates.filter(source => source.document_id === item.document_id && !experimentSourceImage(source))
     .flatMap(source => {
-      const preview = experimentBibliographyPreview(source, row)
+      const preview = experimentBibliographyPreview(source, row, Boolean(fields))
       return preview ? [{ ...source, preview }] : []
     })
   selection.value = { ...emptySelection(), rowId: row.id, label: row.label, sources, sourceId: sources[0]?.evidence_id || '' }
@@ -472,6 +488,20 @@ function openFieldSource(item, row) {
   }
   const classification = view.value === 'entities' && row.field === 'entity_class'
   const sourceMap = item.record_id ? reviewEvidence.value : canonicalEvidence.value
+  if (row.binding) {
+    const targets = experimentFieldEvidenceTargets(row)
+    const sources = row.binding.evidence_ids.map(id => sourceMap.get(id)).filter(Boolean).map(source => {
+      const position = row.binding.table_cells?.[source.evidence_id]
+      const record = position ? { table_cells: { [source.evidence_id]: position } } : null
+      return { ...source, preview: experimentEvidencePreview(source.quote, record, source.evidence_id, targets) }
+    }).filter(source => !row.binding.table_cells?.[source.evidence_id] || source.preview.matched)
+    selection.value = {
+      ...emptySelection(), rowId: row.id, label: row.label, sources, sourceId: sources[0]?.evidence_id || '',
+      note: row.binding.source_type === 'figure_analysis' ? '本项来自这次解析的插图解释。' : ''
+    }
+    positionSource(true)
+    return
+  }
   const targets = experimentFieldEvidenceTargets({ ...row, metric: row.metric || item.metric_id || row.field,
     value: classification ? [item.reported_name, item.display_formula, item.formula_ascii].filter(Boolean) : row.value })
   const checkedCells = checkedCellsFor(item, row)
@@ -483,8 +513,15 @@ function openFieldSource(item, row) {
     return { ...source, preview: experimentEvidencePreview(source.quote, record, source.evidence_id, targets) }
   }).filter(source => experimentPreviewMatches(source.preview))
 
-  const curves = /^series_set_ids?$/.test(row.field) ? collectionItems('series_sets').filter(curve => row.referenceIds.includes(curve.series_set_id)) : []
-  const images = curves.map(curve => curveImageSource(curve, refsFor(curve))).filter(Boolean).map(source => imageExcerpt(source))
+  const curves = /^series_set_ids?$/.test(row.field) ? collectionItems('series_sets')
+    .filter(curve => row.referenceIds.includes(curve.series_set_id)) : []
+  const imageLinks = curves.map(curve => curveImageSource(curve, refsFor(curve)))
+  const figureField = row.field === 'figure' && row.parentField === 'source'
+  const axisField = ['x', 'y', 'x_axis_reported_in_figure'].includes(row.parentField)
+  if (item.series_set_id && (figureField || axisField)) {
+    imageLinks.push(curveImageSource(item, linked))
+  }
+  const images = imageLinks.filter(Boolean).map(source => imageExcerpt(source))
   const sources = [...new Map([...excerpts, ...images].map(source => [source.evidence_id, source])).values()]
   const active = images[0] || excerpts.find(tableSource) || excerpts[0]
   selection.value = { ...emptySelection(), rowId: row.id, label: row.label, sources, sourceId: active?.evidence_id || '',

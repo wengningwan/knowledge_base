@@ -1,4 +1,4 @@
-"""冻结正文的可引用范围与原 PDF 的局部证据。"""
+"""冻结 Markdown 的原文范围和可确认的同次解析位置。"""
 
 from __future__ import annotations
 
@@ -9,21 +9,14 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable
 from html import unescape
-from io import BytesIO
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
-from pypdf import PdfReader
 
 from yuxi.knowledge.chunking.source import SourceDocument
-from yuxi.utils.logging_config import logger
 
 _HEADING = re.compile(r"^(#{1,6})[^\S\r\n]+([^\n\r]+)")
 _BIBLIOGRAPHY_HEADINGS = {"references", "bibliography", "literature cited", "参考文献", "引用文献"}
 _EXCLUDED_SECTIONS = {
     *_BIBLIOGRAPHY_HEADINGS,
-    "author information", "acknowledgments", "acknowledgements", "associated content",
-    "corresponding authors", "authors", "author contributions", "致谢",
+    "acknowledgments", "acknowledgements", "author contributions", "致谢",
 }
 _CAPTION = re.compile(
     r"^(?:\*\*|__)?(?P<kind>table|fig(?:ure)?\.?|图|表)\s*"
@@ -38,49 +31,65 @@ _PIPE_DIVIDER = re.compile(r"\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*")
 _DISPLAY_ENV = re.compile(r"\\begin\{((?:equation|align|gather|displaymath)\*?)\}")
 
 
-def read_paper_sources(
-    markdown: str, pdf_content: bytes, parse_assets: dict | None,
+def read_markdown_paper_sources(
+    markdown: str, parse_assets: dict | None, chunks: list[dict],
 ) -> tuple[dict[str, dict], list[str], dict[str, int], bool, int]:
-    """将正文、表、图和公式分别定位到同次解析块或原 PDF 文本。"""
-    pdf = PdfReader(BytesIO(pdf_content))
-    pages = [page.extract_text() for page in pdf.pages]
-    if not pages:
-        raise ValueError("论文 PDF 没有可读取的页面")
-    labels = {
-        str(index): int(label) for index, label in enumerate(pdf.page_labels, 1)
-        if re.fullmatch(r"[1-9][0-9]*", label)
-    } if pdf.root_object.get("/PageLabels") else {}
+    """覆盖 Markdown 内容并仅在确认时附加物理页，跳过明确排除的章节。"""
     assets = parse_assets or {}
     blocks, figures = assets.get("blocks", []), assets.get("figures", [])
     if any(not isinstance(items, list) or not all(isinstance(item, dict) for item in items)
            for items in (blocks, figures)) or any(not isinstance(block.get("type"), str) for block in blocks):
         raise ValueError("冻结正文的解析块或图表附属数据格式无效")
     spans, excluded = _source_sections(markdown)
-    parsed = _parsed_spans(markdown, blocks, figures, len(pages))
+    parsed = _parsed_spans(markdown, blocks, figures)
     starts = [left for left, _, _ in parsed]
-    native_pages = [compact_source(page) for page in pages]
     document = SourceDocument(markdown)
+    chunk_ranges = _chunk_ranges(chunks, len(markdown))
+    chunk_bounds = sorted({bound for start, end, _, _ in chunk_ranges for bound in (start, end)})
     entries = []
-    partial = False
     for start, end, section in spans:
         anchored = [span for span in parsed[bisect_left(starts, start):bisect_left(starts, end)] if span[1] <= end]
+        whole = next((block for left, right, block in anchored if (left, right) == (start, end)), None)
+        entry = _source_entry(document, start, end, section, whole)
+        if whole or entry["origin"] != "text" or entry["quote"].startswith(("#", "```", "~~~")):
+            entries.append(entry)
+            continue
         cursor = start
         for left, right, block in anchored:
             if left < cursor:
                 continue
-            partial |= _append_native_span(entries, document, cursor, left, section, native_pages)
-            entries.append(_source_entry(document, left, right, section, block["page"], block))
+            _append_markdown_spans(entries, document, cursor, left, section, chunk_bounds)
+            entries.append(_source_entry(document, left, right, section, block))
             cursor = right
-        partial |= _append_native_span(entries, document, cursor, end, section, native_pages)
+        _append_markdown_spans(entries, document, cursor, end, section, chunk_bounds)
 
     _link_visual_sources(markdown, entries, figures)
+    by_page = defaultdict(list)
     sources = {}
     for entry in entries:
+        containing = [
+            (index, page) for left, right, index, page in chunk_ranges
+            if left <= entry["start_char"] and entry["end_char"] <= right
+        ]
+        owners = {index for index, _ in containing}
+        if len(owners) == 1:
+            entry["chunk_index"] = owners.pop()
+        if entry["page"] is None:
+            mapped = {page for _, page in containing if page is not None}
+            if len(mapped) == 1:
+                entry["page"] = mapped.pop()
+        if entry["page"] is not None:
+            by_page[entry["page"]].append(entry["quote"])
         for fragment in _attribution_fragments(document, entry):
             sources[f"ev:source-{len(sources) + 1}"] = fragment
     if not sources:
-        raise ValueError("冻结正文没有可定位到原 PDF 页的证据，无法生成规范 JSON")
-    return sources, pages, labels, partial, excluded
+        raise ValueError("冻结 Markdown 没有可引用的正文")
+    page_numbers = sorted(by_page)
+    pages = (
+        ["\n\n".join(by_page[page]) for page in page_numbers]
+        if page_numbers == list(range(1, len(by_page) + 1)) else []
+    )
+    return sources, pages, {}, False, excluded
 
 
 def compact_source(text: str) -> str:
@@ -89,86 +98,102 @@ def compact_source(text: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", folded).replace("\u00ad", "")).casefold()
 
 
-def printed_page_map(document: dict, pages: list[str], labels: dict[str, int], notices: list) -> dict[str, int]:
-    """保留可核对的数字印刷页码，报告冲突或缺失。"""
+def printed_page_map(document: dict, pages: list[str], parse_assets: dict | None) -> dict[str, int]:
+    """从首页字面页范围与同次解析页序恢复可核对的印刷页码。"""
     page_range = re.fullmatch(r"\s*(\d+)\s*[-–—−]\s*(\d+)\s*", document.get("pages") or "")
-    if page_range and pages:
-        first, last = map(int, page_range.groups())
-        title = compact_source(document.get("title") or "")
-        if (
-            first > 0 and last - first + 1 == len(pages) and title and title in compact_source(pages[0])
-            and re.search(rf"(?<!\d){first}\s*[-–—−]\s*{last}(?!\d)", pages[0])
-        ):
-            inferred = {str(index): first + index - 1 for index in range(1, len(pages) + 1)}
-            if not any(inferred.get(key) != value for key, value in labels.items()):
-                return inferred
-            notices.append((
-                "printed_page_conflict", "PDF 页标与首页期刊页范围不一致，已保留明确页标。",
-            ))
-    if missing := len(pages) - len(labels):
-        notices.append((
-            "unverified_printed_pages",
-            f"原 PDF 有 {missing} 页缺少可核对的数字印刷页码，相关 printed_page 为 null，请按 PDF 页码核对出处。",
-        ))
-    return labels
+    if not pages or not page_range:
+        return {}
+    first, last = map(int, page_range.groups())
+    physical_pages = {
+        block["page"] for block in (parse_assets or {}).get("blocks", [])
+        if type(block.get("page")) is int and block["page"] >= 1
+    }
+    if first < 1 or not physical_pages or last - first + 1 != len(physical_pages):
+        return {}
+    if max(physical_pages) != len(physical_pages):
+        return {}
+    initial = compact_source(pages[0])
+    title = compact_source(document["title"])
+    if not title or title not in initial or not re.search(rf"(?<!\d){first}-{last}(?!\d)", initial):
+        return {}
+    return {str(page): first + page - 1 for page in sorted(physical_pages)}
 
 
-async def render_paper_evidence(
-    pdf_content: bytes, sources: dict[str, dict], refs: Iterable[str],
-) -> tuple[list[bytes], list[dict]]:
-    """按所选证据裁图，返回成功渲染的 PNG 和对应的位置及证据号。"""
-    from pypdfium2 import PdfiumError
-
-    from yuxi.knowledge.parser.pdf_native import render_pdf_region_async
-
-    visuals = defaultdict(list)
-    for source in sources.values():
-        if source["origin"] in {"figure", "table"} and source.get("bbox") and not _is_visual_caption(source):
-            visuals[(source["page"], source["origin"], source["location"])].append(source["bbox"])
-    regions = {}
-    for ref in dict.fromkeys(refs):
-        if ref not in sources:
-            continue
+def link_bibliography_evidence(document: dict, hints: list[dict], sources: dict) -> tuple[dict, dict, set[str]]:
+    """从与题录值吻合的字面原文生成字段引用和摘录。"""
+    links, excerpts, identities = {}, {}, {}
+    confirmed = defaultdict(set)
+    for field in ("title", "doi"):
+        if document.get(field):
+            fallback = next((ref for ref, source in sources.items()
+                             if _bibliography_contains(field, source["quote"], document[field])), None)
+            if fallback and not any(
+                hint["field"] == field and hint["quote"].strip() in sources[hint["evidence_ids"][0]]["quote"]
+                and _bibliography_contains(field, hint["quote"], document[field]) for hint in hints
+            ):
+                hints.append({"field": field, "evidence_ids": [fallback], "quote": sources[fallback]["quote"]})
+    for hint in hints:
+        field, ref, quote = hint["field"], hint["evidence_ids"][0], hint["quote"].strip()
+        value = document.get(field)
         source = sources[ref]
-        page, origin, location = source["page"], source["origin"], source["location"]
-        if _is_visual_caption(source):
-            unique = {tuple(box) for box in visuals.get((page, origin, location), [])}
-            if len(unique) != 1:
-                continue
-            bbox = next(iter(unique))
-        elif source.get("bbox"):
-            bbox = tuple(source["bbox"])
-        else:
+        offset = source["quote"].find(quote)
+        values = value if isinstance(value, list) else [value]
+        matched = {item for item in values if _bibliography_contains(field, quote, item)}
+        if not quote or offset < 0 or not matched:
             continue
-        regions.setdefault((page, bbox), []).append(ref)
-    if not regions:
-        return [], []
+        confirmed[field].update(matched)
+        key = (ref, quote)
+        if key not in identities:
+            identity = f"ev:bibliography-{len(identities) + 1}"
+            identities[key] = identity
+            first_line = source["quote"].count("\n", 0, offset) + source["line_start"]
+            last_line = first_line + quote.count("\n")
+            start = source["start_char"] + offset
+            excerpts[identity] = {
+                **source, "quote": quote, "location": f"Markdown lines {first_line}-{last_line}",
+                "start_char": start, "end_char": start + len(quote), "line_start": first_line, "line_end": last_line,
+            }
+        refs = links.setdefault(field, {"evidence_ids": []})["evidence_ids"]
+        if identities[key] not in refs:
+            refs.append(identities[key])
+    unlinked = set()
+    for field, value in list(document.items()):
+        if field in {"document_id", "pdf_page_to_printed_page"}:
+            continue
+        if isinstance(value, list):
+            remaining = [item for item in value if item in confirmed[field]]
+            if len(remaining) != len(value):
+                unlinked.add(field)
+            if remaining:
+                document[field] = remaining
+            else:
+                document.pop(field)
+        elif field not in links:
+            if field == "title":
+                raise ValueError("论文题名缺少可定位的 Markdown 原文")
+            unlinked.add(field)
+            document.pop(field)
+    return links, excerpts, unlinked
 
-    images = []
-    descriptors = []
-    available_bytes = 12 * 1024 * 1024
-    with TemporaryDirectory(prefix="yuxi-paper-evidence-") as directory:
-        path = Path(directory) / "source.pdf"
-        path.write_bytes(pdf_content)
-        for (page, bbox), evidence_refs in list(regions.items())[:8]:
-            x0, y0, x1, y1 = bbox
-            padded = [max(0, x0 - 0.008), max(0, y0 - 0.008), min(1, x1 + 0.008), min(1, y1 + 0.008)]
-            try:
-                image = await render_pdf_region_async(str(path), page, padded)
-            except (OSError, ValueError, PdfiumError) as error:
-                logger.warning("[paper_structure] PDF 局部裁图失败 page={} error={}", page, type(error).__name__)
-                continue
-            if len(image) > available_bytes:
-                continue
-            available_bytes -= len(image)
-            images.append(image)
-            descriptors.append({"pdf_page": page, "bbox": padded, "evidence_refs": evidence_refs})
-    return images, descriptors
+
+def _bibliography_contains(field: str, quote: str, value: str | int | None) -> bool:
+    """允许题录排版差异，数量型字段仍按完整数字核对。"""
+    if value is None or not (text := compact_source(str(value))):
+        return False
+    excerpt = _comparison_key(quote)
+    if field in {"year", "volume", "pages"} and text.isdecimal():
+        match = rf"(?<!\d)(?<!\d[.,]){re.escape(text)}(?!\d|[.,]\d)"
+        if field == "year":
+            match += r"(?!\s*(?:年\s*\d{1,2}\s*月|[-/.]\s*\d{1,2}\s*[-/.]))"
+        return excerpt != text and re.search(match, unicodedata.normalize("NFKC", quote)) is not None
+    if field.endswith("_date") and (date := re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)):
+        year, month, day = map(int, date.groups())
+        date_pattern = rf"(?<!\d){year}(?:年0?{month}月0?{day}日|[-/.]0?{month}[-/.]0?{day}(?!\d))"
+        return re.search(date_pattern, excerpt) is not None
+    return text in excerpt
 
 
-def _parsed_spans(
-    markdown: str, blocks: list[dict], figures: list[dict], page_count: int,
-) -> list[tuple[int, int, dict]]:
+def _parsed_spans(markdown: str, blocks: list[dict], figures: list[dict]) -> list[tuple[int, int, dict]]:
     """用解析渲染器对齐版面块，重文仅在完整重现正文时按块顺序配对。"""
     from yuxi.knowledge.parser.pdf_structure import render_document
 
@@ -179,68 +204,62 @@ def _parsed_spans(
     by_rendered_text = defaultdict(list)
     for block in blocks:
         page = block.get("page")
-        if type(page) is not int or not 1 <= page <= page_count:
+        if type(page) is not int or page < 1:
             continue
         if block.get("type") in {"page_header", "page_footer"}:
             continue
         rendered = render_document([block], urls)
-        original = str(block.get("content") or "").strip()
-        if not rendered or rendered not in markdown:
-            rendered = original
         if rendered:
             by_rendered_text[rendered].append(block)
 
     exact_order = bool(blocks) and render_document(blocks, urls) == markdown
     positions = []
     for rendered, matches in by_rendered_text.items():
-        locations = list(re.finditer(re.escape(rendered), markdown))
+        literal = re.escape(rendered)
+        boundary = rf"(?<!\S)({literal})(?!\S)" if exact_order else rf"(?m)^[ \t]*({literal})[ \t\r]*$"
+        locations = list(re.finditer(boundary, markdown))
         if len(locations) != len(matches):
             continue
         if len(matches) > 1 and (not exact_order or any(block.get("recognition_join") for block in matches)):
             continue
         positions.extend(
-            (located.start(), located.end(), block) for located, block in zip(locations, matches, strict=True)
+            (located.start(1), located.end(1), block) for located, block in zip(locations, matches, strict=True)
         )
     return sorted(positions, key=lambda item: (item[0], -item[1]))
 
 
-def _append_native_span(
-    entries: list[dict], document: SourceDocument, start: int, end: int, section: str, pages: list[str],
-) -> bool:
-    """追加原件中可唯一确认的正文范围，报告是否仍有未定位文字。"""
-    original = document.text[start:end]
-    if not original.strip():
-        return False
-    start += len(original) - len(original.lstrip())
-    quote = original.strip()
-    if page := _native_page(quote, pages):
-        entries.append(_source_entry(document, start, start + len(quote), section, page))
-        return False
-    if quote.startswith(("#", "<", "|", "![", "$$", "```", "~~~", r"\[")) or _DISPLAY_ENV.match(quote):
-        return True
-    if any(_PIPE_DIVIDER.fullmatch(line) for line in quote.splitlines()[1:2]):
-        return True
-
-    partial = False
-    for left, right in _sentence_ranges(quote):
-        sentence = quote[left:right]
-        page = _native_page(sentence, pages) if len(compact_source(sentence)) >= 16 else None
-        if page:
-            entries.append(_source_entry(document, start + left, start + right, section, page))
-        else:
-            partial = True
-    return partial
+def _chunk_ranges(chunks: list[dict], length: int) -> list[tuple[int, int, int, int | None]]:
+    """读取当前 Paper 分块中合法的 Markdown 范围。"""
+    ranges = []
+    for chunk in chunks:
+        if not isinstance(spans := chunk["source_spans"], list):
+            continue
+        for span in spans:
+            if not isinstance(span, dict):
+                continue
+            start, end = span.get("start_char"), span.get("end_char")
+            if type(start) is int and type(end) is int and 0 <= start < end <= length:
+                page = span.get("page")
+                ranges.append((start, end, chunk["chunk_index"], page if type(page) is int and page > 0 else None))
+    return ranges
 
 
-def _native_page(quote: str, pages: list[str]) -> int | None:
-    """仅在规范化原文匹配唯一物理页时返回页码。"""
-    key = _native_key(quote)
-    matching = [page for page, text in enumerate(pages, 1) if key and key in text]
-    return matching[0] if len(matching) == 1 else None
+def _append_markdown_spans(
+    entries: list[dict], document: SourceDocument, start: int, end: int, section: str, chunk_bounds: list[int],
+) -> None:
+    """按已有分块边界读取正文，包括未被分块覆盖的文字。"""
+    inner = chunk_bounds[bisect_left(chunk_bounds, start):bisect_left(chunk_bounds, end)]
+    boundaries = [start, *inner, end]
+    for left, right in zip(boundaries, boundaries[1:]):
+        original = document.text[left:right]
+        if original.strip():
+            entries.append(_source_entry(
+                document, left + len(original) - len(original.lstrip()), left + len(original.rstrip()), section,
+            ))
 
 
 def _source_entry(
-    document: SourceDocument, start: int, end: int, section: str, page: int, block: dict | None = None,
+    document: SourceDocument, start: int, end: int, section: str, block: dict | None = None,
 ) -> dict:
     """创建字面原文、偏移量和可用的原件位置。"""
     quote = document.text[start:end]
@@ -258,7 +277,8 @@ def _source_entry(
     else:
         origin = caption[0] if caption else "text"
     entry = {
-        **span, "page": page, "quote": quote, "section": section or "article", "origin": origin,
+        **span, "page": block["page"] if block else None, "quote": quote, "section": section or "article",
+        "origin": origin,
         "location": caption[1] if caption else f"Markdown lines {span['line_start']}-{span['line_end']}",
     }
     if block:
@@ -272,13 +292,13 @@ def _source_entry(
 
 
 def _link_visual_sources(markdown: str, entries: list[dict], figures: list[dict]) -> None:
-    """保留图号和同次解析图内文字，按唯一来源给无标题的图表补充定位。"""
+    """用同次解析的唯一图表补充图号、图中文字和已完成解释。"""
     figures_by_id = {figure["id"]: figure for figure in figures if figure.get("id")}
     figures_by_caption = defaultdict(list)
     figures_by_caption_id = defaultdict(list)
     for figure in figures_by_id.values():
         if caption := figure.get("caption"):
-            figures_by_caption[(figure.get("page"), _native_key(caption))].append(figure)
+            figures_by_caption[(figure.get("page"), _comparison_key(caption))].append(figure)
         if caption_block_id := figure.get("caption_block_id"):
             figures_by_caption_id[caption_block_id].append(figure)
 
@@ -290,17 +310,22 @@ def _link_visual_sources(markdown: str, entries: list[dict], figures: list[dict]
             caption = _caption_location(figure.get("caption") or "", explicit=True)
             if caption and caption[0] == entry["origin"]:
                 entry["location"] = caption[1]
-            if figure_text := _image_ocr(figure):
-                entry["figure_text"] = figure_text
             if not entry.get("bbox") and (bbox := _normalized_bbox(figure.get("bbox"))):
                 entry["bbox"] = bbox
         elif _is_visual_caption(entry):
             matching = figures_by_caption_id.get(entry.get("block_id")) or figures_by_caption.get(
-                (entry["page"], _native_key(entry["quote"])), [],
+                (entry["page"], _comparison_key(entry["quote"])), [],
             )
-            if len(matching) == 1 and matching[0].get("page") == entry["page"]:
-                if figure_text := _image_ocr(matching[0]):
-                    entry["figure_text"] = figure_text
+            figure = matching[0] if len(matching) == 1 else None
+        if not figure or entry["page"] is None or figure.get("page") != entry["page"]:
+            continue
+        if figure_text := _image_ocr(figure):
+            entry["figure_text"] = figure_text
+        if (
+            entry["origin"] == "figure" and figure.get("analysis_status") == "completed"
+            and isinstance(analysis := figure.get("analysis"), str) and analysis.strip()
+        ):
+            entry["figure_analysis"] = analysis.strip()
 
     nearby_bodies = defaultdict(list)
     for index, entry in enumerate(entries):
@@ -311,8 +336,9 @@ def _link_visual_sources(markdown: str, entries: list[dict], figures: list[dict]
         for item in nearby:
             left = min(entry["end_char"], item["end_char"])
             right = max(entry["start_char"], item["start_char"])
+            pages = {item["page"], entry["page"]} - {None}
             if (
-                item["page"] == entry["page"] and item["origin"] == entry["origin"]
+                len(pages) <= 1 and item["origin"] == entry["origin"]
                 and _is_visual_caption(item) and not markdown[left:right].strip()
                 and _same_visual_column(entry.get("bbox"), item.get("bbox"))
             ):
@@ -340,12 +366,19 @@ def _source_sections(markdown: str) -> tuple[list[tuple[int, int, str]], int]:
     offset = start = 0
     fence = ""
     closing = ""
+    pipe_table = False
     closed_block = False
-    for line in markdown.splitlines(keepends=True):
+    lines = markdown.splitlines(keepends=True)
+    for index, line in enumerate(lines):
         value = line.strip()
         end = offset + len(line)
-        if not fence and not closing:
-            if _section_heading(line):
+        caption = _caption_location(value)
+        if pipe_table and ("|" not in value or caption or _section_heading(line)):
+            blocks.append((start, offset))
+            start = offset
+            pipe_table = False
+        if not (fence or closing or pipe_table):
+            if not caption and _section_heading(line):
                 blocks.extend(((start, offset), (offset, end)))
                 start = end
                 offset = end
@@ -358,10 +391,12 @@ def _source_sections(markdown: str) -> tuple[list[tuple[int, int, str]], int]:
                 closing = "$$" if value.startswith("$$") else r"\]"
             elif environment := _DISPLAY_ENV.match(value):
                 closing = rf"\end{{{environment[1]}}}"
-            if fence or closing or _IMAGE.match(value):
+            elif "|" in value and index + 1 < len(lines) and _PIPE_DIVIDER.fullmatch(lines[index + 1].strip()):
+                pipe_table = True
+            if fence or closing or pipe_table or _IMAGE.match(value) or caption:
                 blocks.append((start, offset))
                 start = offset
-                closed_block = not (fence or closing)
+                closed_block = bool(_IMAGE.match(value))
         elif fence and value.startswith(fence) and not value.strip(fence[0]):
             fence, closed_block = "", True
         if closing == "$$" and (offset > start and "$$" in value or "$$" in value[2:]):
@@ -382,7 +417,7 @@ def _source_sections(markdown: str) -> tuple[list[tuple[int, int, str]], int]:
     excluded = 0
     for start, end in blocks:
         block = markdown[start:end]
-        heading = _section_heading(block)
+        heading = _section_heading(block) if not _caption_location(block.strip()) else None
         if heading:
             level, section = heading
             if excluded_level is None or level <= excluded_level:
@@ -395,7 +430,7 @@ def _source_sections(markdown: str) -> tuple[list[tuple[int, int, str]], int]:
 
 
 def _section_heading(line: str) -> tuple[int, str] | None:
-    """同时识别 Markdown 章节与纯 PDF 文本的参考文献标题。"""
+    """同时识别 Markdown 标题和没有标题标记的参考文献栏目。"""
     marked = _HEADING.match(line)
     title = re.sub(r"^\d+(?:\.\d+)*[.)、]?\s+", "", marked[2] if marked else line.strip()).strip(" #.：:")
     if marked:
@@ -405,8 +440,8 @@ def _section_heading(line: str) -> tuple[int, str] | None:
     return None
 
 
-def _native_key(text: str) -> str:
-    """移除不会出现在 PDF 文本层的 Markdown 和表格标记。"""
+def _comparison_key(text: str) -> str:
+    """移除题录与图注文字比对时不需要的 Markdown 标记。"""
     text = _HEADING.sub(r"\2", text)
     if _IMAGE.match(text):
         return ""
@@ -434,6 +469,7 @@ def _is_visual_caption(source: dict) -> bool:
 
 def _caption_location(text: str, *, explicit: bool = False) -> tuple[str, str] | None:
     """保留题注编号，跳过以编号起句的常见正文表达。"""
+    text = _HEADING.sub(r"\2", text)
     match = _CAPTION.match(text)
     if not match or (not explicit and _CAPTION_PROSE.match(text[match.end():].lstrip(" *_(:："))):
         return None
@@ -454,7 +490,10 @@ def _normalized_bbox(value: object) -> list[float] | None:
 
 def _image_ocr(block: dict) -> str:
     """只收录图中实际识别的文字。"""
-    return "\n".join(item for item in block.get("image_ocr") or [] if isinstance(item, str) and item.strip())
+    text = block.get("image_ocr")
+    if not isinstance(text, list):
+        return ""
+    return "\n".join(item for item in text if isinstance(item, str) and item.strip())
 
 
 def _attribution_fragments(document: SourceDocument, entry: dict) -> list[dict]:

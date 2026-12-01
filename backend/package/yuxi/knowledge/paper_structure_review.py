@@ -11,9 +11,10 @@ from itertools import chain
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, Notice
 from yuxi.knowledge.paper_grounding import audit_prose_value, source_value_spans
+from yuxi.knowledge.table_observations import table_rows
 
 _FIT_TARGETS = {"model_parameters", "fit_quality_summary"}
-_RESULT_TARGETS = {*_FIT_TARGETS, "observations", "conditions"}
+_RESULT_TARGETS = {*_FIT_TARGETS, "observations", "conditions", "result_details"}
 
 
 def paper_repair_targets(
@@ -26,45 +27,56 @@ def paper_repair_targets(
 
 def paper_validation_issues(
     record: dict, notices: list[Notice], sources: dict, audit_facts: list[dict], table_gaps: list[dict],
+    *, review_candidates: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """生成最终校验说明及带同一事实身份的可处理待办。"""
-    facts, diagnostics = _review_findings(record, notices, sources, audit_facts, table_gaps)
+    """将原文待办写入规范栏目，以同一编号关联缺失说明。"""
+    facts, diagnostics = _review_findings(record, notices, sources, audit_facts, table_gaps, review_candidates)
     valid_ids = {record["record_id"], *(item[key] for name, key in REGISTRIES.items() for item in record[name])}
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
+    missing = {item["missing_id"]: item for item in record["missing_information"]}
     issues, tasks = [], []
     for index, (identity, finding) in enumerate(chain(facts.items(), ((None, item) for item in diagnostics)), 1):
         refs, message = finding["evidence_ids"], finding["message"]
         run_id, candidate_id = finding.get("run_id"), finding.get("record_id")
         token = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:32] if identity else None
         issue_id = f"issue:review:{token}" if token else f"issue:filtered:{index}"
-        issues.append({
+        issue = {
             "issue_id": issue_id, "issue_type": finding["issue_type"], "severity": "warning", "message": message,
             "record_ids": [next((key for key in (candidate_id, run_id) if key in valid_ids), record["record_id"])],
             **({"evidence_ids": refs} if refs else {}),
-        })
+        }
+        issues.append(issue)
         if identity is None:
             continue
         field = finding["field"]
         run = runs.get(run_id, {})
-        preparation = field["target"] == "synthesis_routes"
-        raw = field.get("raw_text", "")
-        tasks.append({
-            "task_id": issue_id, "kind": "candidate" if finding["kind"] == "conflict" else "missing",
-            "fields": {
-                "kind": "preparation" if preparation else "measurement",
-                "sample": field.get("subject", ""),
-                "test": run.get("technique") or run.get("method") or run.get("run_type", ""),
-                "metric": field["name"],
-                "conditions": raw if preparation else "",
-                "result": "" if preparation else raw,
-                "evidence_ids": refs,
-            },
-            "reason": message, "detail": finding["issue_type"],
-        })
+        target = field["target"]
+        review_kind = "candidate" if finding["kind"] == "conflict" or field.get("raw_text") else "missing"
+        if target not in {"observations", "synthesis_routes"}:
+            review_kind = "source"
+        issue["review_kind"] = review_kind
+        issue["candidate"] = {
+            "target": target, "name": field["name"],
+            **({"sample": field["subject"]} if field.get("subject") else {}),
+            **({"test": method} if (method := run.get("technique") or run.get("method")) else {}),
+            **({"run_id": run_id} if run else {}),
+            **({"raw_text": field["raw_text"]} if "raw_text" in field else {}),
+            **{key: finding[key] for key in ("row", "column") if finding.get(key) is not None},
+        }
+        tasks.append(issue)
+        missing_ids = finding.get("missing_ids", [])
+        if review_kind == "missing" and not missing_ids:
+            record["missing_information"].append({
+                "missing_id": f"missing:review:{token}", "record_id": issue["record_ids"][0],
+                "fields": [f'{target}.{field["name"]}'], "reason": message, "status": "needs_review",
+                "evidence_ids": refs, "review_task_ids": [issue_id],
+            })
+        for missing_id in missing_ids:
+            missing[missing_id].setdefault("review_task_ids", []).append(issue_id)
     return issues, tasks
 
 
-def _review_findings(record, notices, sources, audit_facts, table_gaps):
+def _review_findings(record, notices, sources, audit_facts, table_gaps, review_candidates=None):
     """以数据格坐标或正文原文位置归并待办和证据。"""
     runs = {run["run_id"] for run in record["experiment_runs"]}
     source_spans = {}
@@ -178,37 +190,6 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps):
         )
         facts.setdefault(identity, finding)
 
-    run_by_record = {record_id: item.get("run_id") for collection, key in REGISTRIES.items()
-                     for item in record[collection] if (record_id := item.get(key))}
-    for missing in record["missing_information"]:
-        if missing["status"] != "needs_review" or not (refs := missing.get("evidence_ids")):
-            continue
-        record_id = missing["record_id"]
-        run_id = record_id if record_id in runs else run_by_record.get(record_id)
-        for name in missing["fields"]:
-            target = "observations"
-            lead, separator, label = name.partition(".")
-            if separator and lead in {*_RESULT_TARGETS, "parameter_definitions", "series_sets", "synthesis_routes"}:
-                target, name = lead, label
-            if not (metric := _metric_key(name)):
-                continue
-            field = {"target": target, "name": name}
-            if _published(field, run_id, refs, entries, None) or any(
-                existing.get("run_id") == run_id and existing["field"]["target"] == target
-                and _metric_key(existing["field"]["name"]) == metric
-                and set(refs).intersection(existing["evidence_ids"]) for existing in facts.values()
-            ):
-                continue
-            identity = ("missing", record_id, target, metric)
-            finding = {
-                "kind": "gap", "issue_type": "unresolved_reported_field", "run_id": run_id, "record_id": record_id,
-                "evidence_ids": refs, "field": field, "message": f'「{name}」仍需核对。{missing["reason"]}',
-            }
-            if any(metric in _metric_key(sources[ref]["quote"]) for ref in refs):
-                facts.setdefault(identity, finding)
-            else:
-                diagnostic({**finding, "kind": "diagnostic"})
-
     for gap in table_gaps:
         ref, row, column = gap["evidence_id"], gap.get("row"), gap.get("column")
         metric, raw = gap.get("metric", ""), gap.get("raw_value", "")
@@ -252,7 +233,96 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps):
             "field": {"target": "series_sets", "name": figure},
             "message": f"「{figure}」仍缺少可核实的图轴与原文对应关系。",
         }
+    for item in review_candidates or ():
+        _add_review_candidate(item, facts, sources)
+    _link_missing_fields(record, sources, entries, facts, diagnostic)
     return facts, list(diagnostics.values())
+
+
+def _add_review_candidate(item, facts, sources):
+    """保留已定位原值，并按实际原文范围及字段身份归并候选。"""
+    refs = list(dict.fromkeys(ref for ref in item["evidence_ids"] if ref in sources))
+    if not refs or not item["name"].strip():
+        return
+    target, name = item["target"], item["name"]
+    raw, subject, run_id = item.get("raw_text", ""), item.get("subject", ""), item.get("run_id")
+    row, column = item.get("row"), item.get("column")
+    primary_ref = refs[0]
+    table = row is not None and column is not None
+    found = []
+    if table:
+        cells = next((item["cells"] for item in table_rows(sources[primary_ref]["quote"]) if item["id"] == row), [])
+        if not raw or not 0 <= column < len(cells) or _raw_key(raw) != _raw_key(cells[column]):
+            return
+        identity = ("table", primary_ref, row, column)
+        if identity in facts:
+            found.append(facts[identity])
+    else:
+        if raw and not any(_literal_occurrences(raw, sources[ref]["quote"], value=True) for ref in refs):
+            return
+        if not raw and not any(_metric_key(name) in _metric_key(sources[ref]["quote"]) for ref in refs):
+            return
+        identity = ("candidate", target, _metric_key(name), _metric_key(subject), _raw_key(raw), run_id, tuple(refs))
+        for entry in facts.values():
+            field = entry["field"]
+            if (field["target"] == target and _metric_key(field["name"]) == _metric_key(name)
+                    and _metric_key(field.get("subject", "")) == _metric_key(subject)
+                    and _raw_key(field.get("raw_text", "")) == _raw_key(raw)
+                    and (not entry.get("run_id") or not run_id or entry["run_id"] == run_id)
+                    and set(refs).intersection(entry["evidence_ids"])):
+                found.append(entry)
+    if found:
+        for entry in found:
+            entry["evidence_ids"] = list(dict.fromkeys([*entry["evidence_ids"], *refs]))
+            if item["reason"] not in entry["message"]:
+                entry["message"] += f' {item["reason"]}'
+        return
+    facts[identity] = {
+        "kind": "conflict" if raw else "gap", "issue_type": "unresolved_paper_candidate", "message": item["reason"],
+        "run_id": run_id, "record_id": item.get("record_id"), "evidence_ids": refs,
+        "field": {"target": target, "name": name, **({"subject": subject} if subject else {}),
+                  **({"raw_text": raw} if raw else {})},
+        **({"row": row, "column": column} if table else {}),
+    }
+
+
+def _link_missing_fields(record, sources, entries, facts, diagnostic):
+    """缺失说明与校验疑点复用同一原文任务身份。"""
+    runs = {run["run_id"] for run in record["experiment_runs"]}
+    run_by_record = {item[key]: item.get("run_id") for collection, key in REGISTRIES.items()
+                     for item in record[collection]}
+    for missing in record["missing_information"]:
+        if missing["status"] != "needs_review" or not (refs := missing.get("evidence_ids")):
+            continue
+        record_id = missing["record_id"]
+        run_id = record_id if record_id in runs else run_by_record.get(record_id)
+        for name in missing["fields"]:
+            target = "observations"
+            lead, separator, label = name.partition(".")
+            if separator and lead in {*_RESULT_TARGETS, "parameter_definitions", "series_sets", "synthesis_routes"}:
+                target, name = lead, label
+            if not (metric := _metric_key(name)):
+                continue
+            field = {"target": target, "name": name}
+            matching = [
+                entry for entry in facts.values() if entry["field"]["target"] == target
+                and _metric_key(entry["field"]["name"]) == metric
+                and (not run_id or not entry.get("run_id") or run_id == entry["run_id"])
+                and set(refs).intersection(entry["evidence_ids"])
+            ]
+            if not matching and not _published(field, run_id, refs, entries, None):
+                finding = {
+                    "kind": "gap", "issue_type": "unresolved_reported_field", "run_id": run_id, "record_id": record_id,
+                    "evidence_ids": refs, "field": field, "message": f'「{name}」仍需核对。{missing["reason"]}',
+                }
+                if any(metric in _metric_key(sources[ref]["quote"]) for ref in refs):
+                    matching.append(facts.setdefault(("missing", record_id, target, metric), finding))
+                else:
+                    diagnostic({**finding, "kind": "diagnostic"})
+            for entry in matching:
+                ids = entry.setdefault("missing_ids", [])
+                if missing["missing_id"] not in ids:
+                    ids.append(missing["missing_id"])
 
 
 def _audit_location(item, source, sources, source_spans, subjects):
@@ -409,6 +479,11 @@ def _published_fields(record, sources, source_spans):
             refs = result["evidence_ids"]
             add("observations", refs, [metric, proof.get("metric"), basis, metric + basis],
                 run_id, subjects, raw, proof)
+            for name, detail in result.get("result_details", {}).items():
+                literal = detail["raw_text"]
+                selected = [ref for ref in refs if _metric_key(name) in _metric_key(sources[ref]["quote"])
+                            and _literal_occurrences(literal, sources[ref]["quote"], value=True)]
+                add("result_details", selected, [name], run_id, subjects, literal)
             if fit := result.get("fit_result"):
                 column, name = fit["target"], fit["name"]
                 reported = runs[run_id].get(column) or {}

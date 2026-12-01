@@ -72,8 +72,8 @@ def experiment_record_fields(kind: str, sample: dict | None, entry: dict) -> dic
     fields = [sample, metric, entry.get("method"), entry.get("result"), *(item["value"] for item in conditions)]
     ids = [evidence_id for field in fields if field for evidence_id in field.get("evidence_ids", [])]
     return {
-        **({"canonical_id": entry["canonical_id"]} if entry.get("canonical_id") else {}),
-        **({"table_cells": entry["table_cells"]} if entry.get("table_cells") else {}),
+        **{key: entry[key] for key in ("canonical_id", "canonical_sample_id", "canonical_result_slot", "table_cells")
+           if key in entry},
         "kind": kind,
         "sample": (sample or {}).get("raw_text", ""),
         "test": (entry.get("method") or {}).get("raw_text", ""),
@@ -105,13 +105,13 @@ def validate_experiment_review(
     if not fields.evidence_ids:
         raise ExperimentReviewValidationError("确认前须选择出处")
     selected = [quotes[ref] for ref in fields.evidence_ids]
-    if not _locates_literal(fields.sample, selected):
+    if not review_literal_is_present(fields.sample, selected):
         raise ExperimentReviewValidationError("所选出处中找不到填写的样品名")
-    if not _locates_literal(core, selected, result=fields.kind == "measurement"):
+    if not review_literal_is_present(core, selected, result=fields.kind == "measurement"):
         raise ExperimentReviewValidationError("所选出处中找不到填写的操作或结果，请保留原文字面写法")
 
 
-def _locates_literal(value: str, quotes: list[str], *, result: bool = False) -> bool:
+def review_literal_is_present(value: str, quotes: list[str], *, result: bool = False) -> bool:
     """忽略空白差异，并拦截局部数值和遗漏的常见比较限定词。"""
     pattern = r"\s+".join(re.escape(part) for part in value.split())
     if re.match(r"[A-Za-z0-9_]", value):

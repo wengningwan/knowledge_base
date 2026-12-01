@@ -29,6 +29,7 @@
             <header><h3>{{ activeTask.resolution ? outcomeLabels[activeTask.resolution.outcome] : kindLabels[activeTask.kind] }}</h3><span>{{ activeIndex + 1 }} / {{ queue.length }}</span></header>
             <p v-if="activeTask.resolution?.outcome === 'checked'" class="correction-outcome">核对状态和所选出处已保存，原文和实验数据保留原值。</p>
             <p class="correction-reason">{{ activeTask.reason }}</p>
+            <p v-if="showCandidateValue" class="save-hint">原文候选值 {{ activeTask.candidate.raw_text }}</p>
             <div v-if="showRecordFields" class="correction-fields">
               <label>样品<a-auto-complete v-model:value="fields.sample" :options="sampleOptions" :disabled="saving || !canManage" :filter-option="filterSample" placeholder="选择或填写样品名称" /></label>
               <label>指标或操作<a-input v-model:value="fields.metric" :maxlength="1000" :disabled="saving || !canManage" placeholder="待补充" /></label>
@@ -66,7 +67,7 @@
         <p v-else-if="!activeTask" class="source-empty">选择校对事项查看出处。</p>
         <article v-for="source in sourcePreviews" v-show="activeTask" :key="source.evidence_id" class="correction-quote">
           <strong>{{ source.page ? 'PDF 第 ' + source.page + ' 页' : '正文出处' }}</strong>
-          <MarkdownPreview :content="source.preview.content" :highlight-text="source.preview.table ? '' : fields.result" compact />
+          <MarkdownPreview :content="source.preview.content" :highlight-text="source.preview.table ? '' : source.preview.highlight" compact />
         </article>
       </section>
     </div>
@@ -113,9 +114,16 @@ const taskOptions = computed(() => queue.value.map((task, index) => ({
 })))
 const canRecord = computed(() => activeTask.value && (activeTask.value.kind !== 'source' || activeTask.value.record_id))
 const showRecordFields = computed(() => canRecord.value && (activeTask.value.kind !== 'missing' || recordingMissing.value))
+const showCandidateValue = computed(() => {
+  const raw = activeTask.value?.candidate?.raw_text
+  return raw && (!showRecordFields.value || ![fields.value.result, fields.value.conditions].includes(raw))
+})
 const selectedSources = computed(() => (props.snapshot.evidence || []).filter(source => fields.value.evidence_ids.includes(source.evidence_id)))
 const sourcePreviews = computed(() => selectedSources.value.map(source => ({
-  ...source, preview: experimentEvidencePreview(source.quote, fields.value, source.evidence_id)
+  ...source, preview: experimentEvidencePreview(source.quote, {
+    ...fields.value,
+    table_cells: activeTask.value?.table_cells
+  }, source.evidence_id)
 })))
 const readyToSave = computed(() => fields.value.sample?.trim() && fields.value.metric?.trim() &&
   (fields.value.kind === 'preparation' || fields.value.result?.trim()) && selectedSources.value.length)
@@ -140,7 +148,7 @@ watch(activeTask, task => {
 watch([fields, recordingMissing], rememberDraft, { deep: true })
 
 function taskFields(task) {
-  return { ...task.fields, metric: experimentLabel(task.fields.metric), evidence_ids: [...task.fields.evidence_ids] }
+  return { ...task.fields, evidence_ids: [...task.fields.evidence_ids] }
 }
 
 function restoreDrafts() {
@@ -213,7 +221,8 @@ async function submit(action, resolution) {
   try {
     const result = await props.saveReview({
       task_id: task.task_id, action, resolution,
-      fields: action === 'save' || resolution === 'checked' ? { ...fields.value, result: fields.value.kind === 'preparation' ? '' : fields.value.result } : null
+      fields: action === 'save' ? { ...fields.value, result: fields.value.kind === 'preparation' ? '' : fields.value.result }
+        : resolution === 'checked' ? { kind: fields.value.kind, evidence_ids: fields.value.evidence_ids } : null
     })
     if (!result) return
     drafts.delete(task.task_id)

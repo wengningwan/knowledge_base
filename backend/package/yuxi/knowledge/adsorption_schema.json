@@ -61,6 +61,17 @@
         "online_date": {"type": "string", "minLength": 1},
         "article_type": {"type": "string"},
         "keywords": {"type": "array", "items": {"type": "string"}},
+        "field_evidence": {
+          "type": "object",
+          "propertyNames": {"enum": [
+            "title", "authors", "journal", "volume", "year", "pages", "doi", "received_date", "revised_date",
+            "accepted_date", "online_date", "article_type", "keywords"
+          ]},
+          "additionalProperties": {
+            "type": "object", "properties": {"evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}},
+            "required": ["evidence_ids"], "additionalProperties": false
+          }
+        },
         "pdf_page_to_printed_page": {
           "type": "object",
           "propertyNames": {"pattern": "^[1-9][0-9]*$"},
@@ -76,7 +87,7 @@
         "evidence_id": {"$ref": "#/$defs/record_identifier"},
         "document_id": {"$ref": "#/$defs/record_identifier"},
         "provenance_scope": {"$ref": "#/$defs/provenance_scope"},
-        "pdf_page": {"type": "integer", "minimum": 1},
+        "pdf_page": {"type": ["integer", "null"], "minimum": 1},
         "printed_page": {"type": ["integer", "null"], "minimum": 1},
         "section": {"type": "string"},
         "location": {"type": "string"},
@@ -101,6 +112,7 @@
         "standard_or_grade": {"type": "string"},
         "supplier": {"type": "string"},
         "purity": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/paper_quantity"}]},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["entity_id", "reported_name", "evidence_ids"],
@@ -113,6 +125,7 @@
         "reported_family_name": {"type": "string"},
         "abbreviation": {"type": "string"},
         "material_class": {"type": "string"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["material_id", "reported_family_name", "evidence_ids"],
@@ -127,6 +140,7 @@
         "series_id": {"$ref": "#/$defs/record_identifier"},
         "factor_assignments": {"$ref": "#/$defs/reported_parameters"},
         "batch_number": {"type": ["string", "number", "null"]},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["sample_batch_id", "material_id", "reported_name", "factor_assignments", "evidence_ids"],
@@ -142,6 +156,7 @@
         "physical_form": {"type": ["string", "null"]},
         "parent_state_ids": {"$ref": "#/$defs/record_identifiers"},
         "preparation_route_id": {"$ref": "#/$defs/record_identifier"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["sample_state_id", "sample_batch_id", "reported_name", "evidence_ids"],
@@ -156,6 +171,7 @@
         "operations": {"type": "array", "items": {"$ref": "#/$defs/paper_operation"}},
         "yield": {"$ref": "#/$defs/paper_condition_value"},
         "replicate_count": {"type": "integer", "minimum": 1},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["route_id", "route_name", "target_sample_state_ids", "operations", "evidence_ids"],
@@ -176,6 +192,10 @@
         "simultaneous_processes": {"type": "boolean"},
         "reagent_uses": {"type": "array", "items": {"$ref": "#/$defs/paper_reagent_use"}},
         "conditions": {"$ref": "#/$defs/paper_operation_conditions"},
+        "review_status": {"$ref": "#/$defs/review_status"},
+        "sample_reported": {"type": "string"},
+        "method_reported": {"type": "string"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["operation_id", "sequence", "operation_type", "conditions", "evidence_ids"],
@@ -301,6 +321,7 @@
         "model_parameters_missing_reason": {"type": "string"},
         "fit_quality_summary": {"$ref": "#/$defs/paper_conditions"},
         "series_set_ids": {"$ref": "#/$defs/record_identifiers"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": [
@@ -391,6 +412,7 @@
         "x_axis_described_in_text_and_model": {"$ref": "#/$defs/paper_axis"},
         "axis_consistency_status": {"enum": ["consistent", "needs_review", "unknown"]},
         "observation_ids": {"$ref": "#/$defs/record_identifiers"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": [
@@ -472,14 +494,26 @@
         "data_origin": {"type": "string", "minLength": 1},
         "conditions": {"$ref": "#/$defs/paper_conditions"},
         "condition_context": {"type": "string"},
+        "temperature": {"$ref": "#/$defs/paper_observation_amount"},
+        "pressure": {"$ref": "#/$defs/paper_observation_amount"},
+        "loading": {"$ref": "#/$defs/paper_condition_value"},
+        "selectivity": {"$ref": "#/$defs/paper_condition_value"},
+        "loading_domain": {"$ref": "#/$defs/paper_observation_domain"},
         "value": {"$ref": "#/$defs/paper_quantity"},
         "sign_convention": {"type": "string"},
+        "review_status": {"$ref": "#/$defs/review_status"},
+        "sample_reported": {"type": "string"},
+        "method_reported": {"type": "string"},
+        "result_details": {"$ref": "#/$defs/paper_conditions"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": [
-        "observation_id", "observation_type", "run_id", "sample_state_id", "entity_id", "metric_id",
+        "observation_id", "observation_type", "sample_state_id", "entity_id", "metric_id",
         "conditions", "value", "evidence_ids"
       ],
+      "if": {"not": {"required": ["review_status"]}},
+      "then": {"required": ["run_id"]},
       "additionalProperties": false
     },
     "observations_reported_result": {
@@ -499,12 +533,24 @@
         "author_interpretation": {"type": "string"},
         "conditions": {"$ref": "#/$defs/paper_conditions"},
         "condition_context": {"type": "string"},
+        "temperature": {"$ref": "#/$defs/paper_observation_amount"},
+        "pressure": {"$ref": "#/$defs/paper_observation_amount"},
+        "loading": {"$ref": "#/$defs/paper_condition_value"},
+        "selectivity": {"$ref": "#/$defs/paper_condition_value"},
+        "loading_domain": {"$ref": "#/$defs/paper_observation_domain"},
+        "review_status": {"$ref": "#/$defs/review_status"},
+        "sample_reported": {"type": "string"},
+        "method_reported": {"type": "string"},
+        "result_details": {"$ref": "#/$defs/paper_conditions"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": [
-        "observation_id", "observation_type", "run_id", "sample_state_ids",
+        "observation_id", "observation_type", "sample_state_ids",
         "metric_id", "result", "conditions", "evidence_ids"
       ],
+      "if": {"not": {"required": ["review_status"]}},
+      "then": {"required": ["run_id"]},
       "additionalProperties": false
     },
     "observations_result_group": {
@@ -521,7 +567,19 @@
         "conditions": {"$ref": "#/$defs/paper_conditions"},
         "condition_context": {"type": "string"},
         "composition_basis": {"type": "string"},
-        "results": {"type": "array", "items": {"$ref": "#/$defs/paper_observation_member"}},
+        "temperature": {"$ref": "#/$defs/paper_observation_amount"},
+        "pressure": {"$ref": "#/$defs/paper_observation_amount"},
+        "loading": {"$ref": "#/$defs/paper_condition_value"},
+        "selectivity": {"$ref": "#/$defs/paper_condition_value"},
+        "loading_domain": {"$ref": "#/$defs/paper_observation_domain"},
+        "results": {
+          "oneOf": [
+            {"type": "array", "items": {"$ref": "#/$defs/paper_observation_member"}},
+            {"$ref": "#/$defs/customer_result_fields"}
+          ]
+        },
+        "result_details": {"$ref": "#/$defs/paper_conditions"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": [
@@ -541,10 +599,67 @@
         "reported_order": {"type": "string"},
         "author_interpretation": {"type": "string"},
         "reported_assignment": {"type": "string"},
+        "peak_name": {"type": "string", "minLength": 1},
+        "position": {"$ref": "#/$defs/paper_condition_value"},
+        "binding_energy_eV": {"type": "number"},
+        "uncertainty_eV": {"type": "number", "minimum": 0},
+        "assignment": {"type": "string", "minLength": 1},
+        "isotherm_shape_class_reported": {"type": "string", "minLength": 1},
+        "hysteresis_class_reported": {"type": "string", "minLength": 1},
+        "hysteresis_size_qualifier": {"type": "string", "minLength": 1},
+        "pore_structure_interpretation": {
+          "oneOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1}
+          ]
+        },
+        "signed_value_from_figure": {"$ref": "#/$defs/paper_quantity"},
+        "magnitude_reported_in_prose": {"$ref": "#/$defs/paper_observation_amount"},
+        "interaction_distance_from_figure": {"$ref": "#/$defs/paper_observation_amount"},
+        "review_status": {"$ref": "#/$defs/review_status"},
+        "result_details": {"$ref": "#/$defs/paper_conditions"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["metric_id", "evidence_ids"],
       "anyOf": [{"required": ["value"]}, {"required": ["result"]}],
+      "additionalProperties": false
+    },
+    "paper_observation_amount": {
+      "type": "object",
+      "properties": {
+        "value": {"type": "number"},
+        "unit": {"type": ["string", "null"]},
+        "pressure_type": {"type": "string"},
+        "unit_status": {"type": "string"}
+      },
+      "required": ["value", "unit"],
+      "additionalProperties": false
+    },
+    "customer_result_fields": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "C_percent": {"type": "number"},
+        "O_percent": {"type": "number"},
+        "N_percent": {"type": "number"},
+        "O_over_C_percent": {"type": "number"},
+        "N_over_C_percent": {"type": "number"},
+        "isotherm_shape_class_reported": {"type": "string"},
+        "hysteresis_class_reported": {"type": "string"},
+        "hysteresis_size_qualifier": {"type": "string"},
+        "pore_structure_interpretation": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    },
+    "paper_observation_domain": {
+      "type": "object",
+      "properties": {
+        "minimum": {"type": "number"},
+        "maximum": {"type": "number"},
+        "unit": {"type": ["string", "null"]}
+      },
+      "required": ["minimum", "maximum", "unit"],
       "additionalProperties": false
     },
     "paper_species_pair": {
@@ -569,6 +684,7 @@
         "reported_background_values": {"$ref": "#/$defs/paper_conditions"},
         "normalization_note": {"type": "string"},
         "supported_by_observation_ids": {"$ref": "#/$defs/record_identifiers"},
+        "field_evidence": {"$ref": "#/$defs/field_evidence"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["claim_id", "claim_type", "claim", "supported_by_observation_ids", "evidence_ids"],
@@ -582,6 +698,8 @@
         "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1},
         "reason": {"type": "string"},
         "status": {"enum": ["not_reported", "unavailable", "needs_review"]},
+        "review_task_ids": {"$ref": "#/$defs/record_identifiers"},
+        "review_resolutions": {"type": "array", "items": {"$ref": "#/$defs/review_resolution"}},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["missing_id", "record_id", "fields", "reason", "status"],
@@ -597,6 +715,9 @@
         "issue_type": {"type": "string"},
         "record_ids": {"$ref": "#/$defs/record_identifiers", "minItems": 1},
         "message": {"type": "string"},
+        "review_kind": {"enum": ["candidate", "missing", "source"]},
+        "candidate": {"$ref": "#/$defs/review_candidate"},
+        "review_resolution": {"$ref": "#/$defs/review_resolution"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"}
       },
       "required": ["issue_id", "severity", "issue_type", "record_ids", "message"],
@@ -638,6 +759,55 @@
       "uniqueItems": true
     },
     "evidence_identifiers": {"$ref": "#/$defs/record_identifiers", "minItems": 1},
+    "field_evidence": {
+      "type": "object",
+      "propertyNames": {"type": "string", "pattern": "^(?:/(?:[^~/]|~[01])*)+$"},
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"},
+          "source_type": {"const": "figure_analysis"},
+          "table_cells": {
+            "type": "object",
+            "propertyNames": {"$ref": "#/$defs/record_identifier"},
+            "additionalProperties": {
+              "type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2
+            }
+          }
+        },
+        "required": ["evidence_ids"],
+        "additionalProperties": false
+      }
+    },
+    "review_status": {"enum": ["edited", "confirmed"]},
+    "review_resolution": {
+      "type": "object",
+      "properties": {
+        "task_id": {"$ref": "#/$defs/record_identifier"},
+        "outcome": {"type": "string", "minLength": 1},
+        "reviewed_record_id": {"$ref": "#/$defs/record_identifier"},
+        "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"},
+        "updated_at": {"type": "string", "format": "date-time"}
+      },
+      "required": ["task_id", "outcome"],
+      "additionalProperties": false
+    },
+    "review_candidate": {
+      "type": "object",
+      "properties": {
+        "target": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "sample": {"type": "string"},
+        "test": {"type": "string"},
+        "raw_text": {"type": "string"},
+        "run_id": {"$ref": "#/$defs/record_identifier"},
+        "conditions": {"$ref": "#/$defs/paper_conditions"},
+        "row": {"type": "integer", "minimum": 0},
+        "column": {"type": "integer", "minimum": 0}
+      },
+      "required": ["target", "name"],
+      "additionalProperties": false
+    },
     "provenance_scope": {"enum": ["this_work", "cited_work", "mixed", "unknown"]},
     "reported_parameter": {
       "type": "object",

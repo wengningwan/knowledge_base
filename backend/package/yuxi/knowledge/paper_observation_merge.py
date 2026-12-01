@@ -7,7 +7,9 @@ import re
 import unicodedata
 from collections import defaultdict
 
+from yuxi.knowledge.adsorption_contract import output_schema
 from yuxi.knowledge.adsorption_review import Measurement
+from yuxi.knowledge.paper_grounding import source_value_spans
 from yuxi.knowledge.structure_tables import CellPosition
 
 _ESTIMATE = re.compile(r"推算|估算|估计|可求出|\bestimat(?:e|ed|ion)\b|\bderived\b", re.I)
@@ -23,6 +25,7 @@ type TableScope = tuple[str | None, str | None, dict, str]
 def discard_wrong_table_scopes(
     record: dict, measurements: dict[str, list[Measurement]],
     resolved_cells: dict[tuple[str, str, CellPosition], TableScope | None],
+    notices: list,
 ) -> None:
     """让逐行投影拥有映射位置，保留一致的拟合用途和独立文字结果。"""
     compiled = {}
@@ -32,7 +35,7 @@ def discard_wrong_table_scopes(
                 for ref, position in proof[0][2].items():
                     compiled[item["run_id"], ref, position] = (item["observation_id"], member)
 
-    fit_roles, aliases = defaultdict(list), {}
+    fit_roles, details, aliases = defaultdict(list), defaultdict(list), {}
     kept = []
     for item in record["observations"]:
         observation_id = item["observation_id"]
@@ -61,6 +64,7 @@ def discard_wrong_table_scopes(
                 ):
                     continue
                 destinations.append(destination)
+                details[position].append((item, member))
                 if "fit_result" in member:
                     fit_roles[position].append((member["fit_result"], member["source_cell"]))
             if len(proof) == 2:
@@ -85,8 +89,44 @@ def discard_wrong_table_scopes(
         if all(role == roles[0] for role in roles):
             _, primary = compiled[position]
             primary["fit_result"], primary["source_cell"] = roles[0]
+    for position, candidates in details.items():
+        _, primary = compiled[position]
+        _carry_cell_details(primary, candidates, notices)
     record["observations"] = kept
     _redirect_observation_refs(record, lambda ref: aliases.get(ref, [ref]))
+
+
+def _carry_cell_details(primary, candidates, notices):
+    """保留同格同义候选中的实际明细，分歧交给原文复核。"""
+    allowed = output_schema()["$defs"]["paper_observation_member"]["properties"].keys() - {
+        "metric_id", "entity_id", "value", "result", "evidence_ids", "field_evidence", "result_details",
+    }
+    extras, attributes = defaultdict(list), defaultdict(list)
+    for observation, member in candidates:
+        refs = member["evidence_ids"]
+        primary["evidence_ids"] = list(dict.fromkeys([*primary["evidence_ids"], *refs]))
+        if hints := member.get("field_sources"):
+            primary.setdefault("field_sources", []).extend(hints)
+        for key in sorted(allowed & member.keys()):
+            extras[key].append((member[key], observation, refs))
+        for key, value in {**observation.get("result_details", {}), **member.get("result_details", {})}.items():
+            attributes[key].append((value, observation, refs))
+    for values, nested in ((extras, False), (attributes, True)):
+        for key, proposals in values.items():
+            initial = proposals[0][0]
+            if all(value == initial for value, _, _ in proposals):
+                group = primary.setdefault("result_details", {}) if nested else primary
+                group[key] = initial
+                continue
+            for value, observation, refs in proposals:
+                raw = value.get("raw_text") if isinstance(value, dict) else str(value)
+                if not raw:
+                    continue
+                notices.append(("unverified_result_detail", f"同一原格的结果明细 {key} 有互相冲突的值。", {
+                    "collection": "observations", "record": {**observation, "evidence_ids": refs, "result_details": {
+                        key: {"raw_text": raw, "value": raw, "unit": None},
+                    }},
+                }))
 
 
 def deduplicate_paper_observations(record: dict, measurements: dict[str, list[Measurement]], sources: dict) -> None:
@@ -132,12 +172,13 @@ def _redirect_observation_refs(record, aliases):
 def _merge_anchored_prose(observations, measurements, sources):
     """合并相同归属和条件下被重复引用的已核对原文陈述。"""
     groups = defaultdict(list)
-    grounded = {}
+    grounded, locations = {}, {}
     for ref, observation in observations.items():
         members = grounded[ref] = grounded_observation_members(observation, measurements[ref])
         conditions = _conditions_key(observation["conditions"])
         scope = [observation.get(name) for name in (
             "run_id", "sample_state_id", "ordered_species_pair", "composition_basis", "series_set_id",
+            "temperature", "pressure", "loading", "selectivity", "loading_domain",
         )]
         scope.append(sorted(observation.get("sample_state_ids", [])))
         for index, (member, proof) in enumerate(members):
@@ -158,14 +199,27 @@ def _merge_anchored_prose(observations, measurements, sources):
                 continue
             value = {field: item for field, item in member["value"].items() if field != "raw_text"}
             subject = _parameter_name(anchor.get("subject", ""))
-            # 原出处不同的记录仍须有一致的具名对象或同一句原报告。
-            statement = None if subject else (sentences[0], sentences[0].index(quote) + within_quote)
+            ref_id = anchor["evidence_id"]
+            if ref_id not in locations:
+                locations[ref_id] = {
+                    span["value_span_id"]: evidence["start_char"] + span["start"]
+                    for span in source_value_spans(evidence)
+                }
+            statement = locations[ref_id].get(anchor.get("value_span_id"))
+            if statement is None:
+                statement = (ref_id, sentences[0], sentences[0].index(quote) + within_quote)
             origin = observation.get("data_origin", "")
             key = json.dumps((
                 scope, conditions, member.get("entity_id") or observation.get("entity_id"),
                 member.get("sign_convention"), _compact(observation.get("condition_context", "")),
                 tuple(bool(pattern.search(origin)) for pattern in (_ESTIMATE, _MEASURED, _FIT, _CITED)),
                 evidence.get("attribution"), subject, metric, statement, value,
+                {name: content for name, content in member.items() if name not in {
+                    "observation_id", "observation_type", "run_id", "series_set_id", "sample_state_id", "sample_state_ids",
+                    "entity_id", "ordered_species_pair", "data_origin", "metric_id", "conditions", "condition_context",
+                    "sign_convention", "value", "evidence_ids", "source_text", "source_cell", "fit_result", "field_sources",
+                }},
+                observation.get("result_details"),
             ), ensure_ascii=False, sort_keys=True)
             groups[key].append((ref, index))
 
@@ -181,6 +235,9 @@ def _merge_anchored_prose(observations, measurements, sources):
         primary, proof = members[keeper]
         refs = list(dict.fromkeys(source for _, checks in members.values() for source in checks[0][3]))
         primary["evidence_ids"] = refs
+        hints = [hint for member, _ in members.values() for hint in member.get("field_sources", ())]
+        if hints:
+            primary["field_sources"] = hints
         proof[0] = (proof[0][0], proof[0][1], {}, refs)
         measurements[keeper[0]] = [check for _, proofs in grounded[keeper[0]] for check in proofs]
         parent = observations[keeper[0]]
@@ -203,13 +260,16 @@ def _merge_prose_estimates(record, observations, measurements, sources):
     author_estimates = set()
     for ref, observation in observations.items():
         if not (observation["run_id"] in runs or _ESTIMATE.search(observation.get("data_origin", ""))) or any(
-            name in observation for name in ("series_set_id", "ordered_species_pair", "composition_basis")
+            name in observation for name in (
+                "series_set_id", "ordered_species_pair", "composition_basis", "result_details",
+                "temperature", "pressure", "loading", "selectivity", "loading_domain",
+            )
         ):
             continue
         members = grounded[ref] = grounded_observation_members(observation, measurements[ref])
         for index, (member, proof) in enumerate(members):
             value = member.get("value", {})
-            excluded = {"result", "reported_order", "reported_assignment", "author_interpretation", "fit_result"}
+            excluded = {"result", "reported_order", "reported_assignment", "author_interpretation", "fit_result", "result_details"}
             if value.get("kind") != "scalar" or proof[0][2] or excluded.intersection(member):
                 continue
             position = (ref, index)

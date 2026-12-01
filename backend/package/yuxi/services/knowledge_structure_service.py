@@ -6,7 +6,14 @@ import asyncio
 import time
 import uuid
 
-from yuxi.knowledge.adsorption_contract import READABLE_STRUCTURE_VERSIONS, STRUCTURE_PROMPT_VERSION, STRUCTURE_VERSION
+from yuxi.knowledge.adsorption_contract import (
+    READABLE_STRUCTURE_VERSIONS,
+    STRUCTURE_PROMPT_VERSION,
+    STRUCTURE_VERSION,
+    output_schema,
+    validate_references,
+    validate_shape,
+)
 from yuxi.knowledge.chunking.source import source_sha256
 from yuxi.knowledge.experiment_corrections import experiment_correction_tasks
 from yuxi.knowledge.experiment_review import (
@@ -15,7 +22,10 @@ from yuxi.knowledge.experiment_review import (
     experiment_review_records,
     validate_experiment_review,
 )
+from yuxi.knowledge.paper_field_evidence import locate_reviewed_table_value
+from yuxi.knowledge.paper_review_export import customer_paper, reviewed_paper
 from yuxi.permissions import ResourcePermission
+from yuxi.repositories.knowledge_chunk_repository import KnowledgeChunkRepository
 from yuxi.repositories.knowledge_file_repository import KnowledgeFileRepository
 from yuxi.repositories.knowledge_structure_repository import (
     KnowledgeStructureRepository,
@@ -85,7 +95,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                 }
             coverage = dict(revision.coverage or {})
             result = {
-                "status": revision.status, "revision_id": revision.revision_id,
+                "status": revision.status, "revision_id": revision.revision_id, "schema_version": revision.schema_version,
                 "task_id": revision.task_id, "source_sha256": revision.source_sha256,
                 "model_spec": revision.model_spec,
                 "coverage": {
@@ -120,7 +130,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                     count = sum(not item["resolution"] for item in result["review"]["tasks"])
                     if count:
                         result["message"] = f"已保留可用数据，还有 {count} 项待人工校对。"
-                    elif coverage.get("review_source") in {"two_rounds", "source_grounded"}:
+                    elif coverage.get("review_source") in {"two_rounds", "source_grounded", "canonical"}:
                         result["message"] = "已保留可用数据。未核实项可在下载 JSON 的校验说明中查看。"
                     else:
                         result["message"] = "已保留可用数据。提取异常可在人工校对页的技术说明中查看。"
@@ -142,8 +152,8 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
             return result
 
 
-async def read_experiment_json(kb_id, file_id, *, uid, revision_id):
-    """只下载与当前冻结正文一致、已完成发布的规范 JSON。"""
+async def read_experiment_json(kb_id, file_id, *, uid, revision_id, reviewed=True):
+    """在当前正文版本内读取机器底稿或带审核回执的正式导出。"""
     repo = KnowledgeStructureRepository()
     async with KnowledgeFileRepository().lock_file_operation(kb_id, file_id):
         async with pg_manager.get_async_session_context() as session:
@@ -161,9 +171,19 @@ async def read_experiment_json(kb_id, file_id, *, uid, revision_id):
             markdown = await _read_structure_markdown(revision.markdown_file, kb_id=kb_id, file_id=file_id)
             if source_sha256(markdown) != revision.source_sha256:
                 raise StructureConflictError("正文内容已变化，请重新入库")
-            canonical = (revision.coverage or {}).get("canonical")
+            coverage = revision.coverage or {}
+            canonical = coverage.get("canonical")
             if not isinstance(canonical, dict):
                 raise StructureNotFoundError("当前文档还没有可下载的规范 JSON")
+            if not reviewed:
+                return canonical
+            if coverage.get("manual_review"):
+                cards, evidence = await repo.read_result(session, revision)
+                canonical = reviewed_paper(coverage, cards, evidence)
+            if coverage.get("review_source") == "canonical":
+                canonical = customer_paper(canonical)
+                validate_shape(canonical, output_schema())
+                validate_references(canonical)
             return canonical
 
 
@@ -245,7 +265,8 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                 validate_experiment_review(
                     change.fields, evidence, confirm=change.action == "confirm", edit=editing,
                 )
-                if task is not None and not change.fields.evidence_ids:
+                requires_evidence = task is not None or editing and coverage.get("review_source") == "canonical"
+                if requires_evidence and not change.fields.evidence_ids:
                     raise ExperimentReviewValidationError("请为校对结果选择原文出处")
                 if task is not None and task["kind"] == "source" and record_id is None:
                     raise ExperimentReviewValidationError("原文疑点请记录核对结论；已有数据可在样品结果中直接修改")
@@ -257,8 +278,27 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                 fragment_id = fragment_id or records.get(record_id, {}).get("fragment_id")
                 if fragment_id is not None:
                     record["fragment_id"] = fragment_id
-                if records.get(record_id, {}).get("canonical_id"):
-                    record["canonical_id"] = records[record_id]["canonical_id"]
+                previous = records.get(record_id, {})
+                for key in ("canonical_id", "canonical_sample_id", "canonical_result_slot"):
+                    if key in previous:
+                        record[key] = previous[key]
+                baseline = previous or (task["fields"] if task else {})
+                if all(record[field] == baseline.get(field) for field in ("kind", "sample", "metric", "result")):
+                    cells = (previous or task or {}).get("table_cells", {})
+                    if retained := {ref: position for ref, position in cells.items() if ref in record["evidence_ids"]}:
+                        record["table_cells"] = retained
+                if record["kind"] == "measurement" and "table_cells" not in record and record["result"]:
+                    known_rows = (previous or task or {}).get("table_cells", {})
+                    positions = {}
+                    for source in evidence:
+                        ref = source["evidence_id"]
+                        if ref not in record["evidence_ids"] or source.get("origin") != "table":
+                            continue
+                        row = known_rows[ref][0] if ref in known_rows and record["sample"] == baseline.get("sample") else None
+                        if position := locate_reviewed_table_value(source["quote"], record["metric"], record["result"], row):
+                            positions[ref] = position
+                    if positions:
+                        record["table_cells"] = positions
             version = change.version + 1
             items = dict(review.get("items", {}))
             if record is not None:
@@ -273,8 +313,13 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                     "operator_id": uid, "updated_at": utc_now().isoformat(),
                 }
             review = {"version": version, "items": items, "resolutions": resolutions}
+            reviewed_coverage = {**coverage, "manual_review": review}
+            if coverage.get("review_source") == "canonical":
+                published = reviewed_paper(reviewed_coverage, cards, evidence)
+                validate_shape(published, output_schema())
+                validate_references(published)
             await repo.save_review(session, revision, review)
-            tasks = experiment_correction_tasks({**coverage, "manual_review": review}, evidence, records)
+            tasks = experiment_correction_tasks(reviewed_coverage, evidence, records)
     return {"version": version, "record": record, "tasks": tasks}
 
 
@@ -311,36 +356,42 @@ async def retry_experiment_cards(kb_id, file_id, *, uid, revision_id, expected_s
 
 async def run_knowledge_structure(context):
     """从冻结正文分批抽取，只有有效 lease 可以保存草稿。"""
-    from yuxi.knowledge.runtime import knowledge_base
     from yuxi.knowledge.structure import extract_paper_record
 
     repo = KnowledgeStructureRepository()
+    file_repo = KnowledgeFileRepository()
     control = StructureTaskControl(context)
     await control.check_cancelled()
-    async with pg_manager.get_async_session_context() as session:
-        revision, _file = await repo.require_input(
-            session, task_id=context.task_id, uid=context.payload["operator_id"],
+    await control.set_progress(5, "读取冻结 Markdown 和同版分块位置")
+    async with file_repo.lock_file_operation(control.kb_id, control.file_id, control):
+        async with pg_manager.get_async_session_context() as session:
+            revision, file = await repo.require_input(
+                session, task_id=context.task_id, uid=context.payload["operator_id"],
+            )
+        if not revision.model_spec:
+            raise ValueError("请在知识库详情 → 配置 → 基础信息中选择入库模型并保存，再重试实验卡片任务")
+        markdown = await _read_structure_markdown(
+            revision.markdown_file, kb_id=revision.kb_id, file_id=revision.file_id,
         )
-    if not revision.model_spec:
-        raise ValueError("请在知识库详情 → 配置 → 基础信息中选择入库模型并保存，再重试实验卡片任务")
-    await control.set_progress(5, "读取冻结正文和 PDF 证据")
-    markdown = await _read_structure_markdown(
-        revision.markdown_file, kb_id=revision.kb_id, file_id=revision.file_id,
-    )
-    if source_sha256(markdown) != revision.source_sha256:
-        raise ValueError("冻结正文指纹不匹配，停止实验抽取")
-    parse_assets = await _read_structure_assets(revision)
-    original = await knowledge_base.get_file_download(revision.kb_id, revision.file_id)
-    if b"%PDF-" not in original["content"][:1024]:
-        raise ValueError("论文结构化需要 PDF 原件")
+        if source_sha256(markdown) != revision.source_sha256:
+            raise ValueError("冻结正文指纹不匹配，停止实验抽取")
+        parse_assets = await _read_structure_assets(revision, file.parse_assets_file)
+        chunks = []
+        for chunk in await KnowledgeChunkRepository().list_by_file_id(revision.file_id):
+            source = chunk.source_metadata
+            if (
+                chunk.kb_id == revision.kb_id and chunk.file_id == revision.file_id and isinstance(source, dict)
+                and source.get("chunk_preset_id") == "paper" and source.get("source_sha256") == revision.source_sha256
+            ):
+                chunks.append({"chunk_index": chunk.chunk_index, "source_spans": source.get("source_spans")})
     await control.check_cancelled()
     result = await extract_paper_record(
-        markdown, pdf_content=original["content"], file_id=revision.file_id,
-        model_spec=revision.model_spec, parse_assets=parse_assets, control=control,
+        markdown, file_id=revision.file_id, model_spec=revision.model_spec,
+        parse_assets=parse_assets, chunks=chunks, control=control,
     )
     await control.check_cancelled()
     # 使用现有文件操作锁与 Task lease 事务，排除正文发布与迟到写入。
-    async with KnowledgeFileRepository().lock_file_operation(revision.kb_id, revision.file_id, control):
+    async with file_repo.lock_file_operation(revision.kb_id, revision.file_id, control):
         async def save(session, task):
             """取消标志与证据写入在同一 owning transaction 裁决。"""
             if task.cancel_requested:
@@ -450,7 +501,7 @@ async def _read_structure_markdown(pointer, *, kb_id, file_id):
     return (await client.adownload_file(bucket, name)).decode("utf-8")
 
 
-async def _read_structure_assets(revision):
+async def _read_structure_assets(revision, current_assets_file):
     """附属数据必须属于冻结正文的同次解析版本。"""
     import json
 
@@ -460,20 +511,38 @@ async def _read_structure_assets(revision):
     if not revision.parse_assets_file:
         return None
     client = get_minio_client()
-    bucket, name = parse_minio_url(revision.parse_assets_file)
     markdown_bucket, markdown_name = parse_minio_url(revision.markdown_file)
+    attempt_id = markdown_name.rsplit("/", 2)[-2]
+
+    async def read(pointer):
+        """只读取当前解析版本目录中的附属对象。"""
+        bucket, name = parse_minio_url(pointer)
+        if (
+            bucket != markdown_bucket or bucket != client.KB_BUCKETS["parsed"]
+            or name.rsplit("/", 1)[0] != markdown_name.rsplit("/", 1)[0]
+            or not name.endswith(".json") or "\\" in name or ".." in name.split("/")
+        ):
+            raise ValueError("实验输入的正文与附属数据版本不一致")
+        result = json.loads((await client.adownload_file(bucket, name)).decode("utf-8"))
+        if not isinstance(result, dict) or result.get("schema_version") != 1 or any(
+            result.get(key) != value for key, value in (
+                ("kb_id", revision.kb_id), ("file_id", revision.file_id), ("attempt_id", attempt_id),
+            )
+        ):
+            raise ValueError("实验输入附属数据归属不匹配")
+        return result
+
+    frozen = await read(revision.parse_assets_file)
+    stage = frozen.get("metadata", {}).get("figure_analysis", {})
     if (
-        bucket != markdown_bucket or bucket != client.KB_BUCKETS["parsed"]
-        or name.rsplit("/", 1)[0] != markdown_name.rsplit("/", 1)[0]
-        or not name.endswith(".json") or "\\" in name or ".." in name.split("/")
+        current_assets_file and current_assets_file != revision.parse_assets_file and stage.get("task_id")
+        and stage.get("status") in {"pending", "running"}
     ):
-        raise ValueError("实验输入的正文与附属数据版本不一致")
-    result = json.loads((await client.adownload_file(bucket, name)).decode("utf-8"))
-    if not isinstance(result, dict) or result.get("schema_version") != 1 or any(
-        result.get(key) != value for key, value in (
-            ("kb_id", revision.kb_id), ("file_id", revision.file_id),
-            ("attempt_id", markdown_name.rsplit("/", 2)[-2]),
-        )
-    ):
-        raise ValueError("实验输入附属数据归属不匹配")
-    return result
+        current = await read(current_assets_file)
+        published = current.get("metadata", {}).get("figure_analysis", {})
+        if (
+            published.get("task_id") == stage["task_id"] and published.get("analysis_revision")
+            and published.get("status") in {"completed", "incomplete"}
+        ):
+            return {**frozen, "figures": current["figures"]}
+    return frozen

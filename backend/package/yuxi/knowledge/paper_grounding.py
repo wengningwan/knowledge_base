@@ -7,6 +7,7 @@ import math
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -26,7 +27,6 @@ _ESTIMATE = re.compile(r"推算|估算|估计|可求出|\bestimat(?:e|ed|ion)\b|
 _DIRECT_MEASUREMENT = re.compile(r"实测|测得|实地测量|\bmeasured\b", re.I)
 _STANDARD_LIMIT = re.compile(r"标准限值|法规限值|\b(?:regulatory|permissible|standard) limit\b", re.I)
 _TABLE_CAPTION = re.compile(r"^(?:表\s*|Table\s+)\d+", re.I)
-_CALLOUT = re.compile(r"[=:：]|为|达到|\b(?:is|was|reached)\b", re.I)
 _RESPECTIVE = re.compile(r"分别|\brespectively\b", re.I)
 _PROSE_QUANTITY_LINK = re.compile(
     r"\s*(?:分别\s*)?(?:(?:高达|达到|为|降至|增至|升至|低至|达|等于|得|=|:|"
@@ -104,6 +104,24 @@ def audit_prose_value(
     return checked.get("value")
 
 
+def reported_field_quantity_matches(value: dict, statement: str, *, headings: Iterable[str] = (), name: str = "") -> bool:
+    """确认报告数量与声明一致，并从同一陈述或同列标题核对单位。"""
+    raw = value["raw_text"]
+    unit = value.get("unit_raw", value.get("unit"))
+    if value.get("kind") in {"scalar", "range"}:
+        expected = _quantity_numbers(value)
+    elif isinstance(number := value.get("value"), (int, float)):
+        expected = (Decimal(str(number)),)
+    else:
+        return not unit or _unit_key(unit) in _unit_key(statement)
+    if not expected or expected != (_numeric_cell(raw)[0] or _numbers(raw)):
+        return False
+    if headings:
+        units = [label for heading in headings for label in _heading_units(heading, name, unit)]
+        return _table_value_matches(value, statement, units)
+    return not unit or _number_unit_present(expected, unit, statement)
+
+
 def ground_paper_results(
     record: dict, sources: dict, subjects_by_run: dict[str, set[str]] | None = None,
 ) -> tuple[dict[str, list[Measurement]], list[Notice]]:
@@ -176,9 +194,7 @@ def ground_paper_results(
             if checked and fit and _fit_series_conflicts(result, observation, run, series_by_id, subjects):
                 checked, reason = [], "正文拟合主体与所关联曲线的目标不一致。"
             if not checked:
-                rejected = {key: value for key, value in result.items() if key not in {"source_text", "fit_result"}}
-                if anchor and "value" not in rejected:
-                    rejected["result"] = anchor["quote"]
+                rejected = {key: value for key, value in result.items() if key != "fit_result"}
                 candidate = {**observation, "results": [rejected]} if grouped else rejected
                 notices.append((
                     "unverified_observation",
@@ -187,7 +203,9 @@ def ground_paper_results(
                 ))
                 continue
             member = {key: value for key, value in result.items() if key != "source_cell" or "fit_result" in result}
-            member["evidence_ids"] = list(dict.fromkeys(ref for _, _, _, refs in checked for ref in refs))
+            field_refs = [hint["evidence_id"] for hint in member.get("field_sources", [])
+                          if hint["evidence_id"] in result["evidence_ids"]]
+            member["evidence_ids"] = list(dict.fromkeys([*(ref for _, _, _, refs in checked for ref in refs), *field_refs]))
             _, raw, cells, _ = checked[0]
             if cells and "value" in member:
                 member["value"] = {**member["value"], "raw_text": raw}
@@ -681,8 +699,6 @@ def _prose_references(raw, metric, expected, unit, observation, run, samples, re
         for sentence, origin in _literal_sources(source):
             if metric and _name(metric).replace("的", "") not in _name(sentence).replace("的", ""):
                 continue
-            if origin == "callout" and (not metric or not _unit_key(unit)):
-                continue
             if origin == "formula" and expected:
                 expression = _number_text(sentence).removeprefix(r"\[").removesuffix(r"\]").strip("$ ")
                 name, equals, right = expression.partition("=")
@@ -710,8 +726,6 @@ def _prose_references(raw, metric, expected, unit, observation, run, samples, re
                     expected, unit, sentence[start:], before=end - start,
                 ):
                     continue
-                if origin == "callout" and not _printed_callout(metric, expected, prefix + sentence[start:end]):
-                    continue
                 if claimed_measurement and _ESTIMATE.search(prefix + sentence[start:end]):
                     continue
                 proved.append(ref)
@@ -733,28 +747,13 @@ def _prose_sample_names(observation, run, samples) -> tuple[set[str], set[str]]:
 
 
 def _literal_sources(source: dict):
-    """从同一来源保留正文或明确印在图中的标注。"""
+    """只从 Markdown 字面提取可校对的正文、公式和题注。"""
     origin = source["origin"]
     quote = source["quote"].lstrip()
     if (origin in {"text", "formula"} or (origin == "figure" and not quote.startswith(("![", "<img")))
             or (origin == "table" and _TABLE_CAPTION.match(quote))):
         for sentence in re.split(r"[。！？\n]+|(?<=[.!?])\s+(?=[A-Z])", _visible(quote)):
             yield sentence, origin
-    if origin == "figure" and (figure_text := source.get("figure_text")):
-        for line in _visible(figure_text).splitlines():
-            yield line, "callout"
-
-
-def _printed_callout(metric, expected, statement) -> bool:
-    """只使用图内直接把量名和报告值连在一起的标注。"""
-    markers = list(_CALLOUT.finditer(statement))
-    if not markers:
-        return False
-    last = markers[-1]
-    start = markers[-2].end() if len(markers) > 1 else 0
-    label = statement[start:last.start()]
-    values, _ = _numeric_cell(statement[last.end():])
-    return _name(metric) in _name(label) and values == expected
 
 
 def _ground_curve_points(series_sets, rows_by_run, sources, tables, notices) -> None:

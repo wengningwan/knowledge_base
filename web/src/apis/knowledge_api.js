@@ -244,9 +244,9 @@ export const documentApi = {
     return apiGet(`/api/knowledge/databases/${kbId}/documents/${docId}/experiment-cards`)
   },
 
-  /** 读取指定草稿版本的规范机器 JSON。 */
-  getExperimentJson: async (kbId, docId, revisionId) => {
-    const query = buildQuery({ revision_id: revisionId })
+  /** 读取指定草稿的正式导出，工作台也可读取同版本机器底稿。 */
+  getExperimentJson: async (kbId, docId, revisionId, reviewed = true) => {
+    const query = buildQuery({ revision_id: revisionId, reviewed })
     return apiGet(`/api/knowledge/databases/${kbId}/documents/${docId}/experiment-cards/json?${query}`)
   },
 

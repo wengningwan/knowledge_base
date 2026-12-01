@@ -1080,6 +1080,7 @@ async def get_document_experiment_cards(
 async def download_document_experiment_json(
     kb_id: str, doc_id: str, revision_id: str = Query(pattern=r"^[a-f0-9]{32}$"),
     current_user: User = Depends(require_knowledge_base_read),
+    reviewed: bool = True,
 ):
     """下载无外层包装的规范实验 JSON。"""
     from yuxi.repositories.knowledge_structure_repository import StructureConflictError, StructureNotFoundError
@@ -1087,7 +1088,7 @@ async def download_document_experiment_json(
 
     await _ensure_database_supports_documents(kb_id, "实验 JSON 下载")
     try:
-        return await read_experiment_json(kb_id, doc_id, uid=str(current_user.uid), revision_id=revision_id)
+        return await read_experiment_json(kb_id, doc_id, uid=str(current_user.uid), revision_id=revision_id, reviewed=reviewed)
     except StructureNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except StructureConflictError as exc:

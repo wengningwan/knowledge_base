@@ -12,6 +12,7 @@ from decimal import Decimal, DecimalException, InvalidOperation
 from itertools import takewhile
 from uuid import uuid4
 
+from yuxi.knowledge.adsorption_contract import field_pointer
 from yuxi.knowledge.adsorption_review import Measurement
 from yuxi.knowledge.paper_observation_merge import discard_wrong_table_scopes
 from yuxi.knowledge.structure_tables import TableGrid, table_grid
@@ -86,6 +87,7 @@ def table_named_in_sources(table: dict, refs, sources: dict) -> bool:
 
 def project_table_observations(
     record: dict, sources: dict, mappings: list[dict], measurements: dict[str, list[Measurement]],
+    notices: list,
 ) -> tuple[list[dict], set[tuple[str, str]], list[dict]]:
     """按原表位置取数，返回诊断、有效表格和局部补读位置。"""
     runs = {item["run_id"]: item for item in record["experiment_runs"]}
@@ -146,7 +148,7 @@ def project_table_observations(
             covered_tables.add((run["run_id"], ref))
 
     if resolved_cells:
-        discard_wrong_table_scopes(record, measurements, resolved_cells)
+        discard_wrong_table_scopes(record, measurements, resolved_cells, notices)
     verified_cells = defaultdict(set)
     for observation in record["observations"]:
         for _, _, cells, _ in measurements[observation["observation_id"]]:
@@ -270,7 +272,7 @@ def _project_table(
             continue
         context = row_labels.get(row_index)
         label_column = context[1] if context and context[2] else None
-        row_conditions = {}
+        row_conditions, condition_cells = {}, {}
         expected_conditions = len(conditions) - (label_column in conditions)
         for column in conditions:
             if column == label_column:
@@ -278,10 +280,12 @@ def _project_table(
             name, unit, raw = headers[column].name, headers[column].unit, row[column]
             if origins[column][1] != column or raw in _EMPTY:
                 continue
-            if quantity := _quantity(raw, unit):
+            if quantity := read_reported_quantity(raw, unit):
                 row_conditions[name] = quantity
+                condition_cells[name] = origins[column]
             elif unit is None and not _NUMERIC_CELL.match(raw):
                 row_conditions[name] = {"raw_text": raw, "value": raw, "unit": None}
+                condition_cells[name] = origins[column]
             elif origins[column] == (row_index, column):
                 gaps.append(_cell_gap(
                     ref, run_id, row_index, column, name, raw, "原格条件的数值或单位无法核对。", "condition",
@@ -310,6 +314,7 @@ def _project_table(
                 if name in row_conditions and not _same_parameter(row_conditions[name], quantity, name):
                     row_error = "行标签与同行的样品条件冲突。"
                 row_conditions[name] = quantity
+                condition_cells.setdefault(name, origins[label_column])
             if not _row_matches_state(sample_names[sample_id][1], row_conditions):
                 row_error = "同行条件与声明的样品状态不一致。"
         elif row_index in per_row:
@@ -323,8 +328,8 @@ def _project_table(
         if metric is not None and (origins[metric][1] != metric or raw_metric in _EMPTY):
             row_error = "结果缺少明确的原行指标。"
         metric_name, metric_unit, metric_basis = _metric_heading(raw_metric)
-        if metric is not None and (interval := _quantity(metric_name)) is not None:
-            previous = _quantity(carried_metric[2]) if carried_metric is not None else None
+        if metric is not None and (interval := read_reported_quantity(metric_name)) is not None:
+            previous = read_reported_quantity(carried_metric[2]) if carried_metric is not None else None
             if (
                 previous and interval["unit_raw"] and _unit_key(interval["unit_raw"]) == _unit_key(previous["unit_raw"])
                 and ignored and all(row[column] in _EMPTY for column in ignored)
@@ -346,7 +351,7 @@ def _project_table(
                 header, metric_name, metric_basis, len(results), bool(column_states),
                 comparison_column, bool(context and raw_metric), comparison_row,
             )
-            quantity = _quantity(row[column], header.unit, None if comparison_column else metric_unit)
+            quantity = read_reported_quantity(row[column], header.unit, None if comparison_column else metric_unit)
             reason = row_error
             if (
                 not reason and state_id in sample_names
@@ -382,7 +387,7 @@ def _project_table(
                 for name, value in member.get("conditions", {}).items() if name in row_conditions
             ):
                 continue
-            x, y = _quantity(row[x_column], headers[x_column].unit), quantities.get(y_column)
+            x, y = read_reported_quantity(row[x_column], headers[x_column].unit), quantities.get(y_column)
             if x and y and all(
                 item["kind"] == "scalar" and "operator" not in item
                 and _unit_key(item["unit_raw"]) == _unit_key(headers[column].unit)
@@ -404,6 +409,11 @@ def _project_table(
                 "sample_state_id": state_id, "entity_id": entity_id, "conditions": row_conditions,
                 "results": [member for _, member, _ in members], "evidence_ids": [ref],
             }
+            if condition_cells:
+                observation["field_evidence"] = {
+                    field_pointer("conditions", name): {"evidence_ids": [ref], "table_cells": {ref: list(position)}}
+                    for name, position in condition_cells.items()
+                }
             if comparison_row and baseline:
                 observation["condition_context"] = f'相对{per_row[baseline[1]][0]["label"]}'
             if len(row_series) == 1 and len(results) == 1:
@@ -570,7 +580,7 @@ def _row_contexts(bindings, rows, grid, headers, metric, sample, conditions, sta
                 if label not in {_key(raw), _key(literal)} or not literal:
                     continue
                 unit = headers[column].unit if column in conditions and not remainder else None
-                quantity = _quantity(literal, unit)
+                quantity = read_reported_quantity(literal, unit)
                 matches = {}
                 for sample_id, state in states.items():
                     batch = batches[state["sample_batch_id"]]
@@ -811,8 +821,8 @@ def _same_parameter(left, right, name=""):
     return _key(left["raw_text"]) == _key(right["raw_text"])
 
 
-def _quantity(raw, *declared_units):
-    """从原格读取完整标量或范围及其可核对单位。"""
+def read_reported_quantity(raw, *declared_units):
+    """从已核对原值读取完整标量或范围及其单位。"""
     if len(raw) > 128:
         return None
     match = _QUANTITY.fullmatch(raw)

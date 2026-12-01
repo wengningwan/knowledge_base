@@ -82,6 +82,9 @@ const labels = {
   axis_consistency_status: '图轴与正文一致性', consistent: '一致', unknown: '未知',
   metric_id: '指标', observation_type: '观测类型', reported_result: '文字结果', quantitative_measurement: '数值测量',
   results: '结果', result: '结果描述', data_origin: '数据产生方式', value: '数值', kind: '数据形态', basis: '取值口径',
+  result_details: '结果明细', sample_reported: '原文样品', review_status: '校对状态',
+  peak_name: '峰名', binding_energy_eV: '结合能（eV）', uncertainty_eV: '不确定度（eV）',
+  assignment: '归属', position: '位置',
   range_semantics: '范围含义', uncertainty: '不确定度', composition_basis: '组成计量口径',
   claim: '解释内容', claim_type: '解释类型', causal_strength: '因果确定程度', reported_order: '原文顺序',
   author_interpretation: '作者解释', correlational_interpretation: '相关性解释',
@@ -271,13 +274,13 @@ function isRegularTable(rows) {
 
 /** 规则表格只接受样品、指标和结果的唯一交点。 */
 function locateTableResult(table, record, evidenceId) {
-  if (!record?.result) return null
+  if (!record) return null
   const rows = Array.from(table.rows)
   if (record.table_cells) {
     const position = record.table_cells[evidenceId]
-    return position ? rows[position[0]]?.cells[position[1]] || null : null
+    return position ? logicalTableCell(rows, position[0], position[1]) : null
   }
-  if (!record.sample || !record.metric || !isRegularTable(rows)) return null
+  if (!record.result || !record.sample || !record.metric || !isRegularTable(rows)) return null
   const matches = []
   const sample = evidenceText(record.sample)
   const metric = canonicalTableMetric(record.metric)
@@ -296,6 +299,26 @@ function locateTableResult(table, record, evidenceId) {
   return matches.length === 1 ? matches[0] : null
 }
 
+/** 使用与后端一致的展开列，定位合并表头或跨行条件后的原格。 */
+function logicalTableCell(rows, targetRow, targetColumn) {
+  if (!rows[targetRow]) return null
+  const occupied = Array.from({ length: targetRow + 1 }, () => new Map())
+  for (let rowIndex = 0; rowIndex <= targetRow; rowIndex++) {
+    let column = 0
+    for (const cell of rows[rowIndex].cells) {
+      while (occupied[rowIndex].has(column)) column++
+      if (column > targetColumn) break
+      const endRow = Math.min(targetRow + 1, rowIndex + cell.rowSpan)
+      const endColumn = Math.min(targetColumn + 1, column + cell.colSpan)
+      for (let row = rowIndex; row < endRow; row++) {
+        for (let col = column; col < endColumn; col++) occupied[row].set(col, cell)
+      }
+      column += cell.colSpan
+    }
+  }
+  return occupied[targetRow].get(targetColumn) || null
+}
+
 /** 仅使用点击行中的文本或原始取值生成定位目标。 */
 export function experimentFieldEvidenceTargets({ field, metric, value }) {
   return [value].flat().filter(entry => typeof entry === 'number' || typeof entry === 'string' || entry?.raw_text).map(entry => {
@@ -309,7 +332,7 @@ export function experimentFieldEvidenceTargets({ field, metric, value }) {
 }
 
 /** 在 JSON 原文证据中核对题录值，保留日期在原文中的写法。 */
-export function experimentBibliographyPreview(source, row) {
+export function experimentBibliographyPreview(source, row, verified) {
   const excerpt = source.quote
   const targets = experimentFieldEvidenceTargets(row)
   if (row.field.endsWith('_date') && /^\d{4}-\d{2}-\d{2}$/.test(row.value)) {
@@ -319,7 +342,7 @@ export function experimentBibliographyPreview(source, row) {
     if (original) targets.push({ text: original })
   }
   const preview = experimentEvidencePreview(excerpt, null, source.evidence_id, targets)
-  return experimentPreviewMatches(preview) ? preview : null
+  return verified || experimentPreviewMatches(preview) ? preview : null
 }
 
 /** 表格中的限定数值沿用字面出处，等值可按数值与单位核对。 */

@@ -7,14 +7,44 @@ from copy import deepcopy
 
 def experiment_correction_tasks(coverage: dict, evidence: list[dict], records: dict[str, dict]) -> list[dict]:
     """读取同版本事实待办，并合并用户的处理回执。"""
-    tasks = deepcopy(coverage.get("correction_tasks", []))
-    if coverage.get("review_source") == "source_grounded":
-        refs = {item["canonical_evidence_id"]: item["evidence_id"] for item in evidence}
-        for task in tasks:
-            task["fields"]["evidence_ids"] = [refs[ref] for ref in task["fields"]["evidence_ids"]]
+    if coverage.get("review_source") == "canonical":
+        tasks = _canonical_tasks(coverage["canonical"], evidence)
     else:
-        _append_legacy_tasks(coverage, evidence, records, tasks)
+        tasks = deepcopy(coverage.get("correction_tasks", []))
+        if coverage.get("review_source") == "source_grounded":
+            refs = {item["canonical_evidence_id"]: item["evidence_id"] for item in evidence}
+            for task in tasks:
+                task["fields"]["evidence_ids"] = [refs[ref] for ref in task["fields"]["evidence_ids"]]
+        else:
+            _append_legacy_tasks(coverage, evidence, records, tasks)
     _apply_resolutions(coverage, records, tasks)
+    return tasks
+
+
+def _canonical_tasks(canonical, evidence):
+    """按问题编号投影编辑字段，缺失栏目引用同一问题时只显示一次。"""
+    refs = {item["canonical_evidence_id"]: item["evidence_id"] for item in evidence}
+    tasks = []
+    for issue in canonical["validation_issues"]:
+        if not (kind := issue.get("review_kind")):
+            continue
+        candidate = issue["candidate"]
+        preparation = candidate["target"] == "synthesis_routes"
+        raw = candidate.get("raw_text", "")
+        source_ids = [refs[ref] for ref in issue["evidence_ids"]]
+        task = {
+            "task_id": issue["issue_id"], "kind": kind, "reason": issue["message"], "detail": issue["issue_type"],
+            "fields": {
+                "kind": "preparation" if preparation else "measurement",
+                "sample": candidate.get("sample", ""), "test": candidate.get("test", ""),
+                "metric": candidate["name"], "result": "" if preparation else raw,
+                "conditions": raw if preparation else "", "evidence_ids": source_ids,
+            },
+            "candidate": candidate,
+        }
+        if "row" in candidate:
+            task["table_cells"] = {source_ids[0]: [candidate["row"], candidate["column"]]}
+        tasks.append(task)
     return tasks
 
 
@@ -49,7 +79,7 @@ def _append_legacy_tasks(coverage, evidence, records, tasks):
         missing_sources = [refs[ref] for ref in item.get("evidence_ids", []) if ref in refs]
         for index, field in enumerate(item["fields"]):
             task_id = f'{item["missing_id"]}:{index}'
-            if item.get("status") == "not_reported" and missing_sources and task_id not in resolutions:
+            if item.get("status") in {"not_reported", "unavailable"} and task_id not in resolutions:
                 continue
             fields = _candidate_fields(linked, canonical, refs)
             fields["metric"] = _text(field)
@@ -150,6 +180,7 @@ def _apply_resolutions(coverage, records, tasks):
         if resolution and saved:
             task["record_id"] = saved["record_id"]
             task["fields"] = {key: saved[key] for key in task["fields"]}
+            task["table_cells"] = saved.get("table_cells", {})
         if resolution and resolution.get("evidence_ids") is not None:
             task["fields"]["evidence_ids"] = resolution["evidence_ids"]
 
