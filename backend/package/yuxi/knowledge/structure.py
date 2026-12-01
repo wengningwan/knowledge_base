@@ -27,7 +27,12 @@ from yuxi.knowledge.adsorption_contract import (
 from yuxi.knowledge.adsorption_review import project_experiment_cards
 from yuxi.knowledge.paper_field_evidence import bind_paper_field_evidence
 from yuxi.knowledge.paper_grounding import ground_paper_results, source_value_spans
-from yuxi.knowledge.paper_observation_merge import deduplicate_paper_observations, grounded_observation_members
+from yuxi.knowledge.paper_observation_merge import (
+    compatible_reported_scope,
+    deduplicate_paper_observations,
+    grounded_observation_members,
+    reported_estimate_key,
+)
 from yuxi.knowledge.paper_registry import assign_batch_ids
 from yuxi.knowledge.paper_sources import (
     compact_source,
@@ -35,7 +40,7 @@ from yuxi.knowledge.paper_sources import (
     printed_page_map,
     read_markdown_paper_sources,
 )
-from yuxi.knowledge.paper_structure_review import paper_repair_targets, paper_validation_issues
+from yuxi.knowledge.paper_structure_review import paper_repair_targets, paper_validation_issues, retain_reported_missing
 from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import project_table_observations, table_columns, table_named_in_sources, table_rows
 from yuxi.models.chat import ModelRequestError, select_model
@@ -55,7 +60,11 @@ _AUDIT_INSTRUCTIONS = (
     "若值在 value_spans 中可定位则附 value_span_id；不同对象的同一符号分开，subject 用原词。"
     "跨相邻原文块才能定位主体时填写 subject_evidence_id，相关来源须在输入内。"
     "对应目录中的实验时填 run_id，目录未发现的独立内容可省略 run_id。只给图片的曲线登记图与轴。"
-    "只查有实际含义的事实，日期、文献编号、普通背景句和同一结果的重复概述无需逐项重复。"
+    "正文、公式、图题和轴标签均有可能报告独立事实。只查有实际含义的事实，"
+    "日期、文献编号、普通背景句和同一结果的重复概述无需逐项重复。"
+    "原表单独用 table_mappings 登记整表的行列用途和实验编号，程序逐格读取。"
+    "区分条件、结果、样品标签、统计口径与真正的注释，包含不同样品、变化率和成组结果。"
+    "无法确定实验时省略该表映射，程序仍会保留原表待核位置。"
 )
 
 _OBSERVATION_INSTRUCTIONS = (
@@ -70,7 +79,7 @@ _OBSERVATION_INSTRUCTIONS = (
     "每行是不同指标时填 metric_column。单独命名样品的列填 sample_column。行序号和说明列填 ignored_columns。"
     "动态过程全表记录同一实验时 sample_scope 填 experiment，曲线成员 sample_state_id 填 null，"
     "实验登记可以保留前后状态。条件列本身区分各行状态时填 sample_state_by_condition_column，引用已经声明的条件列。"
-    "状态写在指标行名内时用 row_states 登记数据行 id、状态编号和字面行名 label；变化率行有明确基准时"
+    "状态写在指标行名内时用 row_states 登记数据行 id、状态编号和字面行名 label，保留原行名列。变化率行有明确基准时"
     "用 baseline_row 指向测量基准行。样品由结果列标题区分时，对每个结果列登记 column_states，比较列的状态填 null。"
     "使用 row_states 或 column_states 时 sample_scope 填 state。"
     "映射已覆盖的数值直接由程序读原格。不能整表映射的独立数值可用 source_cell 核对。"
@@ -85,7 +94,8 @@ _OBSERVATION_INSTRUCTIONS = (
     "为曲线保留原图两轴的量名、单位、图例和样品。同源数表在 curve_bindings 填曲线编号及对应横纵列的零起始编号。"
     "图轴与表头用词不同时，在绑定的 evidence_ids 引用同时提到该图与该表的原文。无单位的轴保留 null。"
     "轴与正文确实冲突时保留两处说明及证据。"
-    "同一数表的曲线成员与相应观测使用相同样品和物质编号。原表横轴为行条件时逐行照录。"
+    "曲线成员的 entity_id 是被测对象。表映射的 entity_id 只在整表都报告同一被测物质时填写，"
+    "材料类别编号和样品状态编号不能填到物质字段。原表横轴为行条件时逐行照录。"
     "曲线坐标由程序用观测及同行条件生成，data_points 填 null。只有图片时保留曲线和轴，不估读坐标。"
     "figure_analysis 是同一次解析已有的插图解释，可辅助填写图号、轴、单位、图例和子图。"
     "精确值与曲线坐标以 Markdown 正文或同源表格为准。"
@@ -94,7 +104,8 @@ _OBSERVATION_INSTRUCTIONS = (
     "C_percent、O_percent、N_percent、O_over_C_percent、N_over_C_percent 指标名并注明 composition_basis。"
     "field_sources 可为有直接原文依据的字段提交 JSON Pointer、输入的 evidence_id 与原文摘录。"
     "机理解释用作者主张及适用的限定语，保留原文引用的背景值。填写用到证据的归属，区分本文、引用、混合、未知。"
-    "只有原文明示未报告或相关资料不可用时登记 missing_information，填写受影响记录、字段、原因和出处。"
+    "只有原文明示未报告或资料不可用时登记 missing_information，引用作出这一说明的原句。"
+    "当前工作组没有给到数表、数值或条件时省略缺失说明，其他工作组可能持有原文。"
 )
 
 
@@ -122,12 +133,11 @@ async def extract_paper_record(
     async def model_job(job):
         """从自己的原文范围读取模型响应，按实际阶段报告失败。"""
         phase, batch, fields, instruction, context, refs = job
-        include_rows = batch.startswith(("fill-", "repair-"))
-        include_values = include_rows or batch.startswith("audit-")
+        include_rows = batch.startswith(("fill-", "repair-", "audit-"))
         available_sources = title_sources if batch == "plan-document" else sources
         payload = {
             "record_id": file_id, "document_id": document_id, "catalog": context,
-            "sources": [source_input(ref, available_sources[ref], rows=include_rows, values=include_values) for ref in refs],
+            "sources": [source_input(ref, available_sources[ref], rows=include_rows) for ref in refs],
         }
         try:
             return await _request_stage(executor, control, batch, stage_schema(fields), instruction, payload)
@@ -237,10 +247,15 @@ async def extract_paper_record(
               "制备路线原文若按样品报告温度或配比，记录实际步骤和原料，用 temperature_factor 或 sample_factor 关联配方变量。",
             {**context, "batch_id": batch}, refs,
         ))
-    audit_refs = [ref for ref, source in sources.items() if source["origin"] in {"text", "formula"}]
-    audit_catalog = [{"run_id": plan["run_id"], "run_type": plan["run_type"]} for plan in plans]
+    audit_refs = [
+        ref for ref, source in sources.items()
+        if source["origin"] in {"text", "formula", "table"}
+        or (source["origin"] == "figure" and not source["quote"].lstrip().startswith(("![", "<img")))
+    ]
+    audit_catalog = [{key: plan[key] for key in ("run_id", "run_type", "method")} for plan in plans]
     audit_jobs = [
-        ("独立原文查漏", f"audit-{index}", ("audit_facts",), _AUDIT_INSTRUCTIONS, {"experiments": audit_catalog}, refs)
+        ("独立原文查漏", f"audit-{index}", ("audit_facts", "table_mappings"), _AUDIT_INSTRUCTIONS,
+         {"experiments": audit_catalog, "materials": materials_catalog}, refs)
         for index, refs in enumerate(source_groups(audit_refs, sources), 1)
     ]
     responses = await parallel([*fill_jobs, *audit_jobs], 32, 72, "并发填值和原文查漏")
@@ -251,22 +266,38 @@ async def extract_paper_record(
         mappings.extend(answer.pop("table_mappings", []))
         merge_repair_records(record, answer, sources, notices)
         notices.extend(problems)
+    audit_mappings = defaultdict(list)
     for answer, problems in responses[len(fill_jobs):]:
         audit_facts.extend(answer["audit_facts"])
+        for item in answer["table_mappings"]:
+            ref = item["evidence_ids"][0]
+            if sources[ref]["origin"] == "table" and item not in audit_mappings[ref]:
+                audit_mappings[ref].append(item)
         notices.extend(problems)
 
+    filled_tables = {item["evidence_ids"][0]: item for item in mappings}
+    mappings.extend(items[0] for ref, items in audit_mappings.items() if ref not in filled_tables and len(items) == 1)
     await control.set_progress(73, "核验原文证据并定位缺项")
     final, measurements, final_notices, table_issues, covered_tables, table_gaps = materialize_paper(
         record, sources, mappings, plans,
     )
     targets = paper_repair_targets(final, final_notices, sources, audit_facts, table_gaps)
+    for ref, alternatives in audit_mappings.items():
+        if (original := filled_tables.get(ref)) and any(
+            original[key] != item[key] for item in alternatives for key in ("condition_columns", "result_columns")
+        ):
+            targets.append({
+                "kind": "table", "evidence_ids": [ref], "run_id": original["run_id"],
+                "message": "独立查漏与填写对表格列用途有分歧。按表头、单位和原文方法核对角色。",
+                "audit_table_mappings": alternatives,
+            })
     targets.extend(parameter_repair_targets(plans, final, sources))
     targets.extend({
         **item,
         "message": item["reason"],
         "field": {key: item[key] for key in ("target", "name", "raw_text", "subject") if key in item},
     } for item in unassigned_facts([*notices, *final_notices], final, sources, measurements))
-    repair_jobs = repair_batches(targets, record, plans, sources)
+    repair_jobs = repair_batches(targets, record, plans, sources, mappings)
     repair_responses = await parallel(repair_jobs, 75, 91, "按原文差异局部补读")
     if repair_responses:
         repairs = []
@@ -277,8 +308,7 @@ async def extract_paper_record(
             merge_repair_records(record, answer, sources, notices)
             notices.extend(problems)
         before = table_results(final, measurements)
-        replaced = {mapping["evidence_ids"][0] for mapping in repairs}
-        revised_mappings = [mapping for mapping in mappings if mapping["evidence_ids"][0] not in replaced] + repairs
+        revised_mappings, replaced = merge_table_repairs(mappings, repairs, before)
         final, measurements, final_notices, table_issues, covered_tables, table_gaps = materialize_paper(
             record, sources, revised_mappings, plans,
         )
@@ -299,6 +329,7 @@ async def extract_paper_record(
         elif values:
             item["provenance_scope"] = next(iter(values))
     field_notices = bind_paper_field_evidence(final, sources, measurements)
+    retain_reported_missing(final, sources)
     problems = [*notices, *final_notices, *field_notices]
     issues, correction_tasks = paper_validation_issues(
         final, problems, sources, audit_facts, table_gaps,
@@ -349,7 +380,7 @@ async def extract_paper_record(
     }
 
 
-def source_input(ref, source, *, rows, values):
+def source_input(ref, source, *, rows):
     """给填写模型提供完整引文及原表列名和单元格。"""
     result = {
         "evidence_id": ref, "page": source["page"], "section": source["section"],
@@ -380,7 +411,7 @@ def source_input(ref, source, *, rows, values):
                     ][:250]
                 else:
                     result["table_rows"] = data
-    if values and source["origin"] in {"text", "formula"} and (spans := source_value_spans(source)):
+    if rows and source["origin"] in {"text", "formula"} and (spans := source_value_spans(source)):
         result["value_spans"] = [{key: value for key, value in item.items() if key != "sentence"} for item in spans]
     return result
 
@@ -430,7 +461,7 @@ def source_groups(refs, sources):
         yield group
 
 
-def repair_batches(targets, record, plans, sources):
+def repair_batches(targets, record, plans, sources, mappings):
     """为每个待核验的位置保留局部原文和可关联的实验目录。"""
     by_ref = defaultdict(list)
     for target in targets:
@@ -457,12 +488,14 @@ def repair_batches(targets, record, plans, sources):
         context = {
             "experiment_plans": [], "existing_experiments": run_catalog, "materials": materials,
             "existing_series": series, "targets": focused, "batch_id": batch,
+            "existing_table_mappings": [item for item in mappings if item["evidence_ids"][0] in refs],
         }
         jobs.append((
             "局部原文补读", batch, fields,
             _OBSERVATION_INSTRUCTIONS
             + "只核对 targets 所指原文并提交有根据的补充。引用已有实验、样品及曲线时沿用目录编号。"
-              "需要修复数表时，用原表编号返回该表完整有效的列角色和曲线绑定。"
+              "需要修复数表时，沿用已有数表映射和未涉及的字段。只修改 targets 指出的轴绑定、列角色或行状态，"
+              "用原表编号返回完整映射，保留其他行列角色。调整比较基准时保留原行名列。"
               "已有实验仅补登记本组原文提供的字段及关联。",
             context, [ref for ref in ordered if ref in refs],
         ))
@@ -581,22 +614,68 @@ def reported_field_support(name, value, refs, sources):
     )
 
 
+def merge_table_repairs(mappings, repairs, verified):
+    """保留已证实的映射角色，并合入可独立核对的行列状态和曲线修正。"""
+    previous, updates = defaultdict(list), defaultdict(list)
+    for target, entries in ((previous, mappings), (updates, repairs)):
+        for item in entries:
+            group = target[item["evidence_ids"][0]]
+            if item not in group:
+                group.append(item)
+    replaced = set()
+    for ref, proposals in updates.items():
+        if len(proposals) != 1:
+            continue
+        repair = proposals[0]
+        if verified.get(ref) and len(previous[ref]) == 1:
+            original = previous[ref][0]
+            if original["run_id"] != repair["run_id"]:
+                continue
+            stable = {"condition_columns", "metric_column", "sample_column", "sample_scope",
+                      "sample_state_by_condition_column"}
+            repair = {**repair, **{key: original[key] for key in stable if key in original}}
+            repair["result_columns"] = sorted(set(original["result_columns"]) | set(repair["result_columns"]))
+            cells = {position for kind, position, _ in verified[ref] if kind == "cell"}
+            series = {series_id for kind, series_id, _ in verified[ref] if kind == "curve"}
+            for key, identity, protected in (
+                ("row_states", "row", {row for row, _ in cells}),
+                ("column_states", "column", {column for _, column in cells}),
+                ("curve_bindings", "series_set_id", series),
+            ):
+                combined = {item[identity]: item for item in original.get(key, ())}
+                combined.update((item[identity], item) for item in repair.get(key, ()) if item[identity] not in protected)
+                if combined:
+                    repair[key] = list(combined.values())
+                else:
+                    repair.pop(key, None)
+            used = {*repair["condition_columns"], *repair["result_columns"], repair.get("metric_column"),
+                    repair.get("sample_column")}
+            repair["ignored_columns"] = sorted(
+                (set(original.get("ignored_columns", ())) | set(repair.get("ignored_columns", ()))) - used
+            )
+        previous[ref] = [repair]
+        replaced.add(ref)
+    return [item for group in previous.values() for item in group], replaced
+
+
 def table_results(record, measurements):
     """收集已归位的表格事实与点，防止无效补读覆盖可用结果。"""
     verified = defaultdict(set)
     for observation in record["observations"]:
         for member, proof in grounded_observation_members(observation, measurements[observation["observation_id"]]):
             for ref, position in proof[0][2].items():
-                verified[ref].add(json.dumps([
-                    position, observation["run_id"], observation.get("sample_state_id"),
+                signature = json.dumps([
+                    observation["run_id"], observation.get("sample_state_id"),
                     member.get("entity_id") or observation.get("entity_id"),
                     observation["conditions"], member["metric_id"], member.get("value"),
-                ], ensure_ascii=False, sort_keys=True))
+                ], ensure_ascii=False, sort_keys=True)
+                verified[ref].add(("cell", position, signature))
     for series in record["series_sets"]:
         for member in series["series_members"]:
             for point in member["data_points"] or []:
                 for ref in point["evidence_ids"]:
-                    verified[ref].add((series["series_set_id"], member["sample_state_id"], point["x"], point["y"]))
+                    coordinates = member["sample_state_id"], point["x"], point["y"]
+                    verified[ref].add(("curve", series["series_set_id"], coordinates))
     return verified
 
 
@@ -747,6 +826,11 @@ def unassigned_facts(notices, record, sources, measurements):
         for member in observation.get("results", [observation])
         if (identity := observation_anchor_identity(observation, member)) is not None
     }
+    accepted_estimates = defaultdict(list)
+    for observation in record["observations"]:
+        for member in observation.get("results", [observation]):
+            if key := reported_estimate_key(observation, member, sources):
+                accepted_estimates[key].append(observation)
     table_data, spans, result = {}, {}, {}
     for kind, reason, *details in notices:
         if kind not in {"invalid_record_reference", "invalid_member_reference", "unverified_observation",
@@ -774,6 +858,10 @@ def unassigned_facts(notices, record, sources, measurements):
             raw = value.get("raw_text") or member.get("result")
             if not metric:
                 continue
+            if key := reported_estimate_key(candidate, member, sources):
+                matches = accepted_estimates[key]
+                if len(matches) == 1 and compatible_reported_scope(candidate, matches[0]):
+                    continue
             position = {}
             if anchor := member.get("source_cell"):
                 ref, row, column = anchor["evidence_id"], anchor["row"], anchor["column"]

@@ -786,6 +786,7 @@
         "task_id": {"$ref": "#/$defs/record_identifier"},
         "outcome": {"type": "string", "minLength": 1},
         "reviewed_record_id": {"$ref": "#/$defs/record_identifier"},
+        "sample_state_id": {"$ref": "#/$defs/record_identifier"},
         "evidence_ids": {"$ref": "#/$defs/evidence_identifiers"},
         "updated_at": {"type": "string", "format": "date-time"}
       },
@@ -803,7 +804,23 @@
         "run_id": {"$ref": "#/$defs/record_identifier"},
         "conditions": {"$ref": "#/$defs/paper_conditions"},
         "row": {"type": "integer", "minimum": 0},
-        "column": {"type": "integer", "minimum": 0}
+        "column": {"type": "integer", "minimum": 0},
+        "sample_state_ids": {"$ref": "#/$defs/record_identifiers", "minItems": 1},
+        "table_values": {
+          "type": "array", "minItems": 2,
+          "items": {
+            "type": "object",
+            "properties": {
+              "row": {"type": "integer", "minimum": 0},
+              "name": {"type": "string", "minLength": 1},
+              "value": {"$ref": "#/$defs/paper_quantity"},
+              "conditions": {"$ref": "#/$defs/paper_conditions"},
+              "field_evidence": {"$ref": "#/$defs/field_evidence"}
+            },
+            "required": ["row", "name", "value", "conditions", "field_evidence"],
+            "additionalProperties": false
+          }
+        }
       },
       "required": ["target", "name"],
       "additionalProperties": false

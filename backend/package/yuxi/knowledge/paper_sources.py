@@ -137,6 +137,12 @@ def link_bibliography_evidence(document: dict, hints: list[dict], sources: dict)
         value = document.get(field)
         source = sources[ref]
         offset = source["quote"].find(quote)
+        if field == "year" and quote and offset >= 0 and not _bibliography_contains(field, quote, value):
+            quote = next((
+                line.strip() for line in source["quote"].splitlines()
+                if quote in line and _bibliography_contains(field, line, value)
+            ), quote)
+            offset = source["quote"].find(quote)
         values = value if isinstance(value, list) else [value]
         matched = {item for item in values if _bibliography_contains(field, quote, item)}
         if not quote or offset < 0 or not matched:
@@ -181,10 +187,20 @@ def _bibliography_contains(field: str, quote: str, value: str | int | None) -> b
     if value is None or not (text := compact_source(str(value))):
         return False
     excerpt = _comparison_key(quote)
+    if field == "year" and re.fullmatch(r"\d{4}", text):
+        year = re.escape(text)
+        original = unicodedata.normalize("NFKC", quote)
+        return bool(re.search(
+            rf"(?<![\d./-]){year}(?!\d)(?:\s*[,，]\s*\d+\s*(?:\(\s*\d+\s*\))?\s*:\s*\d"
+            rf"|\s*[,，]?\s*(?:Vol\b|第\s*\d+\s*卷))"
+            rf"|^\s*{year}\s*年\s*\d{{1,2}}\s*月\s*$"
+            rf"|^\s*(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?"
+            rf"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+{year}\s*$"
+            rf"|(?:出版(?:年(?:份|度)?|时间)|发表(?:年(?:份|度)?|时间)|publication year|published)\s*[:：]?\s*{year}(?!\d)",
+            original, re.I,
+        ))
     if field in {"year", "volume", "pages"} and text.isdecimal():
         match = rf"(?<!\d)(?<!\d[.,]){re.escape(text)}(?!\d|[.,]\d)"
-        if field == "year":
-            match += r"(?!\s*(?:年\s*\d{1,2}\s*月|[-/.]\s*\d{1,2}\s*[-/.]))"
         return excerpt != text and re.search(match, unicodedata.normalize("NFKC", quote)) is not None
     if field.endswith("_date") and (date := re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)):
         year, month, day = map(int, date.groups())

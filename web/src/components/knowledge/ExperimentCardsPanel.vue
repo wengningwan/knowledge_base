@@ -20,7 +20,7 @@
         <CanonicalExperimentWorkspace
           v-else
           :key="snapshot.revision_id"
-          :paper="canonical"
+          :paper="paper"
           :snapshot="snapshot"
           :can-manage="canManage"
           :save-review="saveReview"
@@ -60,6 +60,10 @@ const loading = ref(false)
 const retrying = ref(false)
 const error = ref('')
 const canonical = ref(null)
+const paper = computed(() => canonical.value && ({
+  ...canonical.value,
+  observations: [...(canonical.value.observations || []), ...(snapshot.value?.review?.table_observations || [])]
+}))
 const canonicalError = ref('')
 let sequence = 0
 let retrySequence = 0
@@ -125,7 +129,9 @@ const saveReview = async (change) => {
     if (index === -1) records.push(result.record)
     else records[index] = result.record
   }
-  snapshot.value = { ...current, review: { version: result.version, records, tasks: result.tasks } }
+  snapshot.value = { ...current, review: {
+    version: result.version, records, tasks: result.tasks, table_observations: result.table_observations
+  } }
   return change.task_id ? result : result.record
 }
 

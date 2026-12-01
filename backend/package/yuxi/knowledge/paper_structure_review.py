@@ -17,6 +17,20 @@ _FIT_TARGETS = {"model_parameters", "fit_quality_summary"}
 _RESULT_TARGETS = {*_FIT_TARGETS, "observations", "conditions", "result_details"}
 
 
+def retain_reported_missing(record: dict, sources: dict) -> None:
+    """发布明确来自作者的缺失说明，工作组缺少输入留给整篇核对。"""
+    absence = re.compile(
+        r"未(?:公开|提供|报告|测定|列出|给出|获得)|不可用|无可用数据|"
+        r"\b(?:not (?:available|reported|provided|measured|determined|recorded)|data unavailable)\b", re.I,
+    )
+    record["missing_information"] = [
+        item for item in record["missing_information"]
+        if item["status"] not in {"not_reported", "unavailable"} or any(
+            absence.search(sources[ref]["quote"]) for ref in item.get("evidence_ids", ())
+        )
+    ]
+
+
 def paper_repair_targets(
     record: dict, notices: list[Notice], sources: dict, audit_facts: list[dict], table_gaps: list[dict],
 ) -> list[dict]:
@@ -31,6 +45,7 @@ def paper_validation_issues(
 ) -> tuple[list[dict], list[dict]]:
     """将原文待办写入规范栏目，以同一编号关联缺失说明。"""
     facts, diagnostics = _review_findings(record, notices, sources, audit_facts, table_gaps, review_candidates)
+    group_table_sample_questions(facts, table_gaps)
     valid_ids = {record["record_id"], *(item[key] for name, key in REGISTRIES.items() for item in record[name])}
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
     missing = {item["missing_id"]: item for item in record["missing_information"]}
@@ -61,7 +76,7 @@ def paper_validation_issues(
             **({"test": method} if (method := run.get("technique") or run.get("method")) else {}),
             **({"run_id": run_id} if run else {}),
             **({"raw_text": field["raw_text"]} if "raw_text" in field else {}),
-            **{key: finding[key] for key in ("row", "column") if finding.get(key) is not None},
+            **{key: finding[key] for key in ("row", "column", "table_values", "sample_state_ids") if key in finding},
         }
         tasks.append(issue)
         missing_ids = finding.get("missing_ids", [])
@@ -74,6 +89,32 @@ def paper_validation_issues(
         for missing_id in missing_ids:
             missing[missing_id].setdefault("review_task_ids", []).append(issue_id)
     return issues, tasks
+
+
+def group_table_sample_questions(facts, table_gaps):
+    """把由同一列样品归属决定的已核实表值合为一次确认。"""
+    columns = defaultdict(dict)
+    for gap in table_gaps:
+        if "table_value" in gap:
+            ref, row, column = gap["evidence_id"], gap["row"], gap["column"]
+            if ("table", ref, row, column) in facts:
+                columns[ref, gap["run_id"], column][row] = gap
+    for (ref, run_id, column), cells in columns.items():
+        if len(cells) < 2:
+            continue
+        eligible = set.intersection(*(set(item["sample_state_ids"]) for item in cells.values()))
+        if not eligible:
+            continue
+        for row in cells:
+            del facts["table", ref, row, column]
+        heading = next(iter(cells.values()))["column_label"]
+        facts["table_sample", ref, run_id, column] = {
+            "kind": "conflict", "issue_type": "unresolved_table_sample", "run_id": run_id,
+            "evidence_ids": [ref], "column": column, "sample_state_ids": sorted(eligible),
+            "field": {"target": "observations", "name": heading},
+            "table_values": [cells[row]["table_value"] for row in sorted(cells)],
+            "message": f"请确认「{heading}」对应的样品状态，确认后保存下列 {len(cells)} 个已核对的原表值。",
+        }
 
 
 def _review_findings(record, notices, sources, audit_facts, table_gaps, review_candidates=None):
@@ -477,7 +518,11 @@ def _published_fields(record, sources, source_spans):
             subjects = [proof.get("subject"), entity, state]
             raw = value.get("raw_text", result.get("result", ""))
             refs = result["evidence_ids"]
-            add("observations", refs, [metric, proof.get("metric"), basis, metric + basis],
+            labels = [metric, proof.get("metric"), basis, metric + basis]
+            labels.extend(
+                subject + label for subject in subjects if subject for label in (metric, proof.get("metric")) if label
+            )
+            add("observations", refs, labels,
                 run_id, subjects, raw, proof)
             for name, detail in result.get("result_details", {}).items():
                 literal = detail["raw_text"]
@@ -499,13 +544,15 @@ def _published(field, run_id, refs, entries, location):
     name = _metric_key(field["name"])
     subject = _metric_key(field.get("subject", ""))
     raw = _raw_key(field.get("raw_text", ""))
+    targets = (target, "observations") if target == "result_details" and raw else (target,)
     return any(
         (run_id is None or run_id == owner or owner is None and target not in _RESULT_TARGETS)
         and (name in labels or target not in _RESULT_TARGETS and any(name in label for label in labels))
         and (not subject or subject in subjects or any(label.startswith(subject + name) for label in labels))
         and (not raw or raw == actual and (locations is None or location in locations)
              or target == "mechanism_claims" and raw in actual)
-        for ref in refs for owner, labels, subjects, actual, locations in entries[(target, ref)]
+        for destination in targets for ref in refs
+        for owner, labels, subjects, actual, locations in entries[(destination, ref)]
     )
 
 

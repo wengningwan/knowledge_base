@@ -41,6 +41,7 @@ class ExperimentReviewRequest(BaseModel):
     fragment_id: str | None = Field(default=None, pattern=r"^f[1-9][0-9]*$", max_length=32)
     action: Literal["save", "confirm", "exclude", "resolve"]
     task_id: str | None = Field(default=None, min_length=1, max_length=256)
+    sample_state_id: str | None = Field(default=None, min_length=1, max_length=256)
     resolution: Literal["unreported", "ignored", "checked"] | None = None
     fields: ExperimentReviewFields | None = None
     verified: bool = False  # 接受已打开旧页面的请求，确认只依赖操作及字段校验。

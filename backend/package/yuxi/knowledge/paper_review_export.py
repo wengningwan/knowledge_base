@@ -60,6 +60,7 @@ def reviewed_paper(coverage: dict, cards: list[dict], evidence: list[dict]) -> d
         formal_ids.update((review_id, part["observation_id"]) for review_id, part in replacements if review_id)
         if not any(part["observation_id"] == key for _, part in replacements):
             removed.add(key)
+    observations.extend(reviewed_table_observations(coverage))
     canonical["observations"] = observations
     _apply_preparation(canonical, changes_by_record, states, refs, sources, formal_ids, removed)
 
@@ -100,6 +101,28 @@ def reviewed_paper(coverage: dict, cards: list[dict], evidence: list[dict]) -> d
         needed.remove(ref)
     _refresh_reviewed_totals(canonical)
     return canonical
+
+
+def reviewed_table_observations(coverage: dict) -> list[dict]:
+    """将已确认的列归属应用到所有已核对原表值和同行条件。"""
+    resolutions = coverage.get("manual_review", {}).get("resolutions", {})
+    observations = []
+    for issue in coverage["canonical"]["validation_issues"]:
+        receipt = resolutions.get(issue["issue_id"], {})
+        if receipt.get("outcome") != "saved" or not (sample_state_id := receipt.get("sample_state_id")):
+            continue
+        candidate, ref = issue["candidate"], issue["evidence_ids"][0]
+        for item in candidate["table_values"]:
+            proof = {"evidence_ids": [ref], "table_cells": {ref: [item["row"], candidate["column"]]}}
+            observations.append({
+                "observation_id": f'review:{issue["issue_id"]}:{item["row"]}',
+                "observation_type": "quantitative_measurement", "review_status": "confirmed",
+                "run_id": candidate["run_id"], "sample_state_id": sample_state_id, "entity_id": None,
+                "conditions": item["conditions"], "metric_id": item["name"], "value": item["value"],
+                "evidence_ids": [ref],
+                "field_evidence": {**item["field_evidence"], "/metric_id": proof, "/value": proof},
+            })
+    return observations
 
 
 def customer_paper(canonical: dict) -> dict:
@@ -430,6 +453,8 @@ def _read_review_outcomes(canonical, tasks, formal_ids, refs, removed):
             continue
         token = task["task_id"]
         receipt = {"task_id": token, "outcome": resolution["outcome"]}
+        if sample_state_id := resolution.get("sample_state_id"):
+            receipt["sample_state_id"] = sample_state_id
         if key := formal_ids.get(resolution.get("record_id")):
             receipt["reviewed_record_id"] = key
         reviewed_sources = resolution.get("evidence_ids")

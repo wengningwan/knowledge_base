@@ -145,6 +145,7 @@ def deduplicate_paper_observations(record: dict, measurements: dict[str, list[Me
             seen[signature] = observation_id
             observations[observation_id] = item
 
+    table_aliases = _merge_table_restatements(observations, measurements, sources, record["series_sets"])
     prose_aliases = _merge_anchored_prose(observations, measurements, sources)
     estimate_aliases = _merge_prose_estimates(record, observations, measurements, sources)
     record["observations"] = list(observations.values())
@@ -152,9 +153,40 @@ def deduplicate_paper_observations(record: dict, measurements: dict[str, list[Me
     def aliases(ref):
         """沿去重顺序保留有效观测及其剩余成员。"""
         ref = exact_aliases.get(ref, ref)
-        return [alias for proved in prose_aliases.get(ref, [ref]) for alias in estimate_aliases.get(proved, [proved])]
+        return [
+            alias for table_match in table_aliases.get(ref, [ref])
+            for proved in prose_aliases.get(table_match, [table_match])
+            for alias in estimate_aliases.get(proved, [proved])
+        ]
 
     _redirect_observation_refs(record, aliases)
+
+
+def reported_estimate_key(observation, member, sources):
+    """识别直接出自原文、具有明确对象的同一推算量。"""
+    value = member.get("value") or {}
+    anchor = member.get("source_text") or {}
+    subject = _parameter_name(anchor.get("subject") or "").casefold()
+    if not subject or value.get("kind") != "scalar" or _CITED.search(observation.get("data_origin") or ""):
+        return None
+    source = sources.get(anchor.get("evidence_id"))
+    if source is None or not _estimate_citation(source, _compact(anchor["quote"]), ""):
+        return None
+    reported = _compact(value["raw_text"])
+    if reported.removeprefix("约") not in _compact(anchor["quote"]):
+        return None
+    return (
+        subject, _parameter_name(anchor["metric"]).casefold(), value["value"], _compact(value["unit_raw"] or ""),
+        value.get("operator"), value.get("basis"), value.get("uncertainty"),
+    )
+
+
+def compatible_reported_scope(left, right):
+    """同一原文值的补充条件可并存，冲突的样品或条件仍需分别核对。"""
+    if all(item.get("sample_state_id") for item in (left, right)) and left["sample_state_id"] != right["sample_state_id"]:
+        return False
+    a, b = (_conditions_key(item["conditions"]) for item in (left, right))
+    return all(a[key] == b[key] for key in a.keys() & b.keys())
 
 
 def _redirect_observation_refs(record, aliases):
@@ -167,6 +199,70 @@ def _redirect_observation_refs(record, aliases):
         claim["supported_by_observation_ids"] = list(dict.fromkeys(
             target for ref in claim["supported_by_observation_ids"] for target in aliases(ref)
         ))
+
+
+def _merge_table_restatements(observations, measurements, sources, series_sets):
+    """合并正文明确引用同表、同一实验条件和同一数据格的重复结果。"""
+    table_label = re.compile(r"(?:表|\btable)\s*([a-z]?\d+[a-z]?)(?!\w)", re.I | re.ASCII)
+    axis_names = {series["series_set_id"]: _parameter_name(series["y"]["quantity"] or "").casefold()
+                  for series in series_sets if series["source"]["data_availability"] == "reported_points"}
+    grounded, tables = {}, defaultdict(list)
+    for key, observation in observations.items():
+        members = grounded[key] = grounded_observation_members(observation, measurements[key])
+        if not key.startswith("obs:table:"):
+            continue
+        for member, proof in members:
+            for ref in proof[0][2]:
+                label = table_label.search(sources[ref]["location"])
+                if label and "value" in member:
+                    tables[observation["run_id"], label[1].casefold()].append((key, member, proof))
+
+    removed = defaultdict(dict)
+    for key, observation in observations.items():
+        if key.startswith("obs:table:") or any(name in observation for name in (
+            "series_set_id", "ordered_species_pair", "result_details", "composition_basis",
+            "temperature", "pressure", "loading", "selectivity", "loading_domain",
+        )) or not observation["conditions"] or _CITED.search(observation.get("data_origin") or ""):
+            continue
+        for index, (member, proof) in enumerate(grounded[key]):
+            anchor = member.get("source_text")
+            if not anchor or "value" not in member or member.keys() & {
+                "result", "fit_result", "result_details", "sign_convention", "reported_order",
+                "author_interpretation", "reported_assignment",
+            }:
+                continue
+            report = sources[anchor["evidence_id"]]["quote"]
+            labels = {label.casefold() for label in table_label.findall(report)}
+            if len(labels) != 1:
+                continue
+            metric = _parameter_name(anchor["metric"]).casefold()
+            subject = _parameter_name(anchor.get("subject") or "").casefold()
+            names = {metric, subject + metric}
+            conditions = _conditions_key(observation["conditions"])
+            value = _parameter_key(member["value"])
+            matches = []
+            for destination, other, checks in tables[observation["run_id"], next(iter(labels))]:
+                table_row = observations[destination]
+                actual = _parameter_name(other["metric_id"]).casefold()
+                axis = axis_names.get(table_row.get("series_set_id"))
+                if (
+                    value == _parameter_key(other["value"]) and (actual in names or axis in names)
+                    and conditions.keys() <= _conditions_key(table_row["conditions"]).keys()
+                    and compatible_reported_scope(observation, table_row)
+                ):
+                    matches.append((destination, other, checks))
+            if len(matches) != 1:
+                continue
+            destination, primary, checks = matches[0]
+            label, raw, cells, refs = checks[0]
+            combined = list(dict.fromkeys([*refs, *proof[0][3]]))
+            primary["evidence_ids"] = combined
+            checks[0] = (label, raw, cells, combined)
+            row = observations[destination]
+            row["evidence_ids"] = list(dict.fromkeys([*row["evidence_ids"], *combined]))
+            measurements[destination] = [check for _, proofs in grounded[destination] for check in proofs]
+            removed[key][index] = destination
+    return _remove_merged_members(observations, measurements, grounded, removed)
 
 
 def _merge_anchored_prose(observations, measurements, sources):
@@ -206,11 +302,13 @@ def _merge_anchored_prose(observations, measurements, sources):
                     for span in source_value_spans(evidence)
                 }
             statement = locations[ref_id].get(anchor.get("value_span_id"))
+            shared_statement = statement is not None and subject
             if statement is None:
                 statement = (ref_id, sentences[0], sentences[0].index(quote) + within_quote)
             origin = observation.get("data_origin", "")
             key = json.dumps((
-                scope, conditions, member.get("entity_id") or observation.get("entity_id"),
+                scope[1:] if shared_statement else scope, {} if shared_statement else conditions,
+                member.get("entity_id") or observation.get("entity_id"),
                 member.get("sign_convention"), _compact(observation.get("condition_context", "")),
                 tuple(bool(pattern.search(origin)) for pattern in (_ESTIMATE, _MEASURED, _FIT, _CITED)),
                 evidence.get("attribution"), subject, metric, statement, value,
@@ -227,11 +325,16 @@ def _merge_anchored_prose(observations, measurements, sources):
     for group in groups.values():
         if len(group) < 2:
             continue
+        contexts = [observations[ref] for ref, _ in group]
+        if any(not compatible_reported_scope(left, right) for left in contexts for right in contexts):
+            continue
         members = {position: grounded[position[0]][position[1]] for position in group}
         roles = [member["fit_result"] for member, _ in members.values() if "fit_result" in member]
         if roles and any(role != roles[0] for role in roles[1:]):
             continue
-        keeper = max(group, key=lambda position: "fit_result" in members[position][0])
+        keeper = max(group, key=lambda position: (
+            "fit_result" in members[position][0], len(observations[position[0]]["conditions"]),
+        ))
         primary, proof = members[keeper]
         refs = list(dict.fromkeys(source for _, checks in members.values() for source in checks[0][3]))
         primary["evidence_ids"] = refs
@@ -241,8 +344,12 @@ def _merge_anchored_prose(observations, measurements, sources):
         proof[0] = (proof[0][0], proof[0][1], {}, refs)
         measurements[keeper[0]] = [check for _, proofs in grounded[keeper[0]] for check in proofs]
         parent = observations[keeper[0]]
-        if primary is not parent:
-            parent["evidence_ids"] = list(dict.fromkeys([*parent["evidence_ids"], *refs]))
+        for context in contexts:
+            for name, condition in context["conditions"].items():
+                parent["conditions"].setdefault(name, condition)
+        parent["evidence_ids"] = list(dict.fromkeys([
+            *refs, *(ref for context in contexts for ref in context["evidence_ids"]),
+        ]))
         for ref, index in group:
             if (ref, index) != keeper:
                 removed[ref][index] = keeper[0]

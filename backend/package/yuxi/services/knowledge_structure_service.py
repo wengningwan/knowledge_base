@@ -23,7 +23,7 @@ from yuxi.knowledge.experiment_review import (
     validate_experiment_review,
 )
 from yuxi.knowledge.paper_field_evidence import locate_reviewed_table_value
-from yuxi.knowledge.paper_review_export import customer_paper, reviewed_paper
+from yuxi.knowledge.paper_review_export import customer_paper, reviewed_paper, reviewed_table_observations
 from yuxi.permissions import ResourcePermission
 from yuxi.repositories.knowledge_chunk_repository import KnowledgeChunkRepository
 from yuxi.repositories.knowledge_file_repository import KnowledgeFileRepository
@@ -126,6 +126,8 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                 result["review"]["tasks"] = experiment_correction_tasks(
                     coverage, result["evidence"], {item["record_id"]: item for item in result["review"]["records"]},
                 )
+                if coverage.get("review_source") == "canonical":
+                    result["review"]["table_observations"] = reviewed_table_observations(coverage)
                 if coverage.get("partial_result"):
                     count = sum(not item["resolution"] for item in result["review"]["tasks"])
                     if count:
@@ -236,9 +238,19 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                     raise StructureConflictError("该原文片段已整理，请重新打开页面")
             if task is None and (change.resolution is not None or change.action == "resolve"):
                 raise ExperimentReviewValidationError("请指定当前校对任务")
+            candidate = task.get("candidate", {}) if task else {}
+            column_values = candidate.get("table_values")
+            column_save = bool(column_values and change.action == "save")
+            if column_save:
+                if change.sample_state_id not in candidate["sample_state_ids"] or change.fields is not None:
+                    raise ExperimentReviewValidationError("请选择当前结果列对应的样品状态")
+            elif change.sample_state_id is not None:
+                raise ExperimentReviewValidationError("当前操作不能确认数表样品归属")
             record = None
             resolution_evidence = None
-            if change.action == "resolve":
+            if column_save:
+                resolution_evidence = task["fields"]["evidence_ids"]
+            elif change.action == "resolve":
                 if change.resolution is None:
                     raise ExperimentReviewValidationError("请选择处理说明")
                 if change.resolution == "unreported" and task["kind"] != "missing":
@@ -311,6 +323,7 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                     "record_id": record["record_id"] if record else task.get("record_id"),
                     "evidence_ids": resolution_evidence,
                     "operator_id": uid, "updated_at": utc_now().isoformat(),
+                    **({"sample_state_id": change.sample_state_id} if column_save else {}),
                 }
             review = {"version": version, "items": items, "resolutions": resolutions}
             reviewed_coverage = {**coverage, "manual_review": review}
@@ -318,9 +331,12 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                 published = reviewed_paper(reviewed_coverage, cards, evidence)
                 validate_shape(published, output_schema())
                 validate_references(published)
+            table_observations = (
+                reviewed_table_observations(reviewed_coverage) if coverage.get("review_source") == "canonical" else []
+            )
             await repo.save_review(session, revision, review)
             tasks = experiment_correction_tasks(reviewed_coverage, evidence, records)
-    return {"version": version, "record": record, "tasks": tasks}
+    return {"version": version, "record": record, "tasks": tasks, "table_observations": table_observations}
 
 
 async def retry_experiment_cards(kb_id, file_id, *, uid, revision_id, expected_source_sha256):
