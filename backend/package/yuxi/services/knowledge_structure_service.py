@@ -8,8 +8,6 @@ import uuid
 
 from yuxi.knowledge.adsorption_contract import (
     READABLE_STRUCTURE_VERSIONS,
-    STRUCTURE_PROMPT_VERSION,
-    STRUCTURE_VERSION,
     output_schema,
     validate_references,
     validate_shape,
@@ -367,7 +365,7 @@ async def retry_experiment_cards(kb_id, file_id, *, uid, revision_id, expected_s
                 raise StructureConflictError("正文内容已变化，请重新入库")
             task = await _create_structure_intent(
                 session, file=file, model_spec=kb.llm_model_spec, source_hash=expected_source_sha256,
-                operator_id=uid, force=True,
+                operator_id=uid, reuse_batches=True,
             )
         await _publish_structure_task(task)
     return {"status": "pending", "task_id": task.id}
@@ -475,26 +473,20 @@ class StructureTaskControl:
         return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
 
 
-async def _create_structure_intent(session, *, file, model_spec, source_hash, operator_id, force=False):
-    """在文件行锁内复用同版本结果，或原子创建新 Task 和草稿。"""
+async def _create_structure_intent(session, *, file, model_spec, source_hash, operator_id, reuse_batches=False):
+    """在文件行锁内合并同输入的在途任务，或原子创建新修订。"""
     if not _is_pdf_file(file):
         return None
     repo = KnowledgeStructureRepository()
     previous = await repo.latest(session, kb_id=file.kb_id, file_id=file.file_id)
     if (
-        not force and previous is not None and previous.markdown_file == file.markdown_file
+        previous is not None and previous.status == "pending" and previous.markdown_file == file.markdown_file
         and previous.source_sha256 == source_hash and previous.model_spec == model_spec
     ):
-        if previous.status == "pending":
-            return None
-        if (
-            previous.status == "draft" and previous.schema_version == STRUCTURE_VERSION
-            and previous.prompt_version == STRUCTURE_PROMPT_VERSION
-        ):
-            return None
+        return None
     task = await tasker.create_in_session(
         session, name=f"实验卡片：{file.filename}", task_type=TASK_TYPE,
-        payload={"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": force},
+        payload={"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": reuse_batches},
     )
     await repo.create_revision(
         session, task_id=task.id, file=file, model_spec=model_spec,
