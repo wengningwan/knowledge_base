@@ -1115,14 +1115,7 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
             returned_ids = [run["run_id"] for run in result["experiment_runs"]]
             if set(returned_ids) != planned_ids or len(returned_ids) != len(planned_ids):
                 raise ValueError("做法批次必须逐项返回本组已登记的实验")
-            sample_ids = {item["sample_state_id"] for item in catalog["materials"]["sample_states"]}
-            species_ids = {item["entity_id"] for item in catalog["materials"]["chemical_entities"]}
-            if any(set(run["sample_state_ids"]) - sample_ids or set(run["species_entity_ids"]) - species_ids
-                   or set(run.get("input_run_ids", ())) - catalog["possible_input_runs"].keys()
-                   or evidence_references(run) - scoped_refs[run["run_id"]] for run in result["experiment_runs"]):
-                raise ValueError("做法批次包含不属于该实验的出处、样品、物质或输入实验")
-            for run in result["experiment_runs"]:
-                discard_invalid_run_media(run, species_ids, notices)
+            validate_method_run_references(result["experiment_runs"], catalog, scoped_refs, notices)
         scoped_observations = {item["observation_id"] for item in result.get("observations", ())
                                if item.get("run_id") in planned_ids
                                and evidence_references(item) <= scoped_refs[item["run_id"]]}
@@ -1158,6 +1151,39 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
             notices.append(("empty_experiment_results", f"{catalog['main_experiment']} 尚未提取到结果。",
                             {"evidence_id": payload["sources"][0]["evidence_id"]}))
     return result, notices
+
+
+def validate_method_run_references(runs, catalog, scoped_refs, notices):
+    """隔离越界的可选出处，逐个子实验报告必须修正的引用。"""
+    allowed = {
+        "sample_state_ids": {item["sample_state_id"] for item in catalog["materials"]["sample_states"]},
+        "species_entity_ids": {item["entity_id"] for item in catalog["materials"]["chemical_entities"]},
+        "input_run_ids": catalog["possible_input_runs"].keys(),
+    }
+    positions = {item["run_id"]: index for index, item in enumerate(catalog["experiments"], 1)}
+    problems = []
+    for run in runs:
+        run_id = run["run_id"]
+        refs = scoped_refs[run_id]
+        location = f"catalog.experiments 第 {positions[run_id]} 个子实验"
+        discard_invalid_run_media(run, allowed["species_entity_ids"], notices)
+        if hints := run.get("field_sources"):
+            kept = [hint for hint in hints if hint["evidence_id"] in refs]
+            if len(kept) != len(hints):
+                run["field_sources"] = kept
+                notices.append((
+                    "invalid_run_field_source",
+                    f"{location}有 {len(hints) - len(kept)} 项可选字段出处超出本子实验范围，已移除这些引用。",
+                    {"evidence_id": run["evidence_ids"][0]},
+                ))
+        invalid = [field for field, ids in allowed.items() if set(run.get(field, ())) - ids]
+        if evidence_references(run) - refs:
+            invalid.append("evidence_ids")
+        if invalid:
+            problems.append(f"{location}的 {', '.join(invalid)} 包含未登记或超出本子实验范围的引用。")
+    if problems:
+        omitted = f"另有 {len(problems) - 6} 个子实验含错误引用。" if len(problems) > 6 else ""
+        raise ValueError("做法批次引用校验失败。" + "".join(problems[:6]) + omitted)
 
 
 def discard_invalid_run_media(run, species_ids, notices):
