@@ -14,7 +14,9 @@ from uuid import uuid4
 
 from yuxi.knowledge.adsorption_contract import field_pointer
 from yuxi.knowledge.adsorption_review import Measurement
+from yuxi.knowledge.paper_grounding import mentions_reported_subject
 from yuxi.knowledge.paper_observation_merge import discard_wrong_table_scopes
+from yuxi.knowledge.paper_sources import reported_sample_names
 from yuxi.knowledge.structure_tables import TableGrid, table_grid
 
 _NUMBER = (
@@ -27,10 +29,14 @@ _HEADING = re.compile(rf"(.+?)\s*/\s*(?:[（(]\s*({_UNIT})\s*[）)]|({_UNIT}))")
 _QUANTITY = re.compile(rf"([<≤>≥≈~]?)[ ]*({_NUMBER})(?:\s*[~～–—至-]\s*({_NUMBER}))?\s*({_UNIT})?")
 _NUMERIC_CELL = re.compile(r"\s*(?:[<≤>≥≈~]\s*)?[+−-]?(?:\d|\.\d)")
 _RELATIVE_CHANGE_LABEL = re.compile(r"变化率|变动率|增减率|\b(?:percent(?:age)?\s+change|relative\s+change)\b", re.I)
+_SAMPLE_AXIS_LABEL = re.compile(
+    r"样品|样本|试样|标本|试件|材料|批次|组别|试验组|对照组|编号|"
+    r"\b(?:samples?|specimens?|batches?|materials?|groups?|cohorts?|subjects?|replicates?|ids?)\b", re.I,
+)
 _EMPTY = {"", "-", "−", "–", "—"}
 _EXHIBITS = {
     "figure": re.compile(r"(?:图|\bfig(?:ure)?\.?)\s*([a-z]?\d+[a-z]?)(?!\w)", re.I | re.ASCII),
-    "table": re.compile(r"(?:表|\btable)\s*([a-z]?\d+[a-z]?)(?!\w)", re.I | re.ASCII),
+    "table": re.compile(r"(?:表|\btable)\s*([a-z]?\d+(?:[.-]\d+)*[a-z]?|[ivxlcdm]+)(?!\w|[.-]\d)", re.I | re.ASCII),
 }
 
 
@@ -71,19 +77,20 @@ def table_rows(text: str, grid: TableGrid | None = None) -> list[dict]:
 
 def table_named_in_sources(table: dict, refs, sources: dict) -> bool:
     """从实验已登记的正文引用确认补充数表的身份。"""
+    return next(_table_mentions(table, refs, sources), None) is not None
+
+
+def _table_mentions(table, refs, sources):
+    """返回明确指向该表的实验正文。"""
     if table["origin"] != "table":
-        return False
-    labels = _EXHIBITS["table"].findall(table["location"])
-    if not labels:
-        labels = _EXHIBITS["table"].findall(table["section"])
-    if len(labels) != 1:
-        return False
-    wanted = labels[0].casefold()
-    return any(
-        sources[ref]["origin"] == "text"
-        and {item.casefold() for item in _EXHIBITS["table"].findall(sources[ref]["quote"])} == {wanted}
-        for ref in refs
-    )
+        return
+    wanted = _table_number(table)
+    if wanted is not None:
+        for ref in refs:
+            source = sources[ref]
+            if (source["origin"] == "text" and not source["quote"].lstrip().startswith("#")
+                    and _exhibit_id(source["quote"], "table") == wanted):
+                yield source["quote"]
 
 
 def project_table_observations(
@@ -286,6 +293,14 @@ def _project_table(
             column_states[column] = declared[0] if declared else candidates[0]
         elif candidates:
             invalid.add(column)
+    if len(unresolved_columns) == 1 and not invalid and not unmapped:
+        column = next(iter(unresolved_columns))
+        if _comparison_column_matches(
+            column, per_column[column][0], column_states, states, headers,
+            record["sample_states"], sources[ref], run["evidence_ids"], sources,
+        ):
+            column_states[column] = per_column[column][0]
+            unresolved_columns.clear()
     if column_states or unresolved_columns:
         invalid.update(set(results) - column_states.keys() - unresolved_columns)
     results = [column for column in results if column not in invalid]
@@ -297,6 +312,23 @@ def _project_table(
         _add_composite_row_conditions(row_labels, rows, grid, metric, row_condition["name"])
     comparison_rows = {row for row, (_, _, label, _) in row_labels.items() if _RELATIVE_CHANGE_LABEL.search(label)}
     comparisons = _row_comparisons(comparison_rows, row_labels, rows, grid, results, headers)
+    if (
+        "sample_scope" not in mapping and len(states) > 1 and results
+        and not (invalid or unmapped or metric is not None or sample is not None or state_column is not None
+                 or row_bindings or mapping.get("column_states") or column_states or unresolved_columns
+                 or mapping.get("row_condition"))
+        and not any(factors for _, factors in sample_names.values())
+        and not any(
+            member["sample_state_id"] is not None for binding in bindings
+            for member in series_sets.get(binding["series_set_id"], {}).get("series_members", [])
+        )
+        and table_named_in_sources(sources[ref], run["evidence_ids"], sources)
+    ):
+        experiment_level = _experiment_condition_table(
+            headers, rows[grid.header_rows:], conditions, ignored, sample_names,
+            [source["quote"] for key in run["evidence_ids"] if (source := sources[key])["origin"] == "text"
+             and source["section"] == sources[ref]["section"]],
+        )
     curves = _table_curves(
         bindings, series_sets, run, sources, ref, headers, conditions, results if metric is None else [],
         experiment_level, entity_id, curve_sources,
@@ -523,6 +555,120 @@ def _project_table(
     return gaps, positions
 
 
+def _comparison_column_matches(column, target, matched, states, headers, registry, table, refs, sources):
+    """在正文确认的两对象对比中核对唯一剩余的样品列。"""
+    confirmed = [(index, state_id) for index, state_id in matched.items() if state_id is not None]
+    if len(states) != 2 or len(confirmed) != 1 or target in matched.values():
+        return False
+    if any(state_id is None and not _RELATIVE_CHANGE_LABEL.search(headers[index].name)
+           for index, state_id in matched.items()):
+        return False
+    candidate = _key(headers[column].names[-1])
+    if any(candidate in _state_labels(state) for state in registry):
+        return False
+
+    direct_label = headers[confirmed[0][0]].names[-1]
+    alternate_label = headers[column].names[-1]
+    state_names = {state["sample_state_id"]: reported_sample_names(state) for state in registry}
+    owners = defaultdict(set)
+    for state_id, names in state_names.items():
+        for name in names:
+            owners[_key(name)].add(state_id)
+    comparison = re.compile(r"对比|比较|\b(?:compar(?:e|es|ed|ison)|versus|vs\.?)\b", re.I)
+    table_id = _table_number(table)
+    if table_id is None:
+        return False
+    caption_names_both = any(
+        source["page"] == table["page"] and source["section"] == table["section"]
+        and (source["origin"] == "table" or source["quote"].startswith("#"))
+        and _EXHIBITS["table"].match(source["quote"].lstrip("# *\n"))
+        and _exhibit_id(source["quote"], "table") == table_id
+        and mentions_reported_subject(source["quote"], direct_label)
+        and mentions_reported_subject(source["quote"], alternate_label)
+        for source in (sources[ref] for ref in refs)
+    )
+    named_sentences = (
+        sentence for passage in _table_mentions(table, refs, sources)
+        for sentence in re.split(r"[。！？!?；;\n]+|(?<=\.)\s+(?=[A-Z])", passage)
+        if comparison.search(sentence) and _exhibit_id(sentence, "table") == table_id
+        and mentions_reported_subject(sentence, direct_label)
+    )
+    direct_state = confirmed[0][1]
+    for sentence in named_sentences:
+        named = {state_id for state_id, names in state_names.items() for name in names
+                 if len(owners[_key(name)]) == 1 and mentions_reported_subject(sentence, name)}
+        if named == states.keys() and (caption_names_both or mentions_reported_subject(sentence, alternate_label)):
+            return True
+        if named == {direct_state} and caption_names_both and _comparison_description_matches(
+            sentence, alternate_label, states[target], {name for name, ids in owners.items() if ids != {target}},
+        ):
+            return True
+    return False
+
+
+def _comparison_description_matches(sentence, header, state, other_names):
+    """核对对比句中同时含有列名修饰语及唯一状态名称的短语。"""
+    header, sentence = _key(header), _key(sentence)
+    if not re.fullmatch(r"[\u3400-\u9fff]+", header):
+        return False
+    for name in reported_sample_names(state):
+        name = _key(name)
+        if not re.fullmatch(r"[\u3400-\u9fff]+", name):
+            continue
+        shared = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], zip(reversed(header), reversed(name))))
+        if not 2 <= shared <= len(header) - 2:
+            continue
+        for length in range(max(shared + 1, 4), len(name)):
+            suffix = name[-length:]
+            if f"{header[:-shared]}的{suffix}" in sentence and not any(suffix in other for other in other_names):
+                return True
+    return False
+
+
+def _experiment_condition_table(headers, rows, conditions, ignored, samples, passages):
+    """核对原表是由同一实验正文中的条件区分的观测序列。"""
+    if len(rows) < 2 or not conditions:
+        return False
+    continuing = re.compile(
+        r"连续(?:运行|测量|记录|观测|扫描)|继续(?:运行|测量|记录|观测)|逐(?:日|时|分钟)(?:测量|记录|观测)|"
+        r"\b(?:continuously|repeatedly)\s+(?:run|operate|measure|record|monitor|sample)\w*|"
+        r"\b(?:continuous operation|repeated measurements|continued operation)\b", re.I,
+    )
+    divided_by_sample = re.compile(
+        r"(?:不同|独立)(?:的)?(?:样品|样本|试样|试件)|按(?:样品|样本|试样|试件)(?:分组|分行)|"
+        r"(?:每一?个|各个|逐个)(?:样品|样本|试样|试件)|每一?行[^。！？；]{0,20}(?:样品|样本|试样|试件)|"
+        r"\b(?:different|distinct|separate|individual)\s+(?:samples?|specimens?|batches?)\b|"
+        r"\b(?:each (?:sample|specimen|batch)|(?:sample|specimen) per row|each row[^.!?;]{0,30}(?:sample|specimen))\b",
+        re.I,
+    )
+    if not any(continuing.search(passage) for passage in passages) or any(
+        divided_by_sample.search(passage) for passage in passages
+    ):
+        return False
+    names = {name for labels, _ in samples.values() for name in labels if name}
+    if any(
+        _SAMPLE_AXIS_LABEL.search(name) or _key(name) in names
+        for header in headers for name in header.names
+    ) or any(not _note_heading(headers[column].names[-1]) for column in ignored):
+        return False
+
+    values = []
+    for row in rows:
+        levels = []
+        for column in conditions:
+            quantity = read_reported_quantity(row[column], headers[column].unit)
+            if (_key(row[column]) in names or not quantity or quantity["kind"] != "scalar"
+                    or "operator" in quantity):
+                return False
+            levels.append(quantity["value"])
+        values.append(tuple(levels))
+    return len(set(values)) == len(values) and any(
+        len({row[index] for row in values}) > 1
+        and any(mentions_reported_subject(passage, headers[column].names[-1]) for passage in passages)
+        for index, column in enumerate(conditions)
+    )
+
+
 def _table_curves(
     bindings, series_sets, run, sources, ref, headers, conditions, results, experiment_level, entity_id, curve_sources,
 ):
@@ -586,9 +732,7 @@ def _table_curves(
 def _curve_prose_link(binding, series, sources, table_ref, allowed):
     """找出实验原文中同时指向这一图和这一表的单一段落。"""
     figure = _exhibit_id(series["source"].get("figure", ""), "figure")
-    table = _exhibit_id(sources[table_ref]["location"], "table") or _exhibit_id(
-        sources[table_ref].get("section", ""), "table",
-    )
+    table = _table_number(sources[table_ref])
     if not figure or not table:
         return "", None
     for ref in dict.fromkeys([*binding.get("evidence_ids", []), *sorted(allowed)]):
@@ -601,6 +745,15 @@ def _curve_prose_link(binding, series, sources, table_ref, allowed):
             ):
                 return _key(paragraph), ref
     return "", None
+
+
+def _table_number(source):
+    """使用原表位置，只有位置没有表号时才读取所属标题。"""
+    labels = _EXHIBITS["table"].findall(unicodedata.normalize("NFKC", source["location"]))
+    if not labels:
+        return _exhibit_id(source["section"], "table")
+    numbers = {label.casefold() for label in labels}
+    return next(iter(numbers)) if len(numbers) == 1 else None
 
 
 def _exhibit_id(text, kind):
@@ -824,9 +977,8 @@ def _row_matches_state(factors, conditions):
 
 def _state_labels(state):
     """保留登记名称及其原文括注中的可辨别名称。"""
-    labels = [label for label in (state["reported_name"], state.get("state")) if label]
     return {
-        _key(name) for label in labels
+        _key(name) for label in (state["reported_name"], state.get("state")) if label
         for name in [label, *re.split(r"[()（）]", label)] if name.strip()
     }
 

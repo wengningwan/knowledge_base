@@ -40,6 +40,7 @@ from yuxi.knowledge.paper_sources import (
     link_bibliography_evidence,
     printed_page_map,
     read_markdown_paper_sources,
+    reported_sample_names,
 )
 from yuxi.knowledge.paper_structure_review import paper_validation_issues, retain_reported_missing
 from yuxi.knowledge.structure_tables import table_grid
@@ -107,6 +108,7 @@ _GROUNDED_RESULT_RULES = (
     "原文属于实验整体或跨样品时不指定单个样品。源段落含多个指标时分别登记，明确量名和对象。"
     "数值优先用 source_text 的 value_span_id 指向原文，metric 使用原文量名，"
     "quote 逐字复制能证明量名与取值关系的最短原文。对象在紧邻前段时填写 subject_evidence_id。"
+    "拟合主体使用原文中出现的最短完整名称，写在 subject，metric 只写参数名或符号。"
     "段落有 provenance_segments 时，优先按对应句子的编号引用本文结果和引用研究，段落用于补充上下文。"
     "正文量值、单位、范围和限定语照录。表格映射已覆盖的结果交给程序。"
     "区分实测、模型拟合、作者推算、引用限值和解释。"
@@ -132,6 +134,7 @@ _AUDIT_PROMPT = (
     "先从原文找已报告的条件、值、公式和结果子项，再对照当前组装结果和数表覆盖。"
     "已有同一对象、条件、指标和数值的记录不重复输出。"
     "只在有原文位置时补充遗漏观测或 run_details，按目录中的原编号提交。"
+    "有 unresolved_fits 时，逐项对照原文复核曲线、拟合分类、主体、参数量名和原值位置。"
     "无法安全补齐的原文事实记录在 audit_facts，引用可逐字核对的原文及量名、对象。"
     "表格缺少用途或归属时，只对确实需纠正的表提交完整映射。"
     "原文自身矛盾用 reported_conflicts 登记一次，表格 claims 用原格行列，正文 claims 用最短连续原句。"
@@ -335,7 +338,7 @@ async def extract_paper_record(
         if isinstance(item, dict) and isinstance(item.get("evidence_ids"), list):
             audit_refs.update(ref for ref in item["evidence_ids"] if isinstance(ref, str))
     audit_jobs = [("audit", refs, context, None) for refs, context in assembly_audit_jobs(
-        audit_refs, sources, assembly_catalog(final), final, measurements, mappings, table_gaps,
+        audit_refs, sources, assembly_catalog(final), final, measurements, mappings, table_gaps, final_notices,
     )]
     audit_facts, corrections = [], []
     updated = False
@@ -527,7 +530,8 @@ def assembly_catalog(record):
         "materials": material_catalog(record),
         "series": [
             {"series_set_id": item["series_set_id"], "run_id": item["run_id"],
-             "figure": item.get("source", {}).get("figure"), "label": item["series_kind"]}
+             "figure": item.get("source", {}).get("figure"), "label": item["series_kind"],
+             "x_quantity": item["x"]["quantity"], "y_quantity": item["y"]["quantity"]}
             for item in record["series_sets"]
         ],
     }
@@ -575,17 +579,17 @@ def add_assembly_facts(record, answer, notices, batch, sources):
 def grounded_run_subjects(items, collection, detail, sources):
     """核对共用出处或原文明确点出的唯一已登记名称。"""
     identity_field = REGISTRIES[collection]
-    fields = ("reported_name", "state") if collection == "sample_states" else (
-        "reported_name", "canonical_name", "formula_ascii",
-    )
     aliases, owners = defaultdict(dict), defaultdict(set)
     refs = set(detail["evidence_ids"])
     for item in items:
         identity = item[identity_field]
         for ref in refs.intersection(item["evidence_ids"]):
             owners[ref].add(identity)
-        for field in fields:
-            if (label := item.get(field)) and compact_source(label):
+        labels = reported_sample_names(item) if collection == "sample_states" else (
+            item.get(field) for field in ("reported_name", "canonical_name", "formula_ascii")
+        )
+        for label in labels:
+            if label and compact_source(label):
                 aliases[compact_source(label)][identity] = label
     grounded = {next(iter(matches)) for matches in owners.values() if len(matches) == 1}
     for names in aliases.values():
@@ -596,7 +600,7 @@ def grounded_run_subjects(items, collection, detail, sources):
     return grounded
 
 
-def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, gaps):
+def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, gaps, notices):
     """只提交有表格缺口或可定位诊断的原文，携带必要的实验上下文。"""
     published = defaultdict(list)
     for observation in record["observations"]:
@@ -621,6 +625,13 @@ def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, 
     table_gaps = defaultdict(list)
     for gap in gaps:
         table_gaps[gap["evidence_id"]].append(gap)
+    unresolved_fits = defaultdict(list)
+    for notice in notices:
+        if (
+            len(notice) == 3 and (fit := notice[2].get("unresolved_fit"))
+            and fit not in unresolved_fits[fit["evidence_id"]]
+        ):
+            unresolved_fits[fit["evidence_id"]].append(fit)
     by_ref = {item["evidence_ids"][0]: item for item in mappings}
     parents = {fragment: ref for ref, source in sources.items() for fragment in source.get("attribution_refs", ())}
     targets = sorted({parents.get(ref, ref) for ref in refs & sources.keys()},
@@ -654,6 +665,7 @@ def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, 
         yield inputs, {
             **catalog, "verified_results": {ref: published[ref] for ref in visible if ref in published},
             "table_coverage": tables,
+            "unresolved_fits": [fit for ref in visible for fit in unresolved_fits.get(ref, ())],
             "experiments": owners,
             "series": [series for series in catalog["series"] if series["run_id"] in run_ids],
         }
@@ -905,9 +917,12 @@ def publish_run_results(record, notices):
             name = unicodedata.normalize("NFKC", fit["name"])
             metric = unicodedata.normalize("NFKC", proof.get("metric", member["metric_id"]))
             if not re.search(rf"(?<![a-zA-Z0-9_]){re.escape(name)}(?![a-zA-Z0-9_])", metric):
-                notices.append(("unverified_fit_parameter", "拟合参数名无法与已核对的原文量名对应。",
-                                {"collection": "observations", "record": observation}))
-                continue
+                if "metric" not in proof:
+                    notices.append(("unverified_fit_parameter", "拟合参数名无法与已核对的原文量名对应。",
+                                    {"collection": "observations", "record": observation}))
+                    continue
+                name = metric
+                fit["name"] = proof["metric"]
             subject = proof.get("subject")
             if "source_cell" in member:
                 subject = states.get(observation.get("sample_state_id")) or entities.get(

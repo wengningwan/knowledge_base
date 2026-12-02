@@ -154,11 +154,38 @@ def ground_paper_results(
     measurements: dict[str, list[Measurement]] = {}
     rows_by_run: dict[str, list[TableMeasurement]] = defaultdict(list)
     proposed_subjects = defaultdict(set)
+    condition_targets = {}
+    fit_subjects_by_run = defaultdict(set)
+    fit_curves_by_run = defaultdict(set)
+    fit_curves_by_source = defaultdict(set)
     for observation in record["observations"]:
+        run_id, series_id = observation["run_id"], observation.get("series_set_id")
         for result in observation.get("results", [observation]):
-            if (anchor := result.get("source_text")) and (subject := anchor.get("subject")):
-                key = "fit" if "fit_result" in result else _name(anchor["metric"], case_sensitive=True)
-                proposed_subjects[observation["run_id"], key].add(subject)
+            if not (anchor := result.get("source_text")):
+                continue
+            fit = "fit_result" in result
+            if fit and series_id:
+                fit_curves_by_run[run_id].add(series_id)
+                fit_curves_by_source[run_id, anchor["evidence_id"]].add(series_id)
+            if subject := anchor.get("subject"):
+                key = "fit" if fit else _name(anchor["metric"], case_sensitive=True)
+                proposed_subjects[run_id, key].add(subject)
+    fit_label = re.compile(r"拟合|回归|\b(?:fit(?:ted|ting)?|regression)\b", re.I)
+    for run_id, curve_ids in fit_curves_by_run.items():
+        kinds = {_name(series_by_id[series_id]["series_kind"]) for series_id in curve_ids if series_id in series_by_id}
+        for series_id in runs[run_id]["series_set_ids"]:
+            if series := series_by_id.get(series_id):
+                kind = series["series_kind"]
+                if _name(kind) in kinds or fit_label.search(kind):
+                    curve_ids.add(series_id)
+    for observation in record["observations"]:
+        run_id, series_id = observation["run_id"], observation.get("series_set_id")
+        if series_id in fit_curves_by_run[run_id] and any(
+            "fit_result" in result for result in observation.get("results", [observation])
+        ):
+            targets = _fit_condition_targets(observation, fit_curves_by_run[run_id], series_by_id)
+            condition_targets[observation["observation_id"]] = targets
+            fit_subjects_by_run[run_id].update(targets)
     kept = []
     for observation in record["observations"]:
         run = runs[observation["run_id"]]
@@ -181,12 +208,27 @@ def ground_paper_results(
                     if ref not in result["evidence_ids"] or (subject_ref and subject_ref not in result["evidence_ids"]):
                         reason = "所引正文位置不在候选事实的出处中。"
                     else:
-                        grounded, reason = _ground_prose(
-                            anchor, result, observation, run, samples, sources[ref], subjects,
-                            sources[subject_ref] if subject_ref and subject_ref != ref else None,
-                        )
-                        if grounded:
-                            result = {**result, **grounded}
+                        subject_source = sources[subject_ref] if subject_ref and subject_ref != ref else None
+                        if fit:
+                            targets = condition_targets.get(observation["observation_id"], {})
+                            restored = _restore_fit_subject(anchor, sources[ref], subject_source, targets)
+                            if restored:
+                                anchor, subject_source = restored, None
+                                literal = _prose_label(anchor["subject"])
+                                subjects = {name for name in subjects if not literal.search(_number_text(name))}
+                                subjects |= fit_subjects_by_run[run["run_id"]]
+                            if any(target != observation.get("series_set_id") for target in targets.values()):
+                                reason = "拟合条件中的对象与原文主体或关联曲线不一致。"
+                            if not anchor.get("subject") and (
+                                fit_subjects_by_run[run["run_id"]] or len(fit_curves_by_source[run["run_id"], ref]) > 1
+                            ):
+                                reason = "需从原文确认所选拟合数值的对象。"
+                        if not reason:
+                            grounded, reason = _ground_prose(
+                                anchor, result, observation, run, samples, sources[ref], subjects, subject_source,
+                            )
+                            if grounded:
+                                result = {**result, **grounded}
                 if not reason:
                     checked, reason = _ground_result(result, observation, run, samples, sources, tables)
             except (InvalidOperation, OverflowError):
@@ -196,10 +238,16 @@ def ground_paper_results(
             if not checked:
                 rejected = {key: value for key, value in result.items() if key != "fit_result"}
                 candidate = {**observation, "results": [rejected]} if grouped else rejected
+                details = {"collection": "observations", "record": candidate}
+                if fit and anchor:
+                    details["unresolved_fit"] = {
+                        **anchor, "run_id": run["run_id"], "series_set_id": observation.get("series_set_id"),
+                        "fit_result": result["fit_result"], "reason": reason,
+                    }
                 notices.append((
                     "unverified_observation",
                     f'{observation["observation_id"]} 的 {result["metric_id"]} 无法核对。{reason}',
-                    {"collection": "observations", "record": candidate},
+                    details,
                 ))
                 continue
             member = {key: value for key, value in result.items() if key != "source_cell" or "fit_result" in result}
@@ -236,6 +284,39 @@ def ground_paper_results(
                 refs.append(observation["observation_id"])
     _ground_curve_points(record["series_sets"], rows_by_run, sources, tables, notices)
     return measurements, notices
+
+
+def _fit_condition_targets(observation, curve_ids, series_by_id):
+    """识别只在同一实验的一条拟合曲线中出现的报告条件名称。"""
+    curve_labels = {
+        series_id: (*_fit_series_labels(series, observation)[1:], _number_text(series["x"]["quantity"] or ""))
+        for series_id in curve_ids if (series := series_by_id.get(series_id))
+    }
+    targets = {}
+    for condition in observation["conditions"].values():
+        value = condition.get("value")
+        if not isinstance(value, str) or condition.get("unit") or not (key := _name(value, case_sensitive=True)):
+            continue
+        pattern = _prose_label(value)
+        matches = [series_id for series_id, labels in curve_labels.items() if any(pattern.search(label) for label in labels)]
+        if len(matches) == 1:
+            targets[key] = value, matches[0]
+    return dict(targets.values())
+
+
+def _restore_fit_subject(anchor, source, subject_source, targets):
+    """主体缺失或不在原文时，以正文和曲线共同指明的唯一对象补齐。"""
+    if subject := anchor.get("subject"):
+        pattern = _prose_label(subject)
+        if any(pattern.search(_number_text(item["quote"])) for item in (source, subject_source) if item):
+            return None
+
+    if len(targets) != 1:
+        return None
+    label = next(iter(targets))
+    if not _prose_label(label).search(_number_text(source["quote"])):
+        return None
+    return {**anchor, "subject": label, "subject_evidence_id": anchor["evidence_id"]}
 
 
 def _ground_result(result, observation, run, samples, sources, tables) -> tuple[list[Measurement], str]:

@@ -105,6 +105,22 @@ def compact_source(text: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", folded).replace("\u00ad", "")).casefold()
 
 
+def reported_sample_names(state: dict) -> set[str]:
+    """取登记名称和可在正文中独立识别样品的名称括注。"""
+    reported = unicodedata.normalize("NFKC", state["reported_name"])
+    names = {label for label in (state["reported_name"], state.get("state")) if label}
+    base = re.sub(r"\([^()]+\)", "", reported).strip()
+    if base != reported and base:
+        names.add(base)
+    for match in re.finditer(r"\(([^()]+)\)", reported):
+        alias = match[1].strip()
+        if re.fullmatch(r"[A-Z][A-Z0-9_-]+", alias) or (
+            re.fullmatch(r"[\u3400-\u9fff]{3,}", alias) and alias[-2:] in base
+        ):
+            names.add(alias)
+    return names
+
+
 def printed_page_map(document: dict, pages: list[str], parse_assets: dict | None) -> dict[str, int]:
     """从首页字面页范围与同次解析页序恢复可核对的印刷页码。"""
     page_range = re.fullmatch(r"\s*(\d+)\s*[-–—−]\s*(\d+)\s*", document.get("pages") or "")
@@ -360,14 +376,17 @@ def _link_visual_sources(markdown: str, entries: list[dict], figures: list[dict]
             left = min(entry["end_char"], item["end_char"])
             right = max(entry["start_char"], item["start_char"])
             pages = {item["page"], entry["page"]} - {None}
+            caption = (item["origin"], item["location"]) if _is_visual_caption(item) else None
+            if caption is None and item["origin"] == "text" and _HEADING.match(item["quote"]):
+                caption = _caption_location(item["quote"])
             if (
-                len(pages) <= 1 and item["origin"] == entry["origin"]
-                and _is_visual_caption(item) and not markdown[left:right].strip()
+                len(pages) <= 1 and caption and caption[0] == entry["origin"] and not markdown[left:right].strip()
                 and _same_visual_column(entry.get("bbox"), item.get("bbox"))
             ):
-                captions.append(item)
+                captions.append((item["start_char"], caption[1]))
         if len(captions) == 1:
-            nearby_bodies[captions[0]["start_char"]].append((entry, captions[0]["location"]))
+            start, location = captions[0]
+            nearby_bodies[start].append((entry, location))
     for candidates in nearby_bodies.values():
         if len(candidates) == 1:
             entry, location = candidates[0]
