@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 4
 READABLE_STRUCTURE_VERSIONS = (2, 3, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v1"
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v2"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",

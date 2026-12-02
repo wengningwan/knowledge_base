@@ -131,6 +131,8 @@ def project_table_observations(
         mapping = proposals[0]
         run = runs.get(mapping["run_id"])
         entity = mapping.get("entity_id")
+        if entity == mapping["run_id"] and mapping.get("sample_scope") == "experiment" and not mapping["result_columns"]:
+            entity = None
         if (
             len(proposals) != 1 or run is None or ref not in run["evidence_ids"]
             or entity is not None and entity not in run["species_entity_ids"] and entity not in materials

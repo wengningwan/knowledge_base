@@ -93,8 +93,10 @@ _METHOD_PROMPT = (
     "仅填写 catalog.experiments 内的实验做法，每个登记编号返回一条 experiment_runs。"
     "依据原文区分操作、拟合和推算，input_run_ids 引用确实用于计算的输入实验。"
     "登记实际仪器、装置、操作、共同条件、计算设置、公式和参数定义。使用材料目录中的样品状态和物质编号。"
+    "介质字段的 entity_id 只引用 chemical_entities。仅登记为样品或材料的试验用水等对象保留在样品、"
+    "方法或条件里，省略无法指向物质编号的可选介质条目。"
     "field_sources 为实际报告的字段指向最短连续原文或表格原格。"
-    "table_mappings 只填写单行运行参数表，result_columns 返回空数组。"
+    "table_mappings 只填写单行运行参数表，result_columns 返回空数组。仅描述实验整体条件时省略 entity_id。"
     "通过 evidence_attributions 区分本文、引用、混合和未知来源。"
     + _TABLE_RULES
 )
@@ -322,7 +324,7 @@ async def extract_paper_record(
     for run in runs_without_results(final, planned_runs):
         audit_refs.update(run["results"]["evidence_ids"])
     for notice in [*notices, *final_notices]:
-        if len(notice) < 3:
+        if len(notice) < 3 or notice[0] == "invalid_run_medium_reference":
             continue
         detail = notice[2]
         if ref := detail.get("evidence_id"):
@@ -1101,6 +1103,8 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
                    or set(run.get("input_run_ids", ())) - catalog["possible_input_runs"].keys()
                    or evidence_references(run) - scoped_refs[run["run_id"]] for run in result["experiment_runs"]):
                 raise ValueError("做法批次包含不属于该实验的出处、样品、物质或输入实验")
+            for run in result["experiment_runs"]:
+                discard_invalid_run_media(run, species_ids, notices)
         scoped_observations = {item["observation_id"] for item in result.get("observations", ())
                                if item.get("run_id") in planned_ids
                                and evidence_references(item) <= scoped_refs[item["run_id"]]}
@@ -1136,6 +1140,34 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
             notices.append(("empty_experiment_results", f"{catalog['main_experiment']} 尚未提取到结果。",
                             {"evidence_id": payload["sources"][0]["evidence_id"]}))
     return result, notices
+
+
+def discard_invalid_run_media(run, species_ids, notices):
+    """去掉物质编号失配的可选介质，保留其所属实验。"""
+    invalid_fields = []
+    for field in ("probe", "free_space_measurement", "atmosphere"):
+        if field in run and run[field]["entity_id"] not in species_ids:
+            del run[field]
+            invalid_fields.append(field)
+
+    for field in ("feed", "adsorptives"):
+        if field not in run:
+            continue
+        members = run[field]
+        valid = [item for item in members if item["entity_id"] in species_ids]
+        if len(valid) != len(members):
+            invalid_fields.append(field)
+            if valid:
+                run[field] = valid
+            else:
+                del run[field]
+
+    if invalid_fields:
+        notices.append((
+            "invalid_run_medium_reference",
+            f'实验「{run["method"][:80]}」的可选介质编号不属于物质名录，已清理 {", ".join(invalid_fields)} 中的错误项。',
+            {"collection": "experiment_runs", "record": {"run_id": run["run_id"], "evidence_ids": run["evidence_ids"]}},
+        ))
 
 
 def apply_preparation_factors(record: dict, notices: list) -> None:
