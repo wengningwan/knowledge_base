@@ -23,6 +23,7 @@ from yuxi.knowledge.adsorption_contract import (
     remap_record_ids,
     stage_schema,
     validate_references,
+    validate_shared_sample_registry,
     validate_shape,
 )
 from yuxi.knowledge.adsorption_review import project_experiment_cards
@@ -84,6 +85,7 @@ _INVENTORY_PROMPT = (
 _SHARED_PROMPT = (
     "只登记全篇共用题录、物质、材料、配方、样品状态及制备。"
     "为原文能区分的物质和状态分配唯一编号，重复提及沿用同一编号。"
+    "前序状态必须在本次返回的 sample_states 中登记，字段出处路径中的参数名按 JSON Pointer 转义，~ 写为 ~0，/ 写为 ~1。"
     "制备记录保留原料、步骤、装置和条件。供货样品仅记录原文已有的配方、状态和已报告的制备资料。"
     "题录采用输入 document_id，页码映射返回空对象。bibliography_sources 逐字段提交实际引文，"
     "年份、卷号、稿件日期和页范围保留足以区分出版信息的原文上下文，作者跨来源时逐处登记。"
@@ -324,7 +326,7 @@ async def extract_paper_record(
     for run in runs_without_results(final, planned_runs):
         audit_refs.update(run["results"]["evidence_ids"])
     for notice in [*notices, *final_notices]:
-        if len(notice) < 3 or notice[0] == "invalid_run_medium_reference":
+        if len(notice) < 3 or notice[0] in {"invalid_run_medium_reference", "unverified_sample_field_source"}:
             continue
         detail = notice[2]
         if ref := detail.get("evidence_id"):
@@ -1083,6 +1085,7 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
         used_ids = {item[REGISTRIES[name]] for name in result.keys() & REGISTRIES.keys() for item in result[name]}
         if used_ids.intersection(catalog["reserved_run_ids"]):
             raise ValueError("共用资料编号与已登记实验编号重复")
+        validate_shared_sample_registry(result, record_id=payload["record_id"], evidence_ids=set(sources), notices=notices)
     elif stage.startswith(("methods-", "results-", "audit-")):
         planned_ids = {run["run_id"] for run in catalog["experiments"]}
         methods = stage.startswith("methods-")

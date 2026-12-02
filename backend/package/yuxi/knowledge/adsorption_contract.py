@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from copy import deepcopy
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from importlib.resources import files
@@ -12,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 4
 READABLE_STRUCTURE_VERSIONS = (2, 3, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v2"
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v3"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -320,12 +321,17 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
         validator = Draft202012Validator(
             {**shape["items"], "$defs": schema["$defs"]}, format_checker=Draft202012Validator.FORMAT_CHECKER,
         )
+        if name == "sample_states":
+            field_sources = schema["$defs"]["paper_state"]["properties"]["field_sources"]["items"]
+            sample_source_validator = Draft202012Validator({**field_sources, "$defs": schema["$defs"]})
         if name == "series_sets":
             point_schema = schema["$defs"]["paper_series_member"]["properties"]["data_points"]["items"]
             point_validator = Draft202012Validator({**point_schema, "$defs": schema["$defs"]})
         child_field = _INDEPENDENT_MEMBERS.get(name)
         for index, item in enumerate(candidate, 1):
             location = f"{stage} 的 {name} 第 {index} 条"
+            if name == "sample_states" and isinstance(item, dict) and "field_sources" in item:
+                item = _filter_sample_field_sources(item, sample_source_validator, source_ids, notices, location)
             if name == "series_sets" and isinstance(item, dict) and isinstance(item.get("series_members"), list):
                 for member in item["series_members"]:
                     if not isinstance(member, dict) or not isinstance(member.get("data_points"), list):
@@ -419,6 +425,37 @@ def validate_references(record: dict) -> None:
             raise ValueError("规范 JSON 中实验和曲线的双向编号不一致")
 
 
+def validate_shared_sample_registry(shared: dict, *, record_id: str, evidence_ids: set[str], notices: list[Notice]) -> None:
+    """在并行提取前核对已提交的样品及其必要引用。"""
+    for kind, message, *details in notices:
+        if (kind in {"invalid_record_shape", "invalid_evidence_reference", "invalid_sample_state_id"}
+                and details and details[0].get("collection") == "sample_states"):
+            raise ValueError(f"共用资料有样品状态未通过校验。{message}")
+
+    lineage = {state["sample_state_id"]: state.get("parent_state_ids", []) for state in shared["sample_states"]}
+    route_targets = {target for route in shared["synthesis_routes"] for target in route["target_sample_state_ids"]}
+    if missing := route_targets - lineage.keys():
+        raise ValueError(f"共用资料的制备目标样品未登记：{', '.join(sorted(missing))}。")
+    if not lineage:
+        return
+    try:
+        TopologicalSorter(lineage).prepare()
+    except CycleError as error:
+        raise ValueError("共用资料的样品前序状态形成循环。") from error
+
+    # 使用成品的剔除规则追踪样品是否因前序状态、批次或制备路线失效而消失。
+    candidate = {
+        **{name: deepcopy(shared.get(name, [])) for name in REGISTRIES},
+        "record_id": record_id,
+        "document": shared["document"],
+        "evidence": [{"evidence_id": ref} for ref in evidence_ids],
+    }
+    filter_record_references(candidate, [])
+    lost = lineage.keys() - {state["sample_state_id"] for state in candidate["sample_states"]}
+    if lost:
+        raise ValueError(f"共用资料的样品关联无效，请核对批次、前序状态和制备路线：{', '.join(sorted(lost))}。")
+
+
 def evidence_references(value: object) -> set[str]:
     """收集需从本次解析正文物化的出处编号。"""
     refs = set()
@@ -457,6 +494,33 @@ def remap_record_ids(value: dict | list, ids_by_type: dict[str, dict[str, str]])
 def field_pointer(*parts: str) -> str:
     """生成同一记录内的 JSON Pointer，保留论文原始字段名。"""
     return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in parts)
+
+
+def _filter_sample_field_sources(item, validator, source_ids, notices, location):
+    """修正可唯一定位的参数路径并独立隔离错误出处。"""
+    factors = item.get("state_factors")
+    paths = {}
+    if isinstance(factors, dict):
+        paths = {f"/state_factors/{name}": field_pointer("state_factors", name) for name in factors}
+    known_paths = {field_pointer(name) for name in item.keys() - {"evidence_ids", "field_sources", "state_factors"}}
+    known_paths.update(paths.values())
+
+    raw_hints = item["field_sources"]
+    accepted = []
+    for index, hint in enumerate(raw_hints if isinstance(raw_hints, list) else [None], 1):
+        path = hint.get("path") if isinstance(hint, dict) else None
+        if isinstance(path, str) and path in paths and path not in known_paths:
+            hint = {**hint, "path": paths[path]}
+        if validator.is_valid(hint) and hint["path"] in known_paths and hint["evidence_id"] in source_ids:
+            accepted.append(hint)
+            continue
+        label = path[:160] if isinstance(path, str) and path else f"第 {index} 项"
+        notices.append(("unverified_sample_field_source", f"{location}的字段出处 {label} 待核对。",
+                        {"collection": "sample_states", "record": {
+                            "sample_state_id": item.get("sample_state_id"),
+                            "evidence_ids": item.get("evidence_ids", []),
+                        }}))
+    return {**item, "field_sources": accepted}
 
 
 def _reference_problems(record: dict, *, notices: list[Notice] | None = None) -> dict[RecordPosition, str]:
