@@ -353,7 +353,7 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
                 if subject and owner != subject_name:
                     continue
                 if own_keys and owner not in own_keys and any(
-                    _mentions_sample(text[start:end], name) for name in other_names
+                    mentions_reported_subject(text[start:end], name) for name in other_names
                 ):
                     continue
                 if len(group) > 1 and not subject:
@@ -365,7 +365,7 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
                 if state_scope:
                     name, factors = state_scope
                     context = _compact(text[clause_start:label.start()])
-                    if not _mentions_sample(scope, name) and not any(factor.search(context) for factor in factors):
+                    if not mentions_reported_subject(scope, name) and not any(factor.search(context) for factor in factors):
                         reason = "所引分句不能区分同批次的样品状态。"
                         continue
                 if measured and (
@@ -705,7 +705,7 @@ def _prose_references(raw, metric, expected, unit, observation, run, samples, re
                 parsed, suffix = _numeric_cell(right.strip("$ "))
                 if not equals or _name(name) != _name(metric) or parsed != expected or _unit_key(suffix) != _unit_key(unit):
                     continue
-            competing_samples = own_names and any(_mentions_sample(sentence, name) for name in other_names)
+            competing_samples = own_names and any(mentions_reported_subject(sentence, name) for name in other_names)
             if competing_samples and _RESPECTIVE.search(sentence):
                 continue
             sentence = _number_text(sentence)
@@ -718,8 +718,8 @@ def _prose_references(raw, metric, expected, unit, observation, run, samples, re
                 suffix = re.split(clauses, sentence[end:], maxsplit=1)[0]
                 statement = prefix + sentence[start:end] + suffix
                 if competing_samples and (
-                    not any(_mentions_sample(statement, name) for name in own_names)
-                    or any(_mentions_sample(statement, name) for name in other_names)
+                    not any(mentions_reported_subject(statement, name) for name in own_names)
+                    or any(mentions_reported_subject(statement, name) for name in other_names)
                 ):
                     continue
                 if expected and _unit_key(unit) and not _number_unit_present(
@@ -1015,8 +1015,8 @@ def _literal_pattern(raw: str) -> re.Pattern | None:
     return re.compile(left + re.escape(literal) + right)
 
 
-def _mentions_sample(text: str, name: str) -> bool:
-    """按样品名边界匹配，避免编号前缀混淆。"""
+def mentions_reported_subject(text: str, name: str) -> bool:
+    """按原文对象名边界匹配，避免编号前缀混淆。"""
     name = r"\s*".join(re.escape(part) for part in _number_text(name).casefold().split())
     return bool(name and re.search(rf"(?<![a-z0-9_-]){name}(?![a-z0-9_-])", _number_text(text).casefold()))
 

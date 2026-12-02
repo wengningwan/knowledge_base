@@ -88,7 +88,7 @@ def table_named_in_sources(table: dict, refs, sources: dict) -> bool:
 
 def project_table_observations(
     record: dict, sources: dict, mappings: list[dict], measurements: dict[str, list[Measurement]],
-    notices: list,
+    notices: list, *, shared_tables: set[str],
 ) -> tuple[list[dict], set[tuple[str, str]], list[dict]]:
     """按原表位置取数，返回诊断、有效表格和局部补读位置。"""
     runs = {item["run_id"]: item for item in record["experiment_runs"]}
@@ -104,7 +104,9 @@ def project_table_observations(
 
     issues, gaps, resolved_cells = [], [], {}
     covered_tables = set()
-    table_refs = dict.fromkeys([*by_source, *(ref for ref, source in sources.items() if source["origin"] == "table")])
+    table_refs = dict.fromkeys([
+        *by_source, *(ref for ref, source in sources.items() if source["origin"] == "table" and ref not in shared_tables),
+    ])
     curve_sources = defaultdict(set)
     for ref, proposals in by_source.items():
         for mapping in proposals:

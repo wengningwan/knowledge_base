@@ -102,6 +102,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                     key: value for key, value in coverage.items()
                     if key not in {
                         "manual_review", "review_candidates", "canonical", "correction_tasks", "numeric_issue_candidates",
+                        "experiment_inventory",
                     }
                 },
                 "message": revision.error_message or "", "cards": [], "evidence": [],
@@ -114,6 +115,8 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
             if source_sha256(markdown) != revision.source_sha256:
                 result.update(status="stale", message="正文内容与抽取版本不一致，请重新入库。")
                 return result
+            if "experiment_inventory" in coverage:
+                result["coverage"]["experiment_inventory"] = coverage["experiment_inventory"]
             if revision.status == "draft":
                 result["cards"], result["evidence"] = await repo.read_result(session, revision)
                 result["canonical_available"] = (
@@ -402,8 +405,9 @@ async def run_knowledge_structure(context):
                 chunks.append({"chunk_index": chunk.chunk_index, "source_spans": source.get("source_spans")})
     await control.check_cancelled()
     result = await extract_paper_record(
-        markdown, file_id=revision.file_id, model_spec=revision.model_spec,
-        parse_assets=parse_assets, chunks=chunks, control=control,
+        markdown, file_id=revision.file_id, source_hash=revision.source_sha256, model_spec=revision.model_spec,
+        parse_assets=parse_assets, chunks=chunks, reuse_batches=context.payload.get("reuse_batches", False),
+        control=control,
     )
     await control.check_cancelled()
     # 使用现有文件操作锁与 Task lease 事务，排除正文发布与迟到写入。
@@ -452,6 +456,19 @@ class StructureTaskControl:
         await self.context.set_progress(progress, message)
         logger.info("[knowledge_structure] task_id={} progress={}% {}", self.task_id, progress, message)
 
+    async def publish_inventory(self, inventory):
+        """发布仍由当前任务拥有的实验清单及分组进度。"""
+        async with KnowledgeFileRepository().lock_file_operation(self.kb_id, self.file_id, self):
+            async def save(session, task):
+                """在写入清单前核对 lease 行上的取消标记。"""
+                if task.cancel_requested:
+                    raise asyncio.CancelledError("实验抽取已取消")
+                await KnowledgeStructureRepository().save_experiment_inventory(
+                    session, task_id=self.task_id, uid=self.context.payload["operator_id"], inventory=inventory,
+                )
+
+            await self.context.run_owned_transaction(save)
+
     def remaining_seconds(self) -> float:
         """用当前任务的单调时钟截止时间限制诊断写入等待。"""
         deadline = self.context.deadline
@@ -477,7 +494,7 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
             return None
     task = await tasker.create_in_session(
         session, name=f"实验卡片：{file.filename}", task_type=TASK_TYPE,
-        payload={"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id},
+        payload={"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": force},
     )
     await repo.create_revision(
         session, task_id=task.id, file=file, model_spec=model_spec,

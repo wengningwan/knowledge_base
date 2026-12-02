@@ -125,6 +125,14 @@ class KnowledgeStructureRepository:
         revision.updated_at = utc_now()
         await session.flush()
 
+    async def save_experiment_inventory(self, session, *, task_id, uid, inventory):
+        """在当前 Task lease 内更新本修订的实验清单与提取进度。"""
+        revision, _file = await self.require_input(session, task_id=task_id, uid=uid, lock=True)
+        if revision.status != "pending":
+            raise StructureConflictError("实验草稿已结束")
+        revision.coverage = {**(revision.coverage or {}), "experiment_inventory": inventory}
+        revision.updated_at = utc_now()
+
     async def finish_success(self, session, task, result):
         """与 Task success 同事务把已保存候选标记为机器草稿。"""
         revision, _file = await self.require_input(

@@ -10,6 +10,8 @@ Owner：backend/package/yuxi/knowledge/structure.py
 
 ## 提案
 
+主实验分组、分批提取及局部复核见[按主实验分批提取论文结构化数据](2026-12-01-paper-experiment-scoped-extraction.md)。
+
 ### 实现方案
 
 结构化任务读取冻结 Markdown 及已绑定的 Paper 分块位置。程序按源文本范围覆盖题录、正文、表、图注和公式，凭同次解析记录填写可确认的 PDF 页码。已有插图解释只补充本次解析中已完成的图文信息，Markdown 正文和关联数表提供精确结果。该流程复用知识库入库模型和原任务修订。

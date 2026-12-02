@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 4
 READABLE_STRUCTURE_VERSIONS = (2, 3, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-source-assembly-v1"
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v1"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -60,6 +60,18 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
     nonempty_text = {"type": "string", "minLength": 1}
     record_id_ref = {"$ref": "#/$defs/record_identifier"}
     evidence_ids_ref = {"$ref": "#/$defs/evidence_identifiers"}
+    source_scope = {
+        "type": "object", "required": ["evidence_ids"], "additionalProperties": False,
+        "properties": {"evidence_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True}},
+    }
+    inventory_run = {
+        "type": "object", "required": ["run_id", "name", "methods", "results"], "additionalProperties": False,
+        "properties": {
+            "run_id": record_id_ref, "name": nonempty_text, "methods": source_scope, "results": source_scope,
+        },
+        "anyOf": [{"properties": {side: {"properties": {"evidence_ids": {"minItems": 1}}}}}
+                  for side in ("methods", "results")],
+    }
     evidence_fields = schema["$defs"]["evidence"]["properties"]
     table_index = {"type": "integer", "minimum": 0}
     table_indices = {"type": "array", "items": table_index}
@@ -89,12 +101,19 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         },
     }
     internal_items = {
+        "experiment_inventory": {
+            "type": "object", "required": ["name", "runs"], "additionalProperties": False,
+            "properties": {
+                "name": nonempty_text, "runs": {"type": "array", "minItems": 1, "items": inventory_run},
+            },
+        },
         "run_details": {
             "type": "object", "required": ["run_id", "evidence_ids"], "additionalProperties": False,
             "properties": {
                 "run_id": record_id_ref, "evidence_ids": evidence_ids_ref,
                 **{name: schema["$defs"]["paper_run"]["properties"][name] for name in (
                     "conditions", "parameter_definitions", "calculation_settings", "equation_reported",
+                    "sample_state_ids", "species_entity_ids",
                 )},
                 "field_sources": field_sources,
             },
@@ -163,7 +182,10 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
             if name in internal_items else schema["properties"][name]
         )
         for name in fields
+        if name != "shared_sources"
     }
+    if "shared_sources" in fields:
+        properties["shared_sources"] = source_scope
     definitions = {}
     derived_fields = {
         "paper_document": {"field_evidence"},
