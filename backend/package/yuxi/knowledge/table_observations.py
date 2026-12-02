@@ -102,7 +102,8 @@ def project_table_observations(
     series_sets = {item["series_set_id"]: item for item in record["series_sets"]}
     states = {item["sample_state_id"]: item for item in record["sample_states"]}
     batches = {item["sample_batch_id"]: item for item in record["sample_batches"]}
-    materials = {item["material_id"] for item in record["material_identities"]}
+    materials = {item["material_id"]: item for item in record["material_identities"]}
+    entities = {item["entity_id"]: item for item in record["chemical_entities"]}
     by_source = defaultdict(list)
     for mapping in mappings:
         proposals = by_source[mapping["evidence_ids"][0]]
@@ -137,18 +138,22 @@ def project_table_observations(
             continue
         mapping = proposals[0]
         run = runs.get(mapping["run_id"])
+        if len(proposals) != 1 or run is None or ref not in run["evidence_ids"]:
+            gaps.extend(_unmapped_table(ref, None, text, grid, headers, "数表归属的实验或物质无法唯一确认。"))
+            continue
+
+        original_scope = {sample_id: states[sample_id] for sample_id in run["sample_state_ids"]}
         entity = mapping.get("entity_id")
         if entity == mapping["run_id"] and mapping.get("sample_scope") == "experiment" and not mapping["result_columns"]:
             entity = None
-        if (
-            len(proposals) != 1 or run is None or ref not in run["evidence_ids"]
-            or entity is not None and entity not in run["species_entity_ids"] and entity not in materials
+        if entity in materials or (
+            entity is not None and entity not in run["species_entity_ids"]
+            and _is_column_material(mapping, entities.get(entity), original_scope, batches, materials)
         ):
-            run_id = run["run_id"] if len(proposals) == 1 and run and ref in run["evidence_ids"] else None
-            gaps.extend(_unmapped_table(ref, run_id, text, grid, headers, "数表归属的实验或物质无法唯一确认。"))
-            continue
-        if entity in materials:
             mapping = {key: value for key, value in mapping.items() if key != "entity_id"}
+        elif entity is not None and entity not in run["species_entity_ids"]:
+            gaps.extend(_unmapped_table(ref, run["run_id"], text, grid, headers, "数表归属的实验或物质无法唯一确认。"))
+            continue
 
         if not mapping["result_columns"] and len(grid.rows) == grid.header_rows + 1:
             positions = _project_condition_table(mapping, text, grid, headers, run)
@@ -160,7 +165,6 @@ def project_table_observations(
             continue
 
         bindings = mapping.get("curve_bindings", [])
-        original_scope = {sample_id: states[sample_id] for sample_id in run["sample_state_ids"]}
         table_gaps, positions = _project_table(
             record, measurements, mapping, text, grid, headers, run, original_scope, batches,
             bindings, series_sets, sources, curve_sources,
@@ -190,6 +194,30 @@ def project_table_observations(
         if "row" not in gap:
             issues.append(_issue(gap["evidence_id"], gap["reason"], gap.get("run_id")))
     return issues, covered_tables, gaps
+
+
+def _is_column_material(mapping, entity, states, batches, materials):
+    """识别以物质编号重复填写的样品列共同材料。"""
+    if entity is None or mapping.get("sample_scope") == "experiment":
+        return False
+    bindings = mapping.get("column_states", ())
+    columns = {item["column"] for item in bindings}
+    sample_ids = {item["sample_state_id"] for item in bindings} - {None}
+    if (
+        len(sample_ids) < 2 or not sample_ids <= states.keys() or len(columns) != len(bindings)
+        or not columns <= set(mapping["result_columns"])
+    ):
+        return False
+    material_ids = {batches[states[sample_id]["sample_batch_id"]]["material_id"] for sample_id in sample_ids}
+    name = _key(entity["reported_name"])
+    if len(material_ids) != 1 or not name:
+        return False
+    evidence = set(entity["evidence_ids"])
+    matches = {
+        key for key, item in materials.items()
+        if _key(item["reported_family_name"]) == name and evidence.intersection(item["evidence_ids"])
+    }
+    return matches == material_ids
 
 
 def _project_condition_table(mapping, text, grid, headers, run):
