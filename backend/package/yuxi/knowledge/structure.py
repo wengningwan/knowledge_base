@@ -44,7 +44,14 @@ from yuxi.knowledge.paper_sources import (
 )
 from yuxi.knowledge.paper_structure_review import paper_validation_issues, retain_reported_missing
 from yuxi.knowledge.structure_tables import table_grid
-from yuxi.knowledge.table_observations import project_table_observations, table_columns, table_named_in_sources, table_rows
+from yuxi.knowledge.table_observations import (
+    normalize_table_curve_materials,
+    project_sample_baselines,
+    project_table_observations,
+    table_columns,
+    table_named_in_sources,
+    table_rows,
+)
 from yuxi.models.chat import ModelRequestError, select_model
 from yuxi.services.pdf_model_execution import InvalidPdfModelResponse, PdfModelExecutor, run_pdf_workers
 from yuxi.utils.datetime_utils import utc_now
@@ -86,6 +93,7 @@ _INVENTORY_PROMPT = (
 _SHARED_PROMPT = (
     "只登记全篇共用题录、物质、材料、配方、样品状态及制备。"
     "为原文能区分的物质和状态分配唯一编号，重复提及沿用同一编号。"
+    "样品独有的基线表写入该状态的 state_factors 和 evidence_ids，按原表量名、分组、单位及列限定登记测量值。"
     "前序状态必须在本次返回的 sample_states 中登记，字段出处路径中的参数名按 JSON Pointer 转义，~ 写为 ~0，/ 写为 ~1。"
     "制备记录保留原料、步骤、装置和条件。供货样品仅记录原文已有的配方、状态和已报告的制备资料。"
     "题录采用输入 document_id，页码映射返回空对象。bibliography_sources 逐字段提交实际引文，"
@@ -770,6 +778,7 @@ def materialize_paper(raw, sources, mappings, shared_tables):
             if table_named_in_sources(sources[ref], original_refs, sources)
         }
         run["evidence_ids"].extend(sorted(staged_refs[run_id]))
+    normalize_table_curve_materials(record, sources, mappings)
     filter_record_references(record, notices)
     apply_preparation_factors(record, notices)
     measurements, value_notices = ground_paper_results(record, sources)
@@ -783,6 +792,7 @@ def materialize_paper(raw, sources, mappings, shared_tables):
                                if ref not in staged_refs[run_id] or (run_id, ref) in covered_tables]
     remove_misplaced_sample_results(record, covered_tables)
     deduplicate_paper_observations(record, measurements, sources)
+    project_sample_baselines(record, sources, shared_tables)
     for sample in record["sample_states"]:
         sample.pop("state_factors", None)
     filter_record_references(record, notices)

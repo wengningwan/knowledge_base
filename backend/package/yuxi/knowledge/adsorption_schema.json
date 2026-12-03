@@ -154,6 +154,11 @@
         "reported_name": {"type": "string"},
         "state": {"type": "string"},
         "physical_form": {"type": ["string", "null"]},
+        "baseline_measurements": {
+          "type": "object",
+          "propertyNames": {"type": "string", "minLength": 1},
+          "additionalProperties": {"$ref": "#/$defs/paper_quantity"}
+        },
         "parent_state_ids": {"$ref": "#/$defs/record_identifiers"},
         "preparation_route_id": {"$ref": "#/$defs/record_identifier"},
         "field_evidence": {"$ref": "#/$defs/field_evidence"},

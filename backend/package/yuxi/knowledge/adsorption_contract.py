@@ -11,9 +11,9 @@ from importlib.resources import files
 
 from jsonschema import Draft202012Validator
 
-STRUCTURE_VERSION = 4
-READABLE_STRUCTURE_VERSIONS = (2, 3, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v4"
+STRUCTURE_VERSION = 5
+READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v5"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -31,7 +31,7 @@ REGISTRIES = {
 _BATCH_MAPS = {"temperature_by_sample", "per_sample_values"}
 _DYNAMIC_MAPS = _BATCH_MAPS | {
     "pdf_page_to_printed_page", "factor_assignments", "parameter_definitions", "model_parameters",
-    "reported_background_values", "fit_quality_summary", "result_details",
+    "reported_background_values", "fit_quality_summary", "result_details", "baseline_measurements",
 }
 _REFERENCE_ALIASES = {
     "numerator_entity_id": "entity_id",
@@ -190,6 +190,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
     definitions = {}
     derived_fields = {
         "paper_document": {"field_evidence"},
+        "paper_state": {"baseline_measurements"},
         "paper_run": {"series_set_ids", "model_parameters", "fit_quality_summary"},
         "paper_series": {"observation_ids"},
         "paper_series_source": {"data_availability"},

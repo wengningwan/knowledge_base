@@ -54,6 +54,7 @@ _PROSE_UNIT = re.compile(
 _SENTENCE_BREAK = re.compile(r"[。！？!?\n]+|(?<=\.)\s+(?=[A-Z])")
 _PROSE_CONJUNCTION = re.compile(r"\s*(?:[,、]\s*)?(?:和|与|及|以及|and\b|&)\s*|\s*[,、]\s*", re.I)
 _SOURCE_MARKUP = re.compile(r"</?[A-Za-z][^>]*>|&(?:#[xX][0-9a-fA-F]+|#\d+|[A-Za-z]+);")
+_DURATION_UNITS = {"s", "min", "h", "d", "秒", "分钟", "小时", "天"}
 
 type TableMeasurement = tuple[dict, dict, str, CellPosition]
 
@@ -149,6 +150,7 @@ def ground_paper_results(
         samples[ref] = (item["reported_name"], {
             **batch, "state_factors": state_factors,
             "factor_assignments": {**batch["factor_assignments"], **state_factors},
+            "state": item.get("state", ""), "parent_state_ids": item.get("parent_state_ids", []),
         })
     notices: list[Notice] = []
     measurements: dict[str, list[Measurement]] = {}
@@ -415,6 +417,7 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
     patterns = {key: _prose_label(name) for key, name in names.items()}
     own_keys = {_name(name, case_sensitive=True) for name in own_names}
     state_scope = _distinct_prose_state(observation.get("sample_state_id"), run, samples)
+    process_durations = _prose_state_durations(observation, run, samples) if state_scope else []
     data_origin = observation.get("data_origin", "")
     measured = (_DIRECT_MEASUREMENT.search(data_origin) or "测量" in data_origin) and not _ESTIMATE.search(data_origin)
     reason = "引文没有覆盖所选原值、单位和限定词。"
@@ -446,7 +449,14 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
                 if state_scope:
                     name, factors = state_scope
                     context = _compact(text[clause_start:label.start()])
-                    if not mentions_reported_subject(scope, name) and not any(factor.search(context) for factor in factors):
+                    process = _prose_process_matches(text, spans, start, statement_start, process_durations)
+                    if process is False:
+                        reason = "候选处理时长与所引数值对应的原文条件不一致。"
+                        continue
+                    if not (
+                        mentions_reported_subject(scope, name) or any(factor.search(context) for factor in factors)
+                        or process
+                    ):
                         reason = "所引分句不能区分同批次的样品状态。"
                         continue
                 if measured and (
@@ -647,6 +657,70 @@ def _distinct_prose_state(sample_id, run, samples) -> tuple[str, list[re.Pattern
         ):
             factors.append(pattern)
     return name, factors
+
+
+def _prose_state_durations(observation, run, samples):
+    """取能区别同批次前后状态的已报告工序和时长。"""
+    sample_id = observation["sample_state_id"]
+    label, sample = samples[sample_id]
+    peers = [ref for ref in run["sample_state_ids"]
+             if ref != sample_id and samples[ref][1]["sample_batch_id"] == sample["sample_batch_id"]]
+    if not set(sample["parent_state_ids"]).intersection(peers):
+        return []
+    expected = []
+    for name, value in observation["conditions"].items():
+        match = re.fullmatch(r"(.+?)(?:\s*(?:时间|时长|历时)|\s+(?:time|duration))", name, re.I)
+        if match is None or type(value.get("value")) not in (int, float):
+            continue
+        operation = match[1].strip()
+        unit = _unit_key(value.get("unit_raw", value.get("unit")))
+        if not operation or unit not in _DURATION_UNITS or "operator" in value:
+            continue
+        names = [operation]
+        if re.fullmatch(r"[A-Za-z]{4,}ation", operation):
+            names.extend(operation[:-3] + suffix for suffix in ("e", "ed", "ing"))
+        own = (f'{label} {sample["state"]}', run["method"])
+        if not all(any(mentions_reported_subject(text, term) for term in names) for text in own):
+            continue
+        if any(mentions_reported_subject(f'{samples[ref][0]} {samples[ref][1]["state"]}', term)
+               for ref in peers for term in names):
+            continue
+        literals = "|".join(_prose_label(term).pattern for term in (name, *names))
+        phrase = re.compile(rf"(?:{literals})\s*(?:为|[:=：]|is\b|of\b|for\b)?\s*$", re.I)
+        token = "(?:" + "|".join(re.escape(term) for term in names) + ")"
+        before = re.compile(
+            rf"{token}前|(?:未经|未进行|未|无)\s*{token}|\b(?:before|prior to|without)\s+{token}\b", re.I,
+        )
+        expected.append((phrase, before, value["value"], unit))
+    return expected
+
+
+def _prose_process_matches(text, spans, start, stop, durations) -> bool | None:
+    """从同句的最近工序取值核对后序状态，跳过处理前或多重归属。"""
+    if len(durations) != 1:
+        return None
+    phrase, before, value, unit = durations[0]
+    for item in reversed(spans):
+        if not start <= item.start < item.end <= stop:
+            continue
+        quantity = item.quantity
+        actual_unit = _unit_key(quantity["unit_raw"])
+        if actual_unit not in _DURATION_UNITS:
+            continue
+        time_scope = text[item.end:stop]
+        if not phrase.search(text, start, item.start):
+            carried = re.match(r"\s*(?:后|时|later\b)", time_scope, re.I) and any(
+                start <= prior.start < prior.end <= item.start and _unit_key(prior.quantity["unit_raw"]) == actual_unit
+                and phrase.search(text, start, prior.start) for prior in spans
+            )
+            if not carried:
+                return None
+        return (
+            actual_unit == unit and quantity["kind"] == "scalar" and "operator" not in quantity
+            and quantity["value"] == value
+            and not before.search(text, start, stop) and not re.match(r"\s*前|\s*(?:before|prior to)\b", time_scope, re.I)
+        )
+    return None
 
 
 def _fit_series_conflicts(result, observation, run, series_by_id, subjects) -> bool:
