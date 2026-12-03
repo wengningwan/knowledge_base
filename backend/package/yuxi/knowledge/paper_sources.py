@@ -26,6 +26,11 @@ _CAPTION_PROSE = re.compile(
     r"^(?:shows?|provides?|lists?|compares?|presents?|indicates?|illustrates?|depicts?|"
     r"reveals?|displays?|demonstrates?|summari[sz]es|is|was)\b|^显示|^表明|^给出|^中|^为", re.I,
 )
+_FIGURE_REFERENCE = re.compile(
+    r"(?:图|\bfig(?:ure)?\.?)\s*(\d+(?:[.-]\d+)*[a-z]?(?:\s*\([a-z]\))?)"
+    r"(?![a-z0-9]|[.-]\d|\s*\([a-z]\))", re.I | re.ASCII,
+)
+_FIGURE_LIST = re.compile(r"\s*(?:[,、，]|与|和|至|[-~～–—]|and\b|or\b|to\b)\s*\d", re.I)
 _IMAGE = re.compile(r"^(?:!\[|<img\b)", re.I)
 _PIPE_DIVIDER = re.compile(r"\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*")
 _DISPLAY_ENV = re.compile(r"\\begin\{((?:equation|align|gather|displaymath)\*?)\}")
@@ -103,6 +108,15 @@ def compact_source(text: str) -> str:
     """折叠题录核对所需的排版空白与连字符。"""
     folded = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", text)
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", folded).replace("\u00ad", "")).casefold()
+
+
+def reported_figure_ids(text: str) -> set[str]:
+    """读取原文明确写出的图号及子图编号，跳过省略图号前缀的列表。"""
+    text = unicodedata.normalize("NFKC", text)
+    matches = list(_FIGURE_REFERENCE.finditer(text))
+    if any(_FIGURE_LIST.match(text, match.end()) for match in matches):
+        return set()
+    return {compact_source(match[1]) for match in matches}
 
 
 def reported_sample_names(state: dict) -> set[str]:

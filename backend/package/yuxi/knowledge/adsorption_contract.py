@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v5"
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v8"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -333,8 +333,13 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
             location = f"{stage} 的 {name} 第 {index} 条"
             if name == "sample_states" and isinstance(item, dict) and "field_sources" in item:
                 item = _filter_sample_field_sources(item, sample_source_validator, source_ids, notices, location)
-            if name == "series_sets" and isinstance(item, dict) and isinstance(item.get("series_members"), list):
-                for member in item["series_members"]:
+            if name == "series_sets" and isinstance(item, dict):
+                item = dict(item)
+                for key in ("x", "y", "x_axis_reported_in_figure", "x_axis_described_in_text_and_model"):
+                    axis = item.get(key)
+                    if isinstance(axis, dict) and "unit" not in axis:
+                        item[key] = {**axis, "unit": None}
+                for member in item["series_members"] if isinstance(item.get("series_members"), list) else ():
                     if not isinstance(member, dict) or not isinstance(member.get("data_points"), list):
                         continue
                     points = member["data_points"]

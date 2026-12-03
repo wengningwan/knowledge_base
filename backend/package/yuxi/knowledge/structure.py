@@ -17,6 +17,7 @@ from yuxi.knowledge.adsorption_contract import (
     STRUCTURE_PROMPT_VERSION,
     STRUCTURE_VERSION,
     evidence_references,
+    field_pointer,
     filter_record_references,
     filter_stage_records,
     output_schema,
@@ -28,10 +29,19 @@ from yuxi.knowledge.adsorption_contract import (
 )
 from yuxi.knowledge.adsorption_review import project_experiment_cards
 from yuxi.knowledge.paper_field_evidence import bind_paper_field_evidence
-from yuxi.knowledge.paper_grounding import ground_paper_results, mentions_reported_subject, source_value_spans
+from yuxi.knowledge.paper_grounding import (
+    ground_paper_results,
+    mentions_reported_subject,
+    reported_conditions_at_value,
+    reported_temperature_at_value,
+    reported_temperature_unit,
+    same_reported_unit,
+    source_value_spans,
+)
 from yuxi.knowledge.paper_observation_merge import (
     compatible_reported_scope,
     deduplicate_paper_observations,
+    grounded_observation_members,
     reported_estimate_key,
 )
 from yuxi.knowledge.paper_registry import assign_batch_ids
@@ -40,14 +50,17 @@ from yuxi.knowledge.paper_sources import (
     link_bibliography_evidence,
     printed_page_map,
     read_markdown_paper_sources,
+    reported_figure_ids,
     reported_sample_names,
 )
 from yuxi.knowledge.paper_structure_review import paper_validation_issues, retain_reported_missing
 from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import (
+    matching_reported_materials,
     normalize_table_curve_materials,
     project_sample_baselines,
     project_table_observations,
+    read_reported_quantity,
     table_columns,
     table_named_in_sources,
     table_rows,
@@ -77,6 +90,7 @@ _TABLE_RULES = (
     "行名同时含条件和指标时，设 metric_column 和 row_condition，保留该行名列。"
     "变化率行保留原行标签，比较基准由程序从原行和原值核对。"
     "列标题是样品时登记 column_states，对比列填 null。"
+    "条件横向排列且重复表头时，按所在分组阅读去除率等结果，不能沿用第一排的条件。"
     "同源数表用 curve_bindings 登记曲线编号和同行的横纵列，引用确立图表关系的正文。"
 )
 _INVENTORY_PROMPT = (
@@ -116,6 +130,8 @@ _GROUNDED_RESULT_RULES = (
     "原文属于实验整体或跨样品时不指定单个样品。源段落含多个指标时分别登记，明确量名和对象。"
     "数值优先用 source_text 的 value_span_id 指向原文，metric 使用原文量名，"
     "quote 逐字复制能证明量名与取值关系的最短原文。对象在紧邻前段时填写 subject_evidence_id。"
+    "原文按顺序对应多个条件与结果时，quote 保留两个完整的列表，每个结果分别登记其条件和数值位置。"
+    "类别条件使用原文名称和原文组别。原句只用动作引出列表时，条件名使用原文动作。"
     "拟合主体使用原文中出现的最短完整名称，写在 subject，metric 只写参数名或符号。"
     "段落有 provenance_segments 时，优先按对应句子的编号引用本文结果和引用研究，段落用于补充上下文。"
     "正文量值、单位、范围和限定语照录。表格映射已覆盖的结果交给程序。"
@@ -134,6 +150,8 @@ _RESULT_PROMPT = (
     "校对跨出处冲突时提供两处证据。"
     "数表提交结果行列映射，纯运行参数表由做法任务处理。"
     "同时登记曲线与原图、轴、样品和可核实的同源数表关系，坐标 data_points 留空由程序按同行取值。"
+    "所有轴记录都填写 unit，原图没有报告单位时填 null。倍率保留在原轴表达式，按原图照录。"
+    "正文报告图中端点时，关联确有同一图号出处且条件一致的曲线。"
     "实验级曲线成员的 sample_state_id 填 null。只有图片时不估读坐标。"
     "通过 evidence_attributions 按实际原文区分本文研究、引用研究、混合或无法判定的出处。"
     + _GROUNDED_RESULT_RULES + _TABLE_RULES
@@ -382,6 +400,7 @@ async def extract_paper_record(
         elif values:
             item["provenance_scope"] = next(iter(values))
     field_notices = bind_paper_field_evidence(final, sources, measurements)
+    project_reported_curve_points(final, sources, field_notices)
     retain_reported_missing(final, sources)
     for run in runs_without_results(final, planned_runs):
         final_notices.append((
@@ -652,7 +671,9 @@ def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, 
             missing = table_gaps[ref]
             tables[ref] = {
                 "mapping": by_ref.get(ref),
-                "published_cells": sorted(position for kind, position in checked.get(ref, ()) if kind == "cell"),
+                "published_cells": sorted({
+                    position for kind, position, *_ in checked.get(ref, ()) if kind in {"condition", "result"}
+                }),
                 "unresolved": sorted({gap["reason"] for gap in missing}),
                 "unresolved_columns": sorted({gap["column"] for gap in missing if "column" in gap}),
             }
@@ -735,18 +756,31 @@ def audited_table_mappings(mappings, corrections):
 
 
 def table_coverage(record, measurements):
-    """记录已使用的原表位置和曲线点，核对映射修正后的覆盖。"""
+    """复核映射时同时保留已核对原格及其所属实验、样品和条件。"""
     verified = defaultdict(set)
     for run in record["experiment_runs"]:
         for name, proof in run.get("field_evidence", {}).items():
             if not name.startswith("/conditions/"):
                 continue
             for ref, position in proof.get("table_cells", {}).items():
-                verified[ref].add(("cell", tuple(position)))
+                verified[ref].add(("condition", tuple(position), run["run_id"], name))
     for observation in record["observations"]:
-        for _, _, cells, _ in measurements[observation["observation_id"]]:
-            for ref, position in cells.items():
-                verified[ref].add(("cell", position))
+        context = json.dumps(observation["conditions"], ensure_ascii=False, sort_keys=True)
+        for name, proof in observation.get("field_evidence", {}).items():
+            if name.startswith("/conditions/"):
+                for ref, position in proof.get("table_cells", {}).items():
+                    verified[ref].add((
+                        "condition", tuple(position), observation["run_id"], name,
+                        observation.get("sample_state_id"), context,
+                    ))
+        for member, proofs in grounded_observation_members(observation, measurements[observation["observation_id"]]):
+            for _, _, cells, _ in proofs:
+                for ref, position in cells.items():
+                    verified[ref].add((
+                        "result", position, observation["run_id"], observation.get("sample_state_id"),
+                        member.get("entity_id") or observation.get("entity_id"), member["metric_id"],
+                        member.get("value", {}).get("basis"), context,
+                    ))
     for series in record["series_sets"]:
         for member in series["series_members"]:
             for point in member["data_points"] or []:
@@ -779,6 +813,7 @@ def materialize_paper(raw, sources, mappings, shared_tables):
         }
         run["evidence_ids"].extend(sorted(staged_refs[run_id]))
     normalize_table_curve_materials(record, sources, mappings)
+    normalize_sample_material_references(record, sources)
     filter_record_references(record, notices)
     apply_preparation_factors(record, notices)
     measurements, value_notices = ground_paper_results(record, sources)
@@ -810,20 +845,58 @@ def materialize_paper(raw, sources, mappings, shared_tables):
     return record, measurements, notices, table_issues, covered_tables, table_gaps
 
 
+def normalize_sample_material_references(record, sources):
+    """用已登记的样品或原文物相名称承接误填到物种栏的材料。"""
+    runs = {run["run_id"]: run for run in record["experiment_runs"]}
+    batches = {batch["sample_batch_id"]: batch["material_id"] for batch in record["sample_batches"]}
+    states = {state["sample_state_id"]: batches.get(state["sample_batch_id"]) for state in record["sample_states"]}
+    materials = {item["material_id"]: item for item in record["material_identities"]}
+    entity_materials = {
+        item["entity_id"]: matching_reported_materials(item, materials) for item in record["chemical_entities"]
+    }
+    by_name = defaultdict(set)
+    for material, item in materials.items():
+        for label in (item["reported_family_name"], item.get("abbreviation")):
+            if label:
+                by_name[compact_source(label)].add(material)
+    for series in record["series_sets"]:
+        run = runs.get(series["run_id"])
+        if not run:
+            continue
+        for member in series["series_members"]:
+            sample, entity = member["sample_state_id"], member["entity_id"]
+            if sample in run["sample_state_ids"] and entity in materials and states.get(sample) == entity:
+                member["entity_id"] = None
+    for observation in record["observations"]:
+        run = runs.get(observation["run_id"])
+        sample = observation.get("sample_state_id")
+        material = states.get(sample)
+        if not run or not material or sample not in run["sample_state_ids"]:
+            continue
+        for member in observation.get("results", [observation]):
+            entity = member.get("entity_id")
+            redundant = entity not in run["species_entity_ids"] and entity_materials.get(entity) == {material}
+            if entity in materials and (anchor := member.get("source_text")) and (subject := anchor.get("subject")):
+                literal = compact_source(subject)
+                source = sources[anchor["evidence_id"]]
+                redundant = by_name[literal] == {entity} and mentions_reported_subject(source["quote"], subject)
+            if redundant:
+                if member is observation:
+                    member["entity_id"] = None
+                else:
+                    member.pop("entity_id", None)
+
+
 def unassigned_facts(notices, record, sources, measurements):
     """原值可以核对而关系仍未解决时，保留候选和原文位置。"""
-    accepted_cells = {
-        (ref, *cell)
-        for observation in record["observations"]
-        for _, _, positions, _ in measurements[observation["observation_id"]]
-        for ref, cell in positions.items()
-    }
-    accepted_anchors = {
-        identity
-        for observation in record["observations"]
-        for member in observation.get("results", [observation])
-        if (identity := observation_anchor_identity(observation, member)) is not None
-    }
+    accepted_cells, accepted_anchors = defaultdict(list), defaultdict(list)
+    for observation in record["observations"]:
+        for member, proofs in grounded_observation_members(observation, measurements[observation["observation_id"]]):
+            for _, _, positions, _ in proofs:
+                for ref, cell in positions.items():
+                    accepted_cells[ref, *cell].append((observation, member))
+            if (identity := observation_anchor_identity(observation, member)) is not None:
+                accepted_anchors[identity].append((observation, member))
     accepted_estimates = defaultdict(list)
     for observation in record["observations"]:
         for member in observation.get("results", [observation]):
@@ -863,7 +936,10 @@ def unassigned_facts(notices, record, sources, measurements):
             position = {}
             if anchor := member.get("source_cell"):
                 ref, row, column = anchor["evidence_id"], anchor["row"], anchor["column"]
-                if ref not in sources or (ref, row, column) in accepted_cells:
+                if ref not in sources or any(
+                    same_proven_observation(candidate, member, accepted, accepted_member)
+                    for accepted, accepted_member in accepted_cells.get((ref, row, column), ())
+                ):
                     continue
                 if ref not in table_data:
                     table_data[ref] = {item["id"]: item["cells"] for item in table_rows(sources[ref]["quote"])}
@@ -884,7 +960,10 @@ def unassigned_facts(notices, record, sources, measurements):
                     continue
                 literal = compact_source(raw)
                 refs = [ref for ref in refs if literal in compact_source(sources[ref]["quote"])]
-                if observation_anchor_identity(candidate, member) in accepted_anchors:
+                if any(
+                    same_proven_observation(candidate, member, accepted, accepted_member, anchored=True)
+                    for accepted, accepted_member in accepted_anchors.get(observation_anchor_identity(candidate, member), ())
+                ):
                     continue
                 if not refs:
                     continue
@@ -894,6 +973,29 @@ def unassigned_facts(notices, record, sources, measurements):
                 "run_id": candidate.get("run_id"), "reason": reason, **position,
             })
     return list(result.values())
+
+
+def same_proven_observation(candidate, member, accepted, accepted_member, *, anchored=False):
+    """检查已核对位置处的候选是否复述了同一对象、条件与结果。"""
+    if (candidate.get("run_id") != accepted["run_id"] or candidate["conditions"].keys() - accepted["conditions"].keys()
+            or not compatible_reported_scope(candidate, accepted)):
+        return False
+    if any(candidate.get(key) and candidate[key] != accepted.get(key) for key in ("sample_state_id", "sample_state_ids")):
+        return False
+    entity = member.get("entity_id") or candidate.get("entity_id")
+    if entity and entity != (accepted_member.get("entity_id") or accepted.get("entity_id")):
+        return False
+    if not anchored and compact_source(member["metric_id"]) != compact_source(accepted_member["metric_id"]):
+        return False
+    value, actual = member.get("value"), accepted_member.get("value")
+    if value is None:
+        return not member.get("result") or member["result"] == accepted_member.get("result")
+    return actual is not None and all(
+        value.get(key) == actual.get(key)
+        for key in ("kind", "value", "minimum", "maximum", "unit_raw", "operator", "uncertainty")
+    ) and all(
+        key not in value or value[key] == actual.get(key) for key in ("basis", "range_semantics")
+    )
 
 
 def observation_anchor_identity(observation, member):
@@ -907,6 +1009,253 @@ def observation_anchor_identity(observation, member):
         observation.get("sample_state_id"), tuple(observation.get("sample_state_ids", ())),
         member.get("entity_id") or observation.get("entity_id"),
     )
+
+
+def project_reported_curve_points(record, sources, notices):
+    """仅为轴值及成员都能从报告结果回查的曲线补充单独的数据点。"""
+    curves = {item["series_set_id"]: item for item in record["series_sets"]
+              if item["source"]["data_availability"] == "figure_only_not_digitized"
+              and item.get("axis_consistency_status") != "needs_review"}
+    if not curves:
+        return
+    runs = {run["run_id"]: run for run in record["experiment_runs"]}
+    parents = {fragment: ref for ref, source in sources.items() for fragment in source.get("attribution_refs", ())}
+    figure_regions = {key: reported_figure_regions(series, sources) for key, series in curves.items()}
+    reported = defaultdict(dict)
+    spans_by_source = {}
+    for item, result in (
+        (observation, member) for observation in record["observations"]
+        for member in observation.get("results", [observation])
+    ):
+        series = curves.get(item.get("series_set_id"))
+        if not series or item["run_id"] != series["run_id"]:
+            continue
+        anchor, value = result.get("source_text"), result.get("value")
+        y_proof = result.get("field_evidence", {}).get("/value")
+        if not anchor or not value or value["kind"] != "scalar" or "operator" in value or not y_proof:
+            continue
+        regions = figure_regions[series["series_set_id"]]
+        ref = anchor["evidence_id"]
+        figure_ref = reported_point_figure(series, ref, parents.get(ref, ref), sources)
+        if figure_ref is None or not regions:
+            continue
+        x_axis, y_axis = series["x"], series["y"]
+        if (not y_axis["quantity"] or compact_source(anchor["metric"]) != compact_source(y_axis["quantity"])
+                or not same_reported_unit(value["unit_raw"], y_axis["unit"]) or not x_axis["quantity"]):
+            continue
+        axis_proofs = series.get("field_evidence", {})
+        if any(
+            not cited_within_figure(axis_proofs.get(field_pointer(axis_name, "quantity")), regions, sources)
+            or axis["unit"] is not None
+            and not cited_within_figure(axis_proofs.get(field_pointer(axis_name, "unit")), regions, sources)
+            for axis_name, axis in (("x", x_axis), ("y", y_axis))
+        ):
+            continue
+        if not all(unscaled_reported_axis(axis) for axis in (x_axis, y_axis)):
+            continue
+        if ref not in spans_by_source:
+            spans_by_source[ref] = {span["value_span_id"]: span["sentence"] for span in source_value_spans(sources[ref])}
+        sentence = spans_by_source[ref].get(anchor.get("value_span_id"))
+        if not sentence:
+            continue
+        coordinate = reported_point_x(item, series, sentence)
+        if coordinate is None:
+            continue
+        name, x, x_proof = coordinate
+        eligible = [
+            index for index, member in enumerate(series["series_members"])
+            if reported_point_member(item, result, series, member, index, name, runs[item["run_id"]], regions, sources)
+        ]
+        if len(eligible) != 1:
+            continue
+        y = value["value"]
+        if any("range" in axis and not axis["range"][0] <= coordinate <= axis["range"][1]
+               for axis, coordinate in ((x_axis, x), (y_axis, y))):
+            continue
+        points = reported[series["series_set_id"], eligible[0]].setdefault(x, {})
+        points.setdefault(y, (list(dict.fromkeys([ref, figure_ref])), x_proof, y_proof))
+
+    for (series_id, index), values in reported.items():
+        series = curves[series_id]
+        points, fields = [], series.setdefault("field_evidence", {})
+        for x, options in sorted(values.items()):
+            if len(options) != 1:
+                notices.append(("ambiguous_curve_point", "同一已报告曲线条件对应不同纵轴值。", {
+                    "collection": "series_sets", "record": series,
+                }))
+                continue
+            y, (refs, x_proof, y_proof) = next(iter(options.items()))
+            for axis, proof in (("x", x_proof), ("y", y_proof)):
+                path = field_pointer("series_members", str(index), "data_points", str(len(points)), axis)
+                fields[path] = proof
+            points.append({"x": x, "y": y, "evidence_ids": refs})
+        if points:
+            series["series_members"][index]["data_points"] = points
+            series["source"]["data_availability"] = "reported_points"
+
+
+def reported_point_figure(series, ref, parent_ref, sources):
+    """只有数值所在原文或其原段明确指向同一幅图时才承接该点。"""
+    figure = reported_figure_ids(series["source"].get("figure", ""))
+    if len(figure) != 1 or sources[ref]["origin"] != "text":
+        return None
+    local_figures = reported_figure_ids(sources[ref]["quote"])
+    cited_ref = ref if local_figures else parent_ref
+    if reported_figure_ids(sources[cited_ref]["quote"]) != figure:
+        return None
+    return cited_ref
+
+
+def reported_figure_regions(series, sources):
+    """限定原图、原图注及两者之间不跨图的图例范围。"""
+    figure = reported_figure_ids(series["source"].get("figure", ""))
+    if len(figure) != 1:
+        return []
+    related = defaultdict(list)
+    regions = []
+    for ref in series["evidence_ids"]:
+        source = sources[ref]
+        if source["origin"] == "figure" and reported_figure_ids(source["location"]) == figure:
+            place = source["page"], source["section"]
+            related[place].append(source)
+            regions.append((*place, source["start_char"], source["end_char"]))
+    for (page, section), entries in related.items():
+        images = [source for source in entries if source["quote"].lstrip().startswith(("![", "<img"))]
+        captions = [source for source in entries if reported_figure_ids(source["quote"]) == figure]
+        if len(images) != 1 or len(captions) != 1:
+            continue
+        left = min(images[0]["start_char"], captions[0]["start_char"])
+        right = max(images[0]["end_char"], captions[0]["end_char"])
+        if not any(
+            source["origin"] == "figure" and source["page"] == page and source["section"] == section
+            and left <= source["start_char"] < right and reported_figure_ids(source["location"]) - figure
+            for source in sources.values()
+        ):
+            regions.append((page, section, left, right))
+    return regions
+
+
+def cited_within_figure(proof, regions, sources):
+    """核对字段出处在原图或该图专属的图例区间内。"""
+    if not proof:
+        return False
+    for key in proof["evidence_ids"]:
+        source = sources[key]
+        if any(source["page"] == page and source["section"] == section
+               and left <= source["start_char"] < source["end_char"] <= right
+               for page, section, left, right in regions):
+            return True
+    return False
+
+
+def unscaled_reported_axis(axis):
+    """只接收可直接使用正文单位的图轴。"""
+    raw = axis.get("unit_raw")
+    if not raw or compact_source(raw) == compact_source(axis["quantity"]):
+        return True
+    prefix, separator, suffix = raw.partition("/")
+    if separator and compact_source(prefix) == compact_source(axis["quantity"]):
+        return same_reported_unit(suffix, axis["unit"])
+    return same_reported_unit(raw, axis["unit"])
+
+
+def reported_point_x(item, series, sentence):
+    """从纵值所在原句核对唯一的横轴量名及紧随其后的显式标量。"""
+    statement = reported_point_literal(sentence)
+    axis, proofs = series["x"], item.get("field_evidence", {})
+    axis_name = compact_source(axis["quantity"])
+    method = compact_source(series.get("analysis_method", ""))
+    coordinates = []
+    for name, condition in item["conditions"].items():
+        label = compact_source(name)
+        modifier = label.removesuffix(axis_name)
+        if label != axis_name and (modifier == label or modifier not in method):
+            continue
+        proof = proofs.get(field_pointer("conditions", name))
+        unit = condition.get("unit_raw", condition.get("unit"))
+        raw = condition["raw_text"]
+        if not proof or not same_reported_unit(unit, axis["unit"]) or statement.casefold().count(label) != 1:
+            continue
+        literal, unit_label = reported_point_literal(raw), reported_point_literal(unit or "")
+        if unit_label and not literal.endswith(unit_label):
+            literal += unit_label
+        if not re.search(
+            rf"(?i:(?:^|[,;:：，；]|在|当|at(?:a|an)?){re.escape(label)}(?:为|等于|=|:|：|is|was|of)?)"
+            rf"{re.escape(literal)}(?![a-zA-Z0-9.%‰°/·⋅^×+\-])",
+            statement,
+        ):
+            continue
+        quantity = read_reported_quantity(raw, unit)
+        if (quantity and quantity["kind"] == "scalar" and "operator" not in quantity
+                and quantity["value"] == condition.get("value")):
+            coordinates.append((name, quantity["value"], proof))
+    return coordinates[0] if len(coordinates) == 1 else None
+
+
+def reported_point_member(item, result, series, member, index, x_name, run, regions, sources):
+    """图的样品、分支条件和独立温度都必须与报告点一致。"""
+    single_sample = run["sample_state_ids"][0] if len(run["sample_state_ids"]) == 1 else None
+    if (
+        (member["sample_state_id"] or single_sample) != (item.get("sample_state_id") or single_sample)
+        or member["entity_id"] != (result.get("entity_id") or item.get("entity_id"))
+        or member.get("branches")
+    ):
+        return False
+    anchor = result["source_text"]
+    source = sources[anchor["evidence_id"]]
+    conditions, item_conditions = member.get("conditions", {}), item["conditions"]
+    axis_conditions = {x_name}
+    temperatures = [
+        (name, value) for name, value in item_conditions.items()
+        if name != x_name and reported_temperature_unit(value.get("unit_raw", value.get("unit")))
+    ]
+    observation_temperature = item.get("temperature")
+    if temperature := series.get("temperature"):
+        named_condition = None
+        if observation_temperature is None:
+            if len(temperatures) != 1:
+                return False
+            name, observation_temperature = temperatures[0]
+            axis_conditions.add(name)
+            named_condition = {name: observation_temperature}
+        elif temperatures:
+            return False
+        unit = reported_temperature_unit(temperature.get("unit_raw", temperature.get("unit")))
+        actual_unit = reported_temperature_unit(observation_temperature.get("unit_raw", observation_temperature.get("unit")))
+        if (
+            not unit or unit != actual_unit or type(temperature.get("value")) not in (int, float)
+            or observation_temperature.get("value") != temperature["value"]
+            or {"operator", "uncertainty"} & (temperature.keys() | observation_temperature.keys())
+            or not cited_within_figure(series.get("field_evidence", {}).get("/temperature"), regions, sources)
+            or not reported_temperature_at_value(source, anchor, temperature["value"], unit, named_condition)
+        ):
+            return False
+    elif observation_temperature is not None or any(name not in conditions for name, _ in temperatures):
+        return False
+    if conditions.keys() - item_conditions.keys() or not compatible_reported_scope(item, {"conditions": conditions}):
+        return False
+    remaining = {name: value for name, value in item_conditions.items() if name not in axis_conditions and name not in conditions}
+    if remaining.keys() - run["conditions"].keys() or not compatible_reported_scope({"conditions": remaining}, run):
+        return False
+    if not reported_conditions_at_value(source, anchor, {
+        name: item_conditions[name] for name in conditions.keys() | remaining.keys()
+    }):
+        return False
+    if not conditions:
+        return len(series["series_members"]) == 1
+    label = reported_point_literal(re.sub(r"^\s*\d+\s*[-—–:：]\s*", "", member.get("label", "")))
+    legend = series.get("field_evidence", {}).get(field_pointer("series_members", str(index), "label"))
+    if not cited_within_figure(legend, regions, sources):
+        return False
+    return all(
+        re.search(rf"(?<![a-zA-Z0-9.]){re.escape(reported_point_literal(value['raw_text']))}(?![a-zA-Z0-9.])", label)
+        for value in conditions.values()
+    )
+
+
+def reported_point_literal(text):
+    """折叠原文的数字和单位排版，保留单位与组别的大小写。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).replace("−", "-"))
 
 
 def publish_run_results(record, notices):
@@ -1126,6 +1475,9 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
             if set(returned_ids) != planned_ids or len(returned_ids) != len(planned_ids):
                 raise ValueError("做法批次必须逐项返回本组已登记的实验")
             validate_method_run_references(result["experiment_runs"], catalog, scoped_refs, notices)
+        for item in result.get("observations", ()):
+            if refs := scoped_refs.get(item["run_id"]):
+                trim_observation_context(item, refs, notices)
         scoped_observations = {item["observation_id"] for item in result.get("observations", ())
                                if item.get("run_id") in planned_ids
                                and evidence_references(item) <= scoped_refs[item["run_id"]]}
@@ -1161,6 +1513,33 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
             notices.append(("empty_experiment_results", f"{catalog['main_experiment']} 尚未提取到结果。",
                             {"evidence_id": payload["sources"][0]["evidence_id"]}))
     return result, notices
+
+
+def trim_observation_context(item, refs, notices):
+    """仅在本实验有数值锚点时移除额外的跨实验背景出处。"""
+    members = item.get("results", [item])
+    if not members or evidence_references(item) <= refs:
+        return
+    checked = []
+    for member in members:
+        anchor = member.get("source_text") or member.get("source_cell")
+        if not anchor or anchor["evidence_id"] not in refs or anchor["evidence_id"] not in member["evidence_ids"]:
+            return
+        checked.append({**member, "evidence_ids": [ref for ref in member["evidence_ids"] if ref in refs]})
+    if "results" in item:
+        context = [ref for ref in item["evidence_ids"] if ref in refs]
+        corrected = {**item, "results": checked, "evidence_ids": list(dict.fromkeys([
+            *context, *(ref for member in checked for ref in member["evidence_ids"]),
+        ]))}
+    else:
+        corrected = checked[0]
+    if evidence_references(corrected) - refs:
+        return
+    item.update(corrected)
+    notices.append((
+        "discarded_observation_context", "已移除观测的跨实验背景出处，按本实验的数值锚点继续核对。",
+        {"collection": "observations", "record": item},
+    ))
 
 
 def validate_method_run_references(runs, catalog, scoped_refs, notices):

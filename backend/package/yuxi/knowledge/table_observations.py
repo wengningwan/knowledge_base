@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from yuxi.knowledge.adsorption_contract import field_pointer
 from yuxi.knowledge.adsorption_review import Measurement
-from yuxi.knowledge.paper_grounding import mentions_reported_subject
+from yuxi.knowledge.paper_grounding import audit_prose_value, mentions_reported_subject, source_value_spans
 from yuxi.knowledge.paper_observation_merge import discard_wrong_table_scopes
 from yuxi.knowledge.paper_sources import reported_sample_names
 from yuxi.knowledge.structure_tables import TableGrid, table_grid
@@ -81,6 +81,17 @@ def table_named_in_sources(table: dict, refs, sources: dict) -> bool:
     return next(_table_mentions(table, refs, sources), None) is not None
 
 
+def matching_reported_materials(entity, materials):
+    """用相同原文名称和共享出处确认物质登记对应的材料。"""
+    if not entity or not (name := _key(entity["reported_name"])):
+        return set()
+    evidence = set(entity["evidence_ids"])
+    return {
+        key for key, item in materials.items()
+        if _key(item["reported_family_name"]) == name and evidence.intersection(item["evidence_ids"])
+    }
+
+
 def project_sample_baselines(record: dict, sources: dict, shared_tables: set[str]) -> None:
     """将共用资料中样品唯一归属的基线值按已核对的原格保存。"""
     owners = Counter(ref for state in record["sample_states"] for ref in state["evidence_ids"] if ref in shared_tables)
@@ -111,6 +122,7 @@ def normalize_table_curve_materials(record: dict, sources: dict, mappings: list[
     batches = {batch["sample_batch_id"]: batch["material_id"] for batch in record["sample_batches"]}
     states = {state["sample_state_id"]: state for state in record["sample_states"]}
     materials = {item["material_id"]: item for item in record["material_identities"]}
+    entities = {item["entity_id"]: item for item in record["chemical_entities"]}
     for mapping in mappings:
         run = runs.get(mapping["run_id"])
         ref = mapping["evidence_ids"][0]
@@ -128,12 +140,38 @@ def normalize_table_curve_materials(record: dict, sources: dict, mappings: list[
                 continue
             member = series["series_members"][0]
             material = member["entity_id"]
-            if (member["sample_state_id"] is not None or material not in scope or mapping.get("entity_id") not in (None, material)
-                    or not _curve_prose_link(binding, series, sources, ref, set(run["evidence_ids"]))[1]):
+            if member["sample_state_id"] is not None or material in run["species_entity_ids"]:
+                continue
+            bridge, bridge_ref = _curve_prose_link(binding, series, sources, ref, set(run["evidence_ids"]))
+            if not bridge_ref:
                 continue
             figure = _exhibit_id(series["source"].get("figure", ""), "figure")
-            captions = [source["quote"] for source in _figure_sources(sources, series["evidence_ids"], figure).values()
+            figure_sources = _figure_sources(sources, series["evidence_ids"], figure)
+            captions = [source["quote"] for source in figure_sources.values()
                         if not source["quote"].lstrip().startswith(("![", "<img"))]
+            if material not in scope:
+                matches = matching_reported_materials(entities.get(material), materials)
+                if (
+                    len(matches) != 1 or not matches <= scope.keys()
+                    or mapping.get("entity_id") not in run["species_entity_ids"]
+                ):
+                    continue
+                material = next(iter(matches))
+                text = sources[ref]["quote"]
+                grid = table_grid(text, 0, len(text))
+                x, y = binding["x_column"], binding["y_column"]
+                if (
+                    not grid or not grid.rows or not 0 <= x < len(grid.rows[0]) or not 0 <= y < len(grid.rows[0])
+                    or x not in mapping["condition_columns"] or y not in mapping["result_columns"]
+                ):
+                    continue
+                headers = _table_headers(text, grid)
+                if (not _table_axis_scale(series["x"], x, headers, bridge, figure_sources, "x")
+                        or not _table_axis_scale(series["y"], y, headers, bridge, figure_sources, "y")):
+                    continue
+                captions.append(bridge)
+            elif mapping.get("entity_id") not in (None, material):
+                continue
             named = {item for item, names in scope.items() if _caption_names_material(captions, materials[item], names)}
             if len(scope) == 1 or named == {material}:
                 member["entity_id"] = None
@@ -169,7 +207,14 @@ def _sample_baseline_cells(text, factors):
             parsed = read_reported_quantity(declared, factor["unit"])
             if parsed is None or not _same_parameter(quantity, parsed):
                 continue
-        ready.append((name, _key(name), quantity))
+        unit = _unit_key(quantity["unit_raw"])
+        label, embedded_unit, basis = _baseline_heading(name, {unit})
+        if embedded_unit and _unit_key(embedded_unit) != unit:
+            continue
+        key = _key(label)
+        if basis:
+            key = f"{key}({_key(basis)})"
+        ready.append((name, key, quantity))
     units = {_unit_key(quantity["unit_raw"]) for _, _, quantity in ready}
     leaves = [_baseline_heading(header.names[-1], units) for header in headers]
 
@@ -287,6 +332,26 @@ def project_table_observations(
             continue
         mapping = proposals[0]
         run = runs.get(mapping["run_id"])
+        condition_only = (
+            not mapping["result_columns"] and len(grid.rows) == grid.header_rows + 1
+            and mapping.get("sample_scope") == "experiment" and mapping.get("entity_id") is None
+            and all(
+                {key: value for key, value in item.items() if key != "run_id"}
+                == {key: value for key, value in mapping.items() if key != "run_id"}
+                and item["run_id"] in runs and ref in runs[item["run_id"]]["evidence_ids"]
+                for item in proposals
+            )
+        )
+        if len(proposals) > 1 and condition_only:
+            for proposal in proposals:
+                owner = runs[proposal["run_id"]]
+                positions = _project_condition_table(proposal, text, grid, headers, owner)
+                gaps.extend(gap for gap in _unmapped_table(
+                    ref, owner["run_id"], text, grid, headers, "原表运行参数尚未核对到实验条件。",
+                )[1:] if (gap["row"], gap["column"]) not in positions)
+                if positions:
+                    covered_tables.add((owner["run_id"], ref))
+            continue
         if len(proposals) != 1 or run is None or ref not in run["evidence_ids"]:
             gaps.extend(_unmapped_table(ref, None, text, grid, headers, "数表归属的实验或物质无法唯一确认。"))
             continue
@@ -326,7 +391,12 @@ def project_table_observations(
 
     if resolved_cells:
         discard_wrong_table_scopes(record, measurements, resolved_cells, notices)
-    verified_cells = defaultdict(set)
+    verified_conditions, verified_cells = defaultdict(set), defaultdict(set)
+    for run in runs.values():
+        for path, proof in run.get("field_evidence", {}).items():
+            if path.startswith("/conditions/"):
+                for ref, position in proof.get("table_cells", {}).items():
+                    verified_conditions[ref, tuple(position)].add(run["run_id"])
     for observation in record["observations"]:
         for _, _, cells, _ in measurements[observation["observation_id"]]:
             for cell in cells.items():
@@ -334,7 +404,10 @@ def project_table_observations(
     remaining = []
     for gap in gaps:
         if gap.get("role") in {"unclassified", "result"}:
-            owners = verified_cells.get((gap["evidence_id"], (gap["row"], gap["column"])), ())
+            cell = gap["evidence_id"], (gap["row"], gap["column"])
+            owners = verified_cells[cell]
+            if gap["role"] == "unclassified":
+                owners = owners | verified_conditions[cell]
             if owners and ("run_id" not in gap or gap["run_id"] in owners):
                 continue
         remaining.append(gap)
@@ -358,15 +431,7 @@ def _is_column_material(mapping, entity, states, batches, materials):
     ):
         return False
     material_ids = {batches[states[sample_id]["sample_batch_id"]]["material_id"] for sample_id in sample_ids}
-    name = _key(entity["reported_name"])
-    if len(material_ids) != 1 or not name:
-        return False
-    evidence = set(entity["evidence_ids"])
-    matches = {
-        key for key, item in materials.items()
-        if _key(item["reported_family_name"]) == name and evidence.intersection(item["evidence_ids"])
-    }
-    return matches == material_ids
+    return len(material_ids) == 1 and matching_reported_materials(entity, materials) == material_ids
 
 
 def _project_condition_table(mapping, text, grid, headers, run):
@@ -423,6 +488,17 @@ def _project_table(
     result_columns = mapping["result_columns"]
     ignored_columns = mapping.get("ignored_columns", [])
     metric, sample = mapping.get("metric_column"), mapping.get("sample_column")
+    row_condition = mapping.get("row_condition")
+    implicit_metric = False
+    if metric is None and row_condition:
+        column = row_condition["column"]
+        if (
+            0 <= column < len(headers)
+            and column not in {*condition_columns, *result_columns, *ignored_columns, sample}
+            and _key(row_condition["name"]).split("(", 1)[0] == _key(headers[column].name)
+            and table_named_in_sources(sources[ref], run["evidence_ids"], sources)
+        ):
+            metric, implicit_metric = column, True
     selected = [*condition_columns, *result_columns, *ignored_columns]
     selected.extend(column for column in (metric, sample) if column is not None)
     counts = Counter(selected)
@@ -442,8 +518,6 @@ def _project_table(
     ignored = [column for column in ignored_columns if column not in invalid]
     experiment_level = mapping.get("sample_scope") == "experiment"
     state_column = mapping.get("sample_state_by_condition_column")
-    sample_names = _sample_factors(states, batches, [headers[column] for column in conditions], ref)
-    distinct_axis = _has_state_axis(sample_names)
     row_bindings = mapping.get("row_states", [])
     per_row = defaultdict(list)
     for binding in row_bindings:
@@ -457,6 +531,20 @@ def _project_table(
             per_column[binding["column"]].append(binding["sample_state_id"])
         else:
             gaps.append(_table_gap(ref, "样品状态引用了非结果列。", run_id))
+    recovered_state, conflicting_columns = None, set()
+    if not invalid and not unmapped and metric is not None and mapping.get("sample_scope") == "state":
+        subjects = {
+            column: values[0] for column, values in per_column.items() if len(values) == 1 and values[0] is not None
+        }
+        if len(states) == 1 and len(subjects) == 2 and set(subjects.values()) == states.keys():
+            conflicting_columns = set(subjects)
+        recovered_state = _recover_comparison_state(
+            per_column, states, headers, record["sample_states"], sources[ref], run["evidence_ids"], sources,
+        )
+        if recovered_state is not None:
+            states[recovered_state["sample_state_id"]] = recovered_state
+    sample_names = _sample_factors(states, batches, [headers[column] for column in conditions], ref)
+    distinct_axis = _has_state_axis(sample_names)
     column_states, unresolved_columns = {}, set()
     for column in results:
         label = _key(headers[column].names[-1])
@@ -470,6 +558,14 @@ def _project_table(
             column_states[column] = declared[0] if declared else candidates[0]
         elif candidates:
             invalid.add(column)
+    if conflicting_columns:
+        verified = conflicting_columns & column_states.keys()
+        if len(verified) == 1:
+            conflicting_columns -= verified
+        for column in conflicting_columns:
+            column_states.pop(column, None)
+        unresolved_columns -= conflicting_columns
+        invalid.update(conflicting_columns)
     if len(unresolved_columns) == 1 and not invalid and not unmapped:
         column = next(iter(unresolved_columns))
         if _comparison_column_matches(
@@ -485,7 +581,7 @@ def _project_table(
     row_labels = _row_contexts(
         per_row, rows, grid, headers, metric, sample, conditions, ignored, states, batches, sample_names,
     )
-    if (row_condition := mapping.get("row_condition")) and row_condition["column"] == metric:
+    if row_condition and row_condition["column"] == metric:
         _add_composite_row_conditions(row_labels, rows, grid, metric, row_condition["name"])
     comparison_rows = {row for row, (_, _, label, _) in row_labels.items() if _RELATIVE_CHANGE_LABEL.search(label)}
     comparisons = _row_comparisons(comparison_rows, row_labels, rows, grid, results, headers)
@@ -507,17 +603,38 @@ def _project_table(
              and source["section"] == sources[ref]["section"]],
         )
     curves = _table_curves(
-        bindings, series_sets, run, sources, ref, headers, conditions, results if metric is None else [],
+        bindings, series_sets, run, sources, ref, headers, grid, conditions, results if metric is None else [],
         experiment_level, entity_id, curve_sources,
     )
     if len(curves) != len(bindings):
         gaps.append(_table_gap(ref, "部分曲线的原图、样品或原表轴列无法核对。", run_id))
+    horizontal_rows = {}
+    if (
+        metric is not None and results and experiment_level
+        and not (conditions or invalid or unmapped or row_condition or sample is not None
+                 or state_column is not None or row_bindings or column_states or unresolved_columns or bindings)
+        and all(_note_heading(headers[column].name) for column in ignored)
+    ):
+        horizontal_rows = _horizontal_axis_rows(rows, grid, headers, metric, results)
     previous_states = set(states)
     curve_rows = defaultdict(list)
     carried_metric = None
     carried_conditions, carried_cells = {}, {}
     for row_index in range(grid.header_rows, len(rows)):
         row, origins = rows[row_index], grid.origins[row_index]
+        axis_row, axis_values = horizontal_rows.get(row_index, (None, {}))
+        if axis_row == row_index:
+            for column in results:
+                positions[run_id, ref, (row_index, column)] = None
+            uncertain_columns = results if axis_values else [metric, *results]
+            for column in uncertain_columns:
+                if column in axis_values or row[column] in _EMPTY or origins[column] != (row_index, column):
+                    continue
+                gaps.append(_cell_gap(
+                    ref, run_id, row_index, column, headers[metric].name, row[column],
+                    "原表分段表头的量名、单位或原格位置无法核对。", "condition", manual=True,
+                ))
+            continue
         for column in sorted((unmapped | invalid | set(ignored)) & set(range(len(headers)))):
             raw = row[column]
             if origins[column] != (row_index, column) or not _NUMERIC_CELL.match(raw):
@@ -526,7 +643,12 @@ def _project_table(
                 continue
             role = "result" if column in result_columns else "unclassified"
             reason = "此列同时声明了不相容的用途或单位。" if column in invalid else "含数值的原格尚未确认用途。"
-            gaps.append(_cell_gap(ref, run_id, row_index, column, headers[column].name, raw, reason, role))
+            if column in conflicting_columns:
+                role, reason = "scope", "两个比较列声明了同一个样品状态，原格归属无法确认。"
+            gaps.append(_cell_gap(
+                ref, run_id, row_index, column, headers[column].name, raw, reason, role,
+                manual=column in conflicting_columns,
+            ))
             positions[run_id, ref, (row_index, column)] = None
 
         active = [column for column in results if row[column] not in _EMPTY and origins[column] == (row_index, column)]
@@ -534,6 +656,11 @@ def _project_table(
             carried_metric = None
             continue
         context = row_labels.get(row_index)
+        if implicit_metric and context is None and _NUMERIC_CELL.match(row[metric]):
+            gaps.append(_cell_gap(
+                ref, run_id, row_index, metric, headers[metric].name, row[metric],
+                "原行的条件和指标无法分离。", "unclassified",
+            ))
         label_column = context[1] if context and context[2] else None
         row_conditions, condition_cells = {}, {}
         for column in conditions:
@@ -585,7 +712,9 @@ def _project_table(
             if not resolved or (mapping.get("sample_scope") == "state" or distinct_axis) and sample_id is None:
                 row_error = "同行条件或样品列无法对应唯一的样品状态。"
 
-        if metric is not None and (origins[metric][1] != metric or raw_metric in _EMPTY):
+        if metric is not None and (
+            origins[metric][1] != metric or raw_metric in _EMPTY or implicit_metric and context is None
+        ):
             row_error = "结果缺少明确的原行指标。"
         metric_name, metric_unit, metric_basis = _metric_heading(raw_metric)
         if metric is not None and (interval := read_reported_quantity(metric_name)) is not None:
@@ -610,7 +739,7 @@ def _project_table(
 
         baseline = comparisons.get(row_index)
         comparison_row = row_index in comparison_rows
-        grouped, quantities = defaultdict(list), {}
+        grouped, quantities, cell_contexts = defaultdict(list), {}, {}
         condition_evidence = {
             field_pointer("conditions", name): {"evidence_ids": [ref], "table_cells": {ref: list(position)}}
             for name, position in condition_cells.items()
@@ -626,9 +755,20 @@ def _project_table(
             )
             quantity = read_reported_quantity(row[column], header.unit, None if comparison_column else metric_unit)
             reason = row_error
+            cell_conditions, cell_evidence = row_conditions, condition_evidence
+            if axis_row is not None:
+                axis_name = headers[metric].name
+                if column not in axis_values or _key(name) == _key(axis_name):
+                    reason = "原表分段的结果格缺少同列且单位一致的条件。"
+                else:
+                    cell_conditions = {axis_name: axis_values[column]}
+                    cell_evidence = {
+                        field_pointer("conditions", axis_name): {"evidence_ids": [ref], "table_cells": {ref: [axis_row, column]}},
+                    }
+                    basis = None
             if (
                 not reason and state_id in sample_names
-                and not _row_matches_state(sample_names[state_id][1], row_conditions)
+                and not _row_matches_state(sample_names[state_id][1], cell_conditions)
             ):
                 reason = "结果列的样品状态与同行条件冲突。"
             if not reason and (not name or quantity is None or not _unmerged_cell(grid, row_index, column)):
@@ -662,8 +802,9 @@ def _project_table(
             label = " ".join([name, *(f"({part})" for part in (basis, quantity["unit_raw"]) if part)])
             member = {"metric_id": name, "value": quantity, "evidence_ids": [ref]}
             proof = (label, row[column], {ref: (row_index, column)}, [ref])
-            grouped[state_id].append((column, member, proof))
-            positions[run_id, ref, (row_index, column)] = (state_id, entity_id, row_conditions, name)
+            grouped[state_id, column if axis_row is not None else None].append((column, member, proof))
+            cell_contexts[column] = cell_conditions, cell_evidence
+            positions[run_id, ref, (row_index, column)] = (state_id, entity_id, cell_conditions, name)
 
         row_series = []
         for series, member, x_column, y_column, x_scale, y_scale, points in curves:
@@ -693,16 +834,18 @@ def _project_table(
                     "曲线坐标缺少同一行且单位一致的横纵值。", "curve",
                 ))
 
-        for state_id, members in grouped.items():
-            suffix = f":{members[0][0]}" if column_states or unresolved_columns else ""
+        for (state_id, separate_column), members in grouped.items():
+            column = members[0][0]
+            suffix = f":{column}" if column_states or unresolved_columns or separate_column is not None else ""
+            cell_conditions, cell_evidence = cell_contexts[column]
             observation_id = f"obs:table:{ref}:{row_index}{suffix}"
             observation = {
                 "observation_id": observation_id, "observation_type": "result_group", "run_id": run_id,
-                "sample_state_id": state_id, "entity_id": entity_id, "conditions": row_conditions,
+                "sample_state_id": state_id, "entity_id": entity_id, "conditions": cell_conditions,
                 "results": [member for _, member, _ in members], "evidence_ids": [ref],
             }
-            if condition_evidence:
-                observation["field_evidence"] = condition_evidence
+            if cell_evidence:
+                observation["field_evidence"] = cell_evidence
             if comparison_row and baseline:
                 baseline_label = rows[baseline[1]][row_labels[baseline[1]][1]]
                 observation["condition_context"] = f"相对{baseline_label}"
@@ -728,6 +871,14 @@ def _project_table(
         else:
             gaps.append(_table_gap(ref, "曲线未找到满足轴列、单位和样品归属的原表数据点。", run_id))
     used_states = {position[0] for position in positions.values() if position is not None}
+    if recovered_state is not None:
+        sample_id = recovered_state["sample_state_id"]
+        if sample_id in used_states:
+            run["sample_state_ids"].append(sample_id)
+            proof = run.setdefault("field_evidence", {}).setdefault("/sample_state_ids", {"evidence_ids": []})
+            proof["evidence_ids"] = list(dict.fromkeys([*proof["evidence_ids"], ref]))
+        else:
+            del states[sample_id]
     unused_states = states.keys() - previous_states - used_states
     if unused_states:
         for sample_id in unused_states:
@@ -739,6 +890,69 @@ def _project_table(
     return gaps, positions
 
 
+def _horizontal_axis_rows(rows, grid, headers, metric, results):
+    """只在量名明确重复时按分段表头定位同列条件。"""
+    axis = headers[metric]
+    if (
+        grid.header_rows != 1 or not axis.name or _NUMERIC_CELL.match(axis.name)
+        or not any(_NUMERIC_CELL.match(rows[0][column]) for column in results)
+    ):
+        return {}
+    axis_name, axis_unit = _key(axis.name), _unit_key(axis.unit)
+    heading = re.compile(rf"{re.escape(axis_name)}(?:$|[/(:\[])", re.I)
+    restarts = {
+        index for index in range(1, len(rows))
+        if any(heading.match(_key(rows[index][column])) for column in [metric, *results])
+    }
+    if not restarts:
+        return {}
+    anchors, head, values = {}, 0, {}
+    for index, row in enumerate(rows):
+        if index == 0 or index in restarts:
+            head, values = index, {}
+            label, unit = _heading(row[metric])
+            if (
+                _key(label) == axis_name and _unit_key(unit) == axis_unit and _unmerged_cell(grid, index, metric)
+                and not any(heading.match(_key(row[column])) for column in results)
+            ):
+                for column in results:
+                    if not _unmerged_cell(grid, index, column):
+                        continue
+                    value = read_reported_quantity(row[column], axis.unit)
+                    if (
+                        value and value["kind"] == "scalar" and "operator" not in value
+                        and _unit_key(value["unit_raw"]) == axis_unit
+                    ):
+                        values[column] = value
+        anchors[index] = head, values
+    return anchors
+
+
+def _recover_comparison_state(declared, states, headers, registry, table, refs, sources):
+    """补登记表头和正文共同确认的同批次比较对象。"""
+    if len(states) != 1 or any(len(values) != 1 for values in declared.values()):
+        return None
+    subjects = {column: values[0] for column, values in declared.items() if values[0] is not None}
+    subject_ids = set(subjects.values())
+    if len(subjects) != 2 or len(subject_ids) != 2 or not subject_ids & states.keys():
+        return None
+    known_column, known_id = next((column, key) for column, key in subjects.items() if key in states)
+    new_column, new_id = next((column, key) for column, key in subjects.items() if key not in states)
+    label = _key(headers[new_column].names[-1])
+    matched = [state for state in registry if label in _state_labels(state)]
+    if len(matched) != 1 or matched[0]["sample_state_id"] != new_id:
+        return None
+    candidate = matched[0]
+    if candidate["sample_batch_id"] != states[known_id]["sample_batch_id"]:
+        return None
+    direct = {column: values[0] for column, values in declared.items() if column != known_column}
+    if _comparison_column_matches(
+        known_column, known_id, direct, {**states, new_id: candidate}, headers, registry, table, refs, sources,
+    ):
+        return candidate
+    return None
+
+
 def _comparison_column_matches(column, target, matched, states, headers, registry, table, refs, sources):
     """在正文确认的两对象对比中核对唯一剩余的样品列。"""
     confirmed = [(index, state_id) for index, state_id in matched.items() if state_id is not None]
@@ -748,12 +962,13 @@ def _comparison_column_matches(column, target, matched, states, headers, registr
            for index, state_id in matched.items()):
         return False
     candidate = _key(headers[column].names[-1])
-    if any(candidate in _state_labels(state) for state in registry):
+    candidates = {state["sample_state_id"] for state in registry if candidate in _state_labels(state)}
+    if candidates and candidates != {target}:
         return False
 
     direct_label = headers[confirmed[0][0]].names[-1]
     alternate_label = headers[column].names[-1]
-    state_names = {state["sample_state_id"]: reported_sample_names(state) for state in registry}
+    state_names = {state["sample_state_id"]: reported_sample_names(state) | _state_labels(state) for state in registry}
     owners = defaultdict(set)
     for state_id, names in state_names.items():
         for name in names:
@@ -854,7 +1069,8 @@ def _experiment_condition_table(headers, rows, conditions, ignored, samples, pas
 
 
 def _table_curves(
-    bindings, series_sets, run, sources, ref, headers, conditions, results, experiment_level, entity_id, curve_sources,
+    bindings, series_sets, run, sources, ref, headers, grid, conditions, results,
+    experiment_level, entity_id, curve_sources,
 ):
     """核对显式轴列绑定及曲线来源。"""
     curves = []
@@ -903,12 +1119,15 @@ def _table_curves(
         y_scale = _table_axis_scale(series["y"], y, headers, bridge, figure_sources, "y")
         if x_scale and x_scale[1] and not _scaled_curve_result_matches(series["y"], y, headers):
             continue
-        if series.get("axis_consistency_status") == "needs_review" and (
-            not x_scale or not x_scale[1]
-            or _table_axis_scale(series["x_axis_reported_in_figure"], x, headers, bridge, figure_sources, "x") != x_scale
-            or _table_axis_scale(series["x_axis_described_in_text_and_model"], x, headers, "", {}, "x") != (1, None)
-        ):
-            continue
+        if series.get("axis_consistency_status") == "needs_review":
+            figure_axis = series.get("x_axis_reported_in_figure")
+            text_axis = series.get("x_axis_described_in_text_and_model")
+            if (
+                not x_scale or not x_scale[1] or not figure_axis or not text_axis
+                or _table_axis_scale(figure_axis, x, headers, bridge, figure_sources, "x") != x_scale
+                or not _raw_text_curve_axis(text_axis, x, headers, grid, sources, ref, run["evidence_ids"], figure)
+            ):
+                continue
         if (
             x_scale is not None and y_scale is not None
             and (not figure or all(
@@ -919,6 +1138,77 @@ def _table_curves(
         ):
             curves.append((series, member, x, y, x_scale, y_scale, []))
     return curves
+
+
+def _raw_text_curve_axis(axis, column, headers, grid, sources, table_ref, run_refs, figure):
+    """正文括注的原值须与原表同轴格及所引正文中的量值一致。"""
+    quantity = axis["quantity"] or ""
+    if axis.get("unit") and _unit_key(axis["unit"]) != _unit_key(headers[column].unit):
+        return False
+    scaled = re.compile(rf"(?:[/×*]|\\times)\s*\(?\s*{_POWER_OF_TEN}(?!\d)")
+    if any(scaled.search(axis.get(field) or "") for field in ("symbol", "expression", "loading_definition")):
+        return False
+    note = re.fullmatch(r"(.+?)\s*[(（]([^()（）]+)[)）]", quantity)
+    if not note or _key(quantity) == _key(headers[column].name):
+        return _table_axis_scale(axis, column, headers, "", {}, "x") == (1, None)
+
+    label = note[1].strip()
+    if _table_axis_scale({**axis, "quantity": label}, column, headers, "", {}, "x") != (1, None):
+        return False
+    parts = [part.strip() for part in re.split(r"[,，、;；]", note[2])]
+    source_value = (
+        r"(?:原(?:始|表)?(?:值|数值|读数|数据)|实测(?:值|数据)|未(?:经)?(?:缩放|换算|转换)|"
+        r"(?:raw|original|unscaled|unconverted)(?:\s+(?:values?|readings?|data))?)"
+    )
+    if re.fullmatch(source_value, parts[0], re.I):
+        parts = parts[1:]
+
+    table = sources[table_ref]
+    example = None
+    if parts:
+        citation, *aside = parts
+        exhibit = _EXHIBITS["table"].search(citation)
+        reference = r"(?:如|例如|见|参见|见于|见下|see|cf\.?|from|e\.g\.\s*(?:in)?|(?:as\s+)?in)?\s*"
+        if (
+            not exhibit or exhibit[1].casefold() != _table_number(table)
+            or not re.fullmatch(reference, citation[:exhibit.start()], re.I)
+        ):
+            return False
+        raw = re.sub(r"^\s*(?:[中内]的?|[:：]|\b(?:at|of)\b)?\s*", "", citation[exhibit.end():])
+        example = read_reported_quantity(raw)
+        if not example or example["kind"] != "scalar" or "operator" in example or example["unit_raw"]:
+            return False
+        for remark in aside:
+            reported = re.sub(
+                r"^(?:对应(?:于)?|见于|见|参见|如|(?:shown|plotted)\s+in\b|see\b)\s*", "", remark, flags=re.I,
+            )
+            if not _EXHIBITS["figure"].match(reported) or _exhibit_id(reported, "figure") != figure:
+                return False
+
+    values = set()
+    for row in range(grid.header_rows, len(grid.rows)):
+        if not _unmerged_cell(grid, row, column):
+            continue
+        left, right = grid.rows[row][column]
+        cell = read_reported_quantity(_cell(table["quote"][left:right]))
+        if cell and cell["kind"] == "scalar" and "operator" not in cell and not cell["unit_raw"]:
+            if example is None or cell["value"] == example["value"]:
+                values.add(cell["value"])
+    if not values:
+        return False
+    for ref in axis.get("evidence_ids", []):
+        if ref not in run_refs or not (source := sources.get(ref)) or source["origin"] != "text":
+            continue
+        for span in source_value_spans(source):
+            value = read_reported_quantity(span["raw_text"])
+            if (
+                value and value["kind"] == "scalar" and "operator" not in value and not value["unit_raw"]
+                and value["value"] in values and audit_prose_value(
+                    source, metric=label, quote=span["sentence"], value_span_id=span["value_span_id"],
+                )
+            ):
+                return True
+    return False
 
 
 def _curve_prose_link(binding, series, sources, table_ref, allowed):
@@ -976,8 +1266,14 @@ def _scaled_curve_result_matches(axis, column, headers):
 
 def _table_axis_scale(axis, column, headers, bridge, figure_sources, direction):
     """核对轴名与单位，缩放从同一图的轴标注取得。"""
-    name = _key(axis["quantity"] or "")
+    quantity = axis["quantity"] or ""
     raw = axis.get("unit_raw") or ""
+    base, separator, power_unit = quantity.rpartition("/")
+    if separator and re.fullmatch(_POWER_OF_TEN, power_unit.strip()):
+        if raw and _key(raw) not in {_key(quantity), _key(power_unit)}:
+            return None
+        quantity, raw = base, quantity
+    name = _key(quantity)
     label, separator, suffix = raw.partition("/")
     explicit_label = bool(separator and _key(label) == name)
     unit = suffix.strip() if explicit_label else axis["unit"] if not raw or _key(raw) == name else raw
@@ -985,7 +1281,7 @@ def _table_axis_scale(axis, column, headers, bridge, figure_sources, direction):
         if explicit_label and axis["unit"] and _unit_key(axis["unit"]) != _unit_key(unit):
             return None
         return (1, None) if _axis_matches_column(name, _unit_key(unit), column, headers, bridge) else None
-    if not explicit_label or not name or _unit_key(headers[column].unit) or not _axis_matches_column(name, "", column, headers, ""):
+    if not name or _unit_key(headers[column].unit) or not _axis_matches_column(name, "", column, headers, ""):
         return None
 
     power = _ten_exponent(unit)
@@ -1232,7 +1528,10 @@ def _state_labels(state):
     """保留登记名称及其原文括注中的可辨别名称。"""
     return {
         _key(name) for label in (state["reported_name"], state.get("state")) if label
-        for name in [label, *re.split(r"[()（）]", label)] if name.strip()
+        for name in [
+            label, *re.split(r"[()（）]", label),
+            *(part for phrase in re.findall(r"[(（]([^()（）]+)[)）]", label) for part in re.split(r"[,，、]", phrase)),
+        ] if name.strip()
     }
 
 
@@ -1435,12 +1734,12 @@ def _table_gap(ref, reason, run_id=None):
     return gap
 
 
-def _cell_gap(ref, run_id, row, column, metric, raw, reason, role):
+def _cell_gap(ref, run_id, row, column, metric, raw, reason, role, *, manual=False):
     """保留待确认格的原值和稳定行列坐标。"""
     return {
         "evidence_id": ref, **({"run_id": run_id} if run_id else {}), "row": row, "column": column, "metric": metric,
         "raw_value": raw, "reason": reason, "role": role,
-        "manual": role in {"result", "curve"} and bool(_NUMERIC_CELL.match(raw)),
+        "manual": manual or role in {"result", "curve"} and bool(_NUMERIC_CELL.match(raw)),
     }
 
 

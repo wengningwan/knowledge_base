@@ -42,7 +42,7 @@ _TRAILING_OPERATOR = re.compile(r"\s*(?:或?以上|或?以下|or more\b|or less\
 _PROSE_RANGE = re.compile(r"\s*(?P<separator>[~–—至到±]|\\(?:pm|sim)|-(?=\s*[+-]?\d)|to\b)\s*", re.I)
 _UNIT_SYMBOL = (
     r"(?:(?:da|[fpnumcdhkMGTµμ])?(?:mol|bar|Pa|Hz|eV|[gmlLsKAVWJCNTΩFS])|"
-    r"min|rpm|psi|ppm|ppb|a\.u\.|(?:wt|vol|at)\s*%|Å|°[CF]?|[%‰]|\\%|[ahdy]|天|年|小时|分钟|秒|倍)"
+    r"min|rpm|psi|ppm|ppb|a\.u\.|(?:wt|vol|at)\s*%|Å|°[CF]?|deg[CF]|[%‰]|\\%|[ahdy]|天|年|小时|分钟|秒|倍)"
 )
 _UNIT_POWER = r"(?:\s*\^\s*\{?[+-]?\d+\}?|[+-]?\d+)?"
 _UNIT_TERM = rf"{_UNIT_SYMBOL}{_UNIT_POWER}"
@@ -121,6 +121,69 @@ def reported_field_quantity_matches(value: dict, statement: str, *, headings: It
         units = [label for heading in headings for label in _heading_units(heading, name, unit)]
         return _table_value_matches(value, statement, units)
     return not unit or _number_unit_present(expected, unit, statement)
+
+
+def same_reported_unit(left: str | None, right: str | None) -> bool:
+    """按报告单位的排版等价规则比较，保留大小写和数量级。"""
+    return _unit_key(left) == _unit_key(right)
+
+
+def reported_temperature_unit(unit: str | None) -> str | None:
+    """按物理单位识别温度，统一记法并保留温标。"""
+    key = _unit_key(unit)
+    return {"°C": "°C", "degC": "°C", "K": "K", "°F": "°F", "degF": "°F"}.get(key)
+
+
+def reported_temperature_at_value(source, anchor, value, unit, named_condition=None) -> bool:
+    """核对结果原句中唯一明确连到实验的温度条件。"""
+    text, spans = _prose_layout(source)
+    selected = next((span for span in spans if span.value_span_id == anchor.get("value_span_id")), None)
+    if selected is None:
+        return False
+    start, end = selected.sentence
+    temperatures = [
+        (span, reported_temperature_unit(span.quantity["unit_raw"]))
+        for span in spans if span.sentence == selected.sentence
+    ]
+    temperatures = [(span, scale) for span, scale in temperatures if scale]
+    if len(temperatures) != 1:
+        return False
+    span, scale = temperatures[0]
+    quantity = span.quantity
+    if (
+        span.end > selected.start or scale != unit or quantity["kind"] != "scalar"
+        or quantity["value"] != value or {"operator", "uncertainty"} & quantity.keys()
+    ):
+        return False
+    if named_condition and reported_conditions_at_value(source, anchor, named_condition):
+        return True
+    return bool(
+        re.search(r"(?:在|于|设为|\b(?:at|set\s+to))\s*$", text[start:span.start], re.I)
+        or re.match(r"\s*(?:(?:的条件)?下|时)", text[span.end:end])
+    )
+
+
+def reported_conditions_at_value(source, anchor, conditions) -> bool:
+    """从纵值原句复核图例要求的条件，复用正文并列取值规则。"""
+    if not conditions:
+        return True
+    text, spans = _prose_layout(source)
+    selected = next((span for span in spans if span.value_span_id == anchor.get("value_span_id")), None)
+    if selected is None:
+        return False
+    start, end = selected.sentence
+    for quote in _prose_label(anchor["quote"]).finditer(text, start, end):
+        if not quote.start() <= selected.start < selected.end <= quote.end():
+            continue
+        for label in _prose_label(anchor["metric"]).finditer(text, quote.start(), quote.end()):
+            group = _prose_value_group(text, spans, label, selected, end)
+            if not group:
+                continue
+            prefix_end = min(label.start(), selected.start)
+            if all(_point_condition_matches(text, spans, quote, label, group, selected, prefix_end, name, value)
+                   for name, value in conditions.items()):
+                return True
+    return False
 
 
 def ground_paper_results(
@@ -235,7 +298,7 @@ def ground_paper_results(
                     checked, reason = _ground_result(result, observation, run, samples, sources, tables)
             except (InvalidOperation, OverflowError):
                 checked, reason = [], "所引数值格式超出可核对范围。"
-            if checked and fit and _fit_series_conflicts(result, observation, run, series_by_id, subjects):
+            if checked and fit and _fit_series_conflicts(anchor.get("subject"), observation, run, series_by_id, subjects):
                 checked, reason = [], "正文拟合主体与所关联曲线的目标不一致。"
             if not checked:
                 rejected = {key: value for key, value in result.items() if key != "fit_result"}
@@ -434,22 +497,55 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
                     continue
                 reason = "原文中的对象与所选数值无法唯一配对。"
                 owner = _prose_subject(text, label, span, group, patterns, previous_text)
-                if subject and owner != subject_name:
+                statement_start = min(label.start(), span.start)
+                clause_start = max(text.rfind(mark, start, statement_start) for mark in ",;") + 1
+                clause_start = max(clause_start, start)
+                scope = text[clause_start:max(label.end(), span.end)]
+                reported_subject = subject
+                process = _prose_process_matches(text, spans, start, statement_start, process_durations)
+                if len(group) > 1:
+                    conditions = observation.get("conditions", {})
+                    position = group.index(span)
+                    pair = _prose_parallel_condition(text, spans, quote, label, conditions)
+                    if pair:
+                        name, condition, values = pair
+                        reason = "并列条件的数量、单位、次序或所选条件与结果不一致。"
+                        if len(values) != len(group) or quote.end() < group[-1].end or not _scalar_condition_matches(
+                            condition, values, position,
+                        ):
+                            continue
+                        if subject and owner != subject_name:
+                            before_metric = text[values[-1].end:label.start()]
+                            if _parallel_condition_subject(subject, name, condition, before_metric):
+                                if "fit_result" in result:
+                                    owner = subject_name
+                                else:
+                                    reported_subject = None
+                            elif re.search(rf"{_prose_label(subject).pattern}\s*的\s*$", before_metric):
+                                owner = subject_name
+                    elif subject and _prose_list_assignment(text, quote, group, patterns[subject_name]):
+                        owner = subject_name
+                    elif not subject:
+                        reason = "并列分类条件、共用条件或结果次序无法从原文确认。"
+                        if not _prose_categorical_assignment(text, spans, quote, label, conditions, group, position):
+                            continue
+                    elif owner is None:
+                        continue
+                elif subject and owner is None:
+                    tail = text[max(label.end(), span.end):quote.end()]
+                    if re.match(rf"\s*(?:为|是|属于)\s*{patterns[subject_name].pattern}\s*的", tail) or (
+                        process and any(mentions_reported_subject(name, subject) for name in own_names)
+                    ):
+                        owner = subject_name
+                if reported_subject and owner != subject_name:
                     continue
                 if own_keys and owner not in own_keys and any(
                     mentions_reported_subject(text[start:end], name) for name in other_names
                 ):
                     continue
-                if len(group) > 1 and not subject:
-                    continue
-                statement_start = min(label.start(), span.start)
-                clause_start = max(text.rfind(mark, start, statement_start) for mark in ",;") + 1
-                clause_start = max(clause_start, start)
-                scope = text[clause_start:max(label.end(), span.end)]
                 if state_scope:
                     name, factors = state_scope
                     context = _compact(text[clause_start:label.start()])
-                    process = _prose_process_matches(text, spans, start, statement_start, process_durations)
                     if process is False:
                         reason = "候选处理时长与所引数值对应的原文条件不一致。"
                         continue
@@ -492,13 +588,20 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
                             text, quote.start(), quote.end(),
                         ):
                             quantity[field] = literal
-                matched[span.value_span_id] = quantity
+                matched[span.value_span_id] = quantity, reported_subject
 
     if len(matched) != 1:
         return {}, reason if not matched else "引文同时命中多个原文数值位置。"
-    value_span_id, quantity = next(iter(matched.items()))
-    name = f"{subject} · {metric}" if subject and not _prose_label(subject).search(_number_text(metric)) else metric
-    return {"source_text": {**anchor, "value_span_id": value_span_id}, "metric_id": name, "value": quantity}, ""
+    value_span_id, (quantity, reported_subject) = next(iter(matched.items()))
+    source_text = {**anchor, "value_span_id": value_span_id}
+    if subject and not reported_subject:
+        del source_text["subject"]
+        source_text.pop("subject_evidence_id", None)
+    name = (
+        f"{reported_subject} · {metric}"
+        if reported_subject and not _prose_label(reported_subject).search(_number_text(metric)) else metric
+    )
+    return {"source_text": source_text, "metric_id": name, "value": quantity}, ""
 
 
 def _prose_value_group(text, spans, label, selected, sentence_end) -> list[_ProseValue]:
@@ -518,8 +621,190 @@ def _prose_value_group(text, spans, label, selected, sentence_end) -> list[_Pros
     prefix = text[label.end():group[0].start]
     suffix = text[group[-1].end:sentence_end]
     if _RESPECTIVE.search(prefix) or re.match(r"\s*[,、]?\s*respectively\b", suffix, re.I):
+        if re.match(r"\s*[,、]?\s*(?:或|or\b)\s*(?=[+-]?\d)", suffix, re.I):
+            return []
         return group if len(group) > 1 and selected in group else []
     return [selected] if selected is group[0] else []
+
+
+def _prose_parallel_condition(text, spans, quote, label, conditions) -> tuple[str, dict, list[_ProseValue]] | None:
+    """读取通过条件名称和时序或对应关系连接到结果的并列数量。"""
+    candidates = []
+    for name, condition in conditions.items():
+        if not name.strip() or type(condition.get("value")) not in (int, float):
+            continue
+        for parameter in _prose_label(name).finditer(text, quote.start(), label.start()):
+            values = [item for item in spans if parameter.end() <= item.start < item.end <= label.start()]
+            if len(values) < 2 or not re.fullmatch(
+                r"\s*(?:分别\s*)?(?:为|=|:)\s*", text[parameter.end():values[0].start],
+            ):
+                continue
+            if any(not _PROSE_CONJUNCTION.fullmatch(text[left.end:right.start])
+                   for left, right in zip(values, values[1:])):
+                continue
+            if not re.fullmatch(
+                r"\s*(?:时\s*,?\s*(?:[^,;的]+的)?|的[^,;]*(?:对应|得到)\s*的)\s*",
+                text[values[-1].end:label.start()],
+            ):
+                continue
+            if not _RESPECTIVE.search(text, quote.start(), parameter.start()):
+                candidates.append((name, condition, values))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _scalar_condition_matches(condition, values, position) -> bool:
+    """按并列位置核对精确标量，省略的单位由末项明确给出。"""
+    unit = _unit_key(condition.get("unit_raw", condition.get("unit")))
+    groups = [item.quantity for item in values]
+    if any(
+        item["kind"] != "scalar" or "operator" in item or "uncertainty" in item
+        or (item["unit_raw"] and _unit_key(item["unit_raw"]) != unit) for item in groups
+    ) or _unit_key(groups[-1]["unit_raw"]) != unit:
+        return False
+    raw = _number_text(condition["raw_text"])
+    if "operator" in condition or not _NUMBER.match(raw):
+        return False
+    raw_numbers, raw_unit = _numeric_cell(raw)
+    expected = Decimal(str(condition["value"]))
+    numbers = [Decimal(str(item["value"])) for item in groups]
+    return (
+        numbers[position] == expected and raw_numbers == (expected,) and _unit_key(raw_unit) in {"", unit}
+        and len(set(numbers)) == len(numbers)
+    )
+
+
+def _parallel_condition_subject(subject, name, condition, before_metric) -> bool:
+    """确认组合主体只复述已核实的条件和原文对象。"""
+    text = _number_text(subject)
+    match = re.fullmatch(rf"{_prose_label(name).pattern}\s*(?:为|=|:)\s*(.+?)(?:\s*的\s*(.+))?", text)
+    if not match:
+        return False
+    numbers, unit = _numeric_cell(match[1])
+    return (
+        numbers == (Decimal(str(condition["value"])),)
+        and _unit_key(unit) == _unit_key(condition.get("unit_raw", condition.get("unit")))
+        and (not match[2] or bool(re.match(rf"\s*的\s*{_prose_label(match[2]).pattern}", before_metric)))
+    )
+
+
+def _prose_list_assignment(text, quote, group, subject) -> bool:
+    """确认整个数值列表在原句中明确归属于同一主体。"""
+    tail = text[group[-1].end:group[-1].sentence[1]]
+    assignment = re.match(rf"\s*对应(?:的)?(?:是|为)\s*{subject.pattern}\s*的\s*([^,;]+)", tail)
+    return bool(
+        assignment and group[-1].end + assignment.end() <= quote.end()
+        and not _PROSE_CONJUNCTION.search(assignment[1])
+    )
+
+
+def _prose_categorical_assignment(text, spans, quote, label, conditions, group, position) -> bool:
+    """核对引文中明确列举的类别、顺序和共用条件。"""
+    if not conditions or quote.end() < group[-1].end or not (
+        _RESPECTIVE.search(text, label.end(), group[0].start)
+        or re.match(r"\s*[,、]?\s*respectively\b", text[group[-1].end:quote.end()], re.I)
+    ):
+        return False
+
+    before_quote = text[group[0].sentence[0]:quote.start()].rstrip()
+    if before_quote and not before_quote.endswith((",", ";")):
+        return False
+    clause = re.fullmatch(
+        r"\s*(?P<listing>[^;]+?)\s*(?:条件下|后|时)\s*(?:,\s*|$)"
+        r"(?:(?P<shared>[^,;]+?)\s*(?:条件下|时)\s*,\s*)?(?P<owner>[^,;的]+的)?\s*",
+        text[quote.start():label.start()],
+    )
+    if not clause or _PROSE_CONJUNCTION.search(clause["owner"] or "") or (
+        clause["shared"] and (
+            _PROSE_CONJUNCTION.search(clause["shared"]) or re.search(r"或|\bor\b", clause["shared"], re.I)
+        )
+    ):
+        return False
+
+    assignments = []
+    for name, condition in conditions.items():
+        value = condition.get("value")
+        if not isinstance(value, str) or condition.get("unit_raw", condition.get("unit")):
+            continue
+        literal = _prose_label(value)
+        if not value.strip() or not literal.fullmatch(_number_text(condition["raw_text"])):
+            continue
+        # 条件名可来自原文量名或引出该列表的原文动作。
+        listing = re.match(
+            rf"\s*(?:在\s*)?{_prose_label(name).pattern}\s*(?:分别\s*)?(?:(?:为|是|=|:)\s*)?",
+            clause["listing"],
+        )
+        if not listing:
+            continue
+        members = _PROSE_CONJUNCTION.split(clause["listing"][listing.end():].strip())
+        if len(members) != len(group) or len({re.sub(r"\s+", "", item) for item in members}) != len(members):
+            continue
+        if any(
+            not re.fullmatch(r"[\w.+-]+(?:\s+[\w.+-]+)*", item) or re.search(r"或|等$|\b(?:or|etc)\b", item, re.I)
+            for item in members
+        ):
+            continue
+        positions = [index for index, item in enumerate(members) if literal.fullmatch(item)]
+        if len(positions) != 1:
+            continue
+        shared = [(key, item) for key, item in conditions.items() if key != name]
+        if shared and (
+            len(shared) != 1 or not clause["shared"] or not _prose_shared_condition(
+                text, spans, quote.start() + clause.start("shared"), quote.start() + clause.end("shared"), *shared[0],
+            )
+        ):
+            continue
+        assignments.append(positions[0])
+    return assignments == [position]
+
+
+def _prose_shared_condition(text, spans, start, end, name, condition) -> bool:
+    """确认并列结果共用的条件值及其原文关系。"""
+    value = condition.get("value")
+    parameter = rf"\s*(?:在\s*)?{_prose_label(name).pattern}\s*(?:为|是|=|:)\s*"
+    if isinstance(value, str) and not condition.get("unit_raw", condition.get("unit")):
+        literal = _prose_label(value)
+        return bool(
+            value.strip() and literal.fullmatch(_number_text(condition["raw_text"]))
+            and re.fullmatch(rf"{parameter}{literal.pattern}\s*", text[start:end])
+        )
+    values = [item for item in spans if start <= item.start < item.end <= end]
+    if type(value) not in (int, float) or len(values) != 1 or not _scalar_condition_matches(condition, values, 0):
+        return False
+    span = values[0]
+    lead = text[start:span.start]
+    duration = re.fullmatch(r"(.*?)(?:时间|时长|历时|\b(?:time|duration))", name.strip(), re.I)
+    return not text[span.end:end].strip() and bool(
+        re.fullmatch(parameter, lead)
+        or (
+            _unit_key(span.quantity["unit_raw"]) in _DURATION_UNITS
+            and duration
+            and (not duration[1].strip() or mentions_reported_subject(lead, duration[1].strip()))
+            and (not lead.strip() or re.search(r"(?:进行到|持续|历时)\s*$", lead))
+        )
+    )
+
+
+def _point_condition_matches(text, spans, quote, label, group, selected, end, name, condition):
+    """确认条件在所选值之前明示，或由同句两组列表明确对应。"""
+    option = {name: condition}
+    position = group.index(selected)
+    if len(group) > 1:
+        if pair := _prose_parallel_condition(text, spans, quote, label, option):
+            return len(pair[2]) == len(group) and _scalar_condition_matches(condition, pair[2], position)
+        if _prose_categorical_assignment(text, spans, quote, label, option, group, position):
+            return True
+    start = selected.sentence[0]
+    matches = list(_prose_label(name).finditer(text, start, end))
+    if len(matches) != 1:
+        return False
+    parameter = matches[0]
+    left = text[start:parameter.start()]
+    if re.search(r"[\u3400-\u9fff]$", left) and not left.endswith(("在", "于", "当", "其")):
+        return False
+    boundary = re.search(r"[,;]|$", text[parameter.end():end])
+    stop = parameter.end() + boundary.start()
+    candidate = re.sub(r"\s*(?:的条件下|条件下|时)\s*$", "", text[parameter.start():stop])
+    return _prose_shared_condition(text, spans, parameter.start(), parameter.start() + len(candidate), name, condition)
 
 
 def _prose_subject(text, label, span, group, patterns, previous_text) -> str | None:
@@ -723,9 +1008,8 @@ def _prose_process_matches(text, spans, start, stop, durations) -> bool | None:
     return None
 
 
-def _fit_series_conflicts(result, observation, run, series_by_id, subjects) -> bool:
+def _fit_series_conflicts(subject, observation, run, series_by_id, subjects) -> bool:
     """对比同一实验同类曲线的明确目标，避免拟合结果挂到另一目标。"""
-    subject = result.get("source_text", {}).get("subject")
     series = series_by_id.get(observation.get("series_set_id"))
     if not subject or not series:
         return False
