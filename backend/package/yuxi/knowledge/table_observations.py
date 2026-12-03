@@ -489,6 +489,10 @@ def _project_table(
     ignored_columns = mapping.get("ignored_columns", [])
     metric, sample = mapping.get("metric_column"), mapping.get("sample_column")
     row_condition = mapping.get("row_condition")
+    row_bindings = mapping.get("row_states", [])
+    horizontal_rows = _recover_horizontal_rows(mapping, rows, grid, headers, states, batches)
+    if horizontal_rows:
+        condition_columns, row_bindings = [], []
     implicit_metric = False
     if metric is None and row_condition:
         column = row_condition["column"]
@@ -518,7 +522,6 @@ def _project_table(
     ignored = [column for column in ignored_columns if column not in invalid]
     experiment_level = mapping.get("sample_scope") == "experiment"
     state_column = mapping.get("sample_state_by_condition_column")
-    row_bindings = mapping.get("row_states", [])
     per_row = defaultdict(list)
     for binding in row_bindings:
         if grid.header_rows <= binding["row"] < len(rows):
@@ -608,9 +611,8 @@ def _project_table(
     )
     if len(curves) != len(bindings):
         gaps.append(_table_gap(ref, "部分曲线的原图、样品或原表轴列无法核对。", run_id))
-    horizontal_rows = {}
     if (
-        metric is not None and results and experiment_level
+        not horizontal_rows and metric is not None and results and experiment_level
         and not (conditions or invalid or unmapped or row_condition or sample is not None
                  or state_column is not None or row_bindings or column_states or unresolved_columns or bindings)
         and all(_note_heading(headers[column].name) for column in ignored)
@@ -888,6 +890,80 @@ def _project_table(
             item for item in record["sample_states"] if item["sample_state_id"] not in unused_states
         ]
     return gaps, positions
+
+
+def _recover_horizontal_rows(mapping, rows, grid, headers, states, batches):
+    """核对横向类别条件及重复分段表头的同列条件。"""
+    metric = mapping.get("metric_column")
+    results = mapping["result_columns"]
+    conditions = mapping["condition_columns"]
+    if (
+        grid.header_rows != 1 or mapping.get("sample_scope") != "experiment"
+        or metric not in range(len(headers)) or len(results) < 2
+        or len(set(results)) != len(results) or set(results) != set(range(len(headers))) - {metric}
+        or (conditions and (len(conditions) != len(results) or set(conditions) != set(results)))
+        or (not conditions and not mapping.get("row_states"))
+        or any(mapping.get(key) for key in ("ignored_columns", "column_states", "curve_bindings", "row_condition"))
+        or any(key in mapping for key in ("sample_column", "sample_state_by_condition_column"))
+    ):
+        return {}
+
+    axis = headers[metric]
+    if (
+        not axis.name or _NUMERIC_CELL.match(axis.name) or _note_heading(axis.name)
+        or _SAMPLE_AXIS_LABEL.search(axis.name) or any(headers[column].unit for column in results)
+        or any(not _unmerged_cell(grid, row, column) for row in range(len(rows)) for column in range(len(headers)))
+    ):
+        return {}
+
+    horizontal = _horizontal_axis_rows(rows, grid, headers, metric, results)
+    if not horizontal:
+        categories = {column: rows[0][column] for column in results}
+        labels = {_key(value) for value in categories.values()}
+        sample_labels = {
+            _key(name) for state in states.values() for name in (
+                reported_sample_names(state) | _state_labels(state) | {batches[state["sample_batch_id"]]["reported_name"]}
+            )
+        }
+        if (
+            not conditions or len(rows) != 2 or axis.unit or len(labels) != len(results) or labels & sample_labels
+            or any(value in _EMPTY or _NUMERIC_CELL.match(value) or _note_heading(value)
+                   for value in categories.values())
+        ):
+            return {}
+        values = {column: {"raw_text": value, "value": value, "unit": None} for column, value in categories.items()}
+        horizontal = {0: (0, values), 1: (0, values)}
+
+    anchors = {row for row, (head, _) in horizontal.items() if row == head}
+    declared_anchors = set()
+    for binding in mapping.get("row_states", []):
+        row = binding["row"]
+        if (
+            row == 0 or row not in anchors or row in declared_anchors or "sample_state_id" in binding
+            or _key(binding["label"]) != _key(rows[row][metric])
+        ):
+            return {}
+        declared_anchors.add(row)
+
+    measured_anchors = set()
+    for row, (head, values) in horizontal.items():
+        occupied = {column for column in results if rows[row][column] not in _EMPTY}
+        if row == head:
+            if (
+                len(values) < 2 or occupied != values.keys()
+                or len({item["value"] for item in values.values()}) != len(values)
+            ):
+                return {}
+            continue
+        label, unit, _ = _metric_heading(rows[row][metric])
+        if (
+            not unit or not label or _NUMERIC_CELL.match(label) or _key(label) == _key(axis.name) or _note_heading(label)
+            or not occupied or not occupied <= values.keys()
+            or any(read_reported_quantity(rows[row][column], unit) is None for column in occupied)
+        ):
+            return {}
+        measured_anchors.add(head)
+    return horizontal if anchors == measured_anchors else {}
 
 
 def _horizontal_axis_rows(rows, grid, headers, metric, results):

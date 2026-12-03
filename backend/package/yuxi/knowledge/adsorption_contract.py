@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v8"
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v9"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -322,6 +322,7 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
         validator = Draft202012Validator(
             {**shape["items"], "$defs": schema["$defs"]}, format_checker=Draft202012Validator.FORMAT_CHECKER,
         )
+        entity_fields = schema["$defs"]["paper_entity"]["properties"] if name == "chemical_entities" else None
         if name == "sample_states":
             field_sources = schema["$defs"]["paper_state"]["properties"]["field_sources"]["items"]
             sample_source_validator = Draft202012Validator({**field_sources, "$defs": schema["$defs"]})
@@ -331,8 +332,21 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
         child_field = _INDEPENDENT_MEMBERS.get(name)
         for index, item in enumerate(candidate, 1):
             location = f"{stage} 的 {name} 第 {index} 条"
+            if entity_fields is not None and isinstance(item, dict) and item.keys() - entity_fields.keys():
+                item = {key: field for key, field in item.items() if key in entity_fields}
+                notices.append(("invalid_entity_field", f"{location}包含模板以外的物质字段，已忽略多余字段。"))
             if name == "sample_states" and isinstance(item, dict) and "field_sources" in item:
                 item = _filter_sample_field_sources(item, sample_source_validator, source_ids, notices, location)
+            if name == "observations" and isinstance(item, dict) and item.get("observation_type") == "reported_result":
+                anchor = item.get("source_text")
+                refs = item.get("evidence_ids")
+                if (
+                    isinstance(anchor, dict) and anchor.keys() == {"evidence_id", "metric", "quote"}
+                    and isinstance(refs, list) and anchor["evidence_id"] in refs
+                    and anchor["quote"] == item.get("result")
+                ):
+                    # 定性结果的原句仍由正文核对，数值锚点不能用于此分支。
+                    item = {key: field for key, field in item.items() if key != "source_text"}
             if name == "series_sets" and isinstance(item, dict):
                 item = dict(item)
                 for key in ("x", "y", "x_axis_reported_in_figure", "x_axis_described_in_text_and_model"):
@@ -352,6 +366,13 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                 if validator.is_valid({**item, child_field: []}):
                     kept = []
                     for member_index, member in enumerate(item[child_field], 1):
+                        if name == "synthesis_routes" and isinstance(member, dict) and "atmosphere_streams" in member:
+                            conditions = member.get("conditions")
+                            if isinstance(conditions, dict) and "atmosphere_streams" not in conditions:
+                                member = {
+                                    **{key: field for key, field in member.items() if key != "atmosphere_streams"},
+                                    "conditions": {**conditions, "atmosphere_streams": member["atmosphere_streams"]},
+                                }
                         if validator.is_valid({**item, child_field: [member]}) and not (
                             evidence_references(member) - source_ids
                         ):

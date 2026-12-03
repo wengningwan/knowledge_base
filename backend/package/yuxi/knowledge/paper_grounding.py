@@ -172,7 +172,7 @@ def reported_conditions_at_value(source, anchor, conditions) -> bool:
     if selected is None:
         return False
     start, end = selected.sentence
-    for quote in _prose_label(anchor["quote"]).finditer(text, start, end):
+    for quote in _prose_quotes(_prose_label(anchor["quote"]), text, start, end):
         if not quote.start() <= selected.start < selected.end <= quote.end():
             continue
         for label in _prose_label(anchor["metric"]).finditer(text, quote.start(), quote.end()):
@@ -203,6 +203,7 @@ def ground_paper_results(
         ):
             tables[ref] = [[_visible(quote[start:end]) for start, end in row] for row in grid.rows]
     runs = {item["run_id"]: item for item in record["experiment_runs"]}
+    entity_names = {item["reported_name"] for item in record["chemical_entities"]}
     series_by_id = {item["series_set_id"]: item for item in record["series_sets"]}
     states = {item["sample_state_id"]: item for item in record["sample_states"]}
     batches = {item["sample_batch_id"]: item for item in record["sample_batches"]}
@@ -291,6 +292,7 @@ def ground_paper_results(
                         if not reason:
                             grounded, reason = _ground_prose(
                                 anchor, result, observation, run, samples, sources[ref], subjects, subject_source,
+                                entity_names=entity_names,
                             )
                             if grounded:
                                 result = {**result, **grounded}
@@ -442,7 +444,9 @@ def _ground_result(result, observation, run, samples, sources, tables) -> tuple[
     return checked, ""
 
 
-def _ground_prose(anchor, result, observation, run, samples, source, subjects, subject_source) -> tuple[dict, str]:
+def _ground_prose(
+    anchor, result, observation, run, samples, source, subjects, subject_source, *, entity_names=(),
+) -> tuple[dict, str]:
     """从同一出处核对引文、量名和对象，读取程序定位的报告原值。"""
     metric, subject = anchor["metric"], anchor.get("subject")
     subject_name = _name(subject or "", case_sensitive=True)
@@ -454,14 +458,15 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
     if "fit_result" in result and subjects and not subject:
         return {}, "拟合参数需要可定位的原文对象。"
     previous_text = ""
+    invalid_subject_source = False
     if subject_source is not None:
-        if (
+        invalid_subject_source = (
             not subject or subject_source["origin"] != "text" or subject_source["page"] != source["page"]
             or not 0 <= source["start_char"] - subject_source["end_char"] <= 4
-        ):
-            return {}, "所引对象不在紧邻的原文块中。"
-        before = _number_text(subject_source["quote"]).rstrip("。！？.!? \n")
-        previous_text = _SENTENCE_BREAK.split(before)[-1]
+        )
+        if not invalid_subject_source:
+            before = _number_text(subject_source["quote"]).rstrip("。！？.!? \n")
+            previous_text = _SENTENCE_BREAK.split(before)[-1]
     text, spans = _prose_layout(source)
     requested = anchor.get("value_span_id")
     if not requested and "value" not in result:
@@ -487,7 +492,7 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
     matched = {}
     for span in selected:
         start, end = span.sentence
-        for quote in quote_pattern.finditer(text, start, end):
+        for quote in _prose_quotes(quote_pattern, text, start, end):
             if not quote.start() <= span.start < span.end <= quote.end():
                 continue
             reason = "所选数值与量名未构成同一报告关系。"
@@ -502,27 +507,53 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
                 clause_start = max(clause_start, start)
                 scope = text[clause_start:max(label.end(), span.end)]
                 reported_subject = subject
+                subject_source_valid = not invalid_subject_source
                 process = _prose_process_matches(text, spans, start, statement_start, process_durations)
                 if len(group) > 1:
                     conditions = observation.get("conditions", {})
                     position = group.index(span)
                     pair = _prose_parallel_condition(text, spans, quote, label, conditions)
                     if pair:
-                        name, condition, values = pair
+                        name, condition, values, parameter = pair
                         reason = "并列条件的数量、单位、次序或所选条件与结果不一致。"
                         if len(values) != len(group) or quote.end() < group[-1].end or not _scalar_condition_matches(
-                            condition, values, position,
+                            name, condition, values, position,
                         ):
                             continue
                         if subject and owner != subject_name:
                             before_metric = text[values[-1].end:label.start()]
-                            if _parallel_condition_subject(subject, name, condition, before_metric):
+                            if (
+                                "fit_result" in result
+                                and (collective := patterns[subject_name].match(text, parameter.start(), label.start()))
+                                and collective.end() >= values[-1].end
+                            ):
+                                reported_subject = f"{name} = {condition['raw_text']}"
+                                owner = subject_name
+                            elif _parallel_condition_subject(subject, name, condition, before_metric):
                                 if "fit_result" in result:
                                     owner = subject_name
                                 else:
                                     reported_subject = None
                             elif re.search(rf"{_prose_label(subject).pattern}\s*的\s*$", before_metric):
                                 owner = subject_name
+                            elif re.match(rf"{patterns[subject_name].pattern}\s*的", label[0]) and not any(
+                                key != subject_name and pattern.search(label[0]) for key, pattern in patterns.items()
+                            ):
+                                owner = subject_name
+                            elif (
+                                "fit_result" not in result and not (result.get("entity_id") or observation.get("entity_id"))
+                                and owner is None and len(run["sample_state_ids"]) <= 1
+                                and _prose_condition_without_subject(
+                                    source, text, start, end, before_metric, patterns[subject_name], entity_names,
+                                )
+                                and all(
+                                    key == name or _point_condition_matches(
+                                        text, spans, quote, label, group, span, statement_start, key, value,
+                                    ) for key, value in conditions.items()
+                                )
+                            ):
+                                reported_subject = None
+                                subject_source_valid = True
                     elif subject and _prose_list_assignment(text, quote, group, patterns[subject_name]):
                         owner = subject_name
                     elif not subject:
@@ -533,10 +564,13 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
                         continue
                 elif subject and owner is None:
                     tail = text[max(label.end(), span.end):quote.end()]
-                    if re.match(rf"\s*(?:为|是|属于)\s*{patterns[subject_name].pattern}\s*的", tail) or (
+                    if _prose_postposed_subject(subject, tail) or (
                         process and any(mentions_reported_subject(name, subject) for name in own_names)
                     ):
                         owner = subject_name
+                if not subject_source_valid:
+                    reason = "所引对象不在紧邻的原文块中。"
+                    continue
                 if reported_subject and owner != subject_name:
                     continue
                 if own_keys and owner not in own_keys and any(
@@ -594,14 +628,48 @@ def _ground_prose(anchor, result, observation, run, samples, source, subjects, s
         return {}, reason if not matched else "引文同时命中多个原文数值位置。"
     value_span_id, (quantity, reported_subject) = next(iter(matched.items()))
     source_text = {**anchor, "value_span_id": value_span_id}
-    if subject and not reported_subject:
-        del source_text["subject"]
+    if subject != reported_subject:
+        if reported_subject:
+            source_text["subject"] = reported_subject
+        else:
+            source_text.pop("subject", None)
         source_text.pop("subject_evidence_id", None)
     name = (
         f"{reported_subject} · {metric}"
         if reported_subject and not _prose_label(reported_subject).search(_number_text(metric)) else metric
     )
     return {"source_text": source_text, "metric_id": name, "value": quantity}, ""
+
+
+def _prose_quotes(pattern, text, start, end):
+    """在同一句中定位引文，允许引文包含原文的句末标点。"""
+    delimiter = _SENTENCE_BREAK.match(text, end)
+    return pattern.finditer(text, start, delimiter.end() if delimiter else end)
+
+
+def _prose_condition_without_subject(source, text, start, end, tail, subject_pattern, entity_names) -> bool:
+    """只在并列数量关系自足、且不涉及明确的其他物质时省略无据的对象。"""
+    if subject_pattern.search(text, start, end) or any(
+        mentions_reported_subject(text[start:end], name) for name in entity_names
+    ):
+        return False
+    if re.fullmatch(r"\s*的\s*", tail):
+        return True
+    noun = re.fullmatch(r"\s*的\s*([^,;的]+?)\s*(?:对应|得到)\s*的\s*", tail)
+    return bool(
+        noun and _prose_label(noun[1]).search(_number_text(source.get("section", ""))) and subject_pattern.search(text)
+    )
+
+
+def _prose_postposed_subject(subject, tail) -> bool:
+    """从值后的明确归属句核对完整对象，允许名称与描述间的「的」。"""
+    if re.match(rf"\s*(?:为|是|属于)\s*{_prose_label(subject).pattern}\s*的", tail):
+        return True
+    name, separator, description = subject.rpartition(" ")
+    return bool(
+        separator and name and re.fullmatch(r"[\u3400-\u9fff]+", description)
+        and re.fullmatch(rf"\s*(?:为|是|属于)\s*{_prose_label(f'{name}的{description}').pattern}\s*", tail)
+    )
 
 
 def _prose_value_group(text, spans, label, selected, sentence_end) -> list[_ProseValue]:
@@ -627,32 +695,55 @@ def _prose_value_group(text, spans, label, selected, sentence_end) -> list[_Pros
     return [selected] if selected is group[0] else []
 
 
-def _prose_parallel_condition(text, spans, quote, label, conditions) -> tuple[str, dict, list[_ProseValue]] | None:
+def _prose_parallel_condition(text, spans, quote, label, conditions) -> tuple[str, dict, list[_ProseValue], re.Match] | None:
     """读取通过条件名称和时序或对应关系连接到结果的并列数量。"""
     candidates = []
     for name, condition in conditions.items():
         if not name.strip() or type(condition.get("value")) not in (int, float):
             continue
-        for parameter in _prose_label(name).finditer(text, quote.start(), label.start()):
+        prefix = _scalar_condition_prefix(name, condition)
+        parameter_pattern = _prose_label(prefix["label"] if prefix else name)
+        for parameter in parameter_pattern.finditer(text, quote.start(), label.start()):
             values = [item for item in spans if parameter.end() <= item.start < item.end <= label.start()]
-            if len(values) < 2 or not re.fullmatch(
-                r"\s*(?:分别\s*)?(?:为|=|:)\s*", text[parameter.end():values[0].start],
-            ):
+            if len(values) < 2:
                 continue
-            if any(not _PROSE_CONJUNCTION.fullmatch(text[left.end:right.start])
-                   for left, right in zip(values, values[1:])):
+            lead = text[parameter.end():values[0].start]
+            tail = text[values[-1].end:label.start()]
+            connectors = [text[left.end:right.start] for left, right in zip(values, values[1:])]
+            if prefix and re.fullmatch(r"\s*(?:[=:]\s*)?", lead) and re.fullmatch(r"\s*的\s*", tail):
+                if all((marker := re.search(rf"{parameter_pattern.pattern}\s*(?:[=:]\s*)?$", connector))
+                       and _PROSE_CONJUNCTION.fullmatch(connector[:marker.start()]) for connector in connectors):
+                    candidates.append((name, condition, values, parameter))
+                continue
+            if not re.fullmatch(r"\s*(?:分别\s*)?(?:为|=|:)\s*", lead) or any(
+                not _PROSE_CONJUNCTION.fullmatch(connector) for connector in connectors
+            ):
                 continue
             if not re.fullmatch(
                 r"\s*(?:时\s*,?\s*(?:[^,;的]+的)?|的[^,;]*(?:对应|得到)\s*的)\s*",
-                text[values[-1].end:label.start()],
+                tail,
             ):
                 continue
             if not _RESPECTIVE.search(text, quote.start(), parameter.start()):
-                candidates.append((name, condition, values))
+                candidates.append((name, condition, values, parameter))
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _scalar_condition_matches(condition, values, position) -> bool:
+def _scalar_condition_prefix(name, condition) -> re.Match | None:
+    """读取无单位条件自身报告的量名，允许字段名补充初始限定。"""
+    if condition.get("unit_raw", condition.get("unit")):
+        return None
+    match = re.match(
+        r"(?P<label>[^\W\d_]+(?:[ _-][^\W\d_]+)*)(?:\s*[=:]\s*|\s+)(?=[+-]?(?:\d|\.\d))",
+        _number_text(condition["raw_text"]),
+    )
+    if not match:
+        return None
+    label = _name(match["label"], case_sensitive=True)
+    return match if _name(name, case_sensitive=True) in {label, f"初始{label}", f"initial{label}"} else None
+
+
+def _scalar_condition_matches(name, condition, values, position) -> bool:
     """按并列位置核对精确标量，省略的单位由末项明确给出。"""
     unit = _unit_key(condition.get("unit_raw", condition.get("unit")))
     groups = [item.quantity for item in values]
@@ -662,6 +753,8 @@ def _scalar_condition_matches(condition, values, position) -> bool:
     ) or _unit_key(groups[-1]["unit_raw"]) != unit:
         return False
     raw = _number_text(condition["raw_text"])
+    if prefix := _scalar_condition_prefix(name, condition):
+        raw = raw[prefix.end():]
     if "operator" in condition or not _NUMBER.match(raw):
         return False
     raw_numbers, raw_unit = _numeric_cell(raw)
@@ -708,15 +801,19 @@ def _prose_categorical_assignment(text, spans, quote, label, conditions, group, 
     before_quote = text[group[0].sentence[0]:quote.start()].rstrip()
     if before_quote and not before_quote.endswith((",", ";")):
         return False
+    lead = text[quote.start():label.start()]
     clause = re.fullmatch(
         r"\s*(?P<listing>[^;]+?)\s*(?:条件下|后|时)\s*(?:,\s*|$)"
         r"(?:(?P<shared>[^,;]+?)\s*(?:条件下|时)\s*,\s*)?(?P<owner>[^,;的]+的)?\s*",
-        text[quote.start():label.start()],
+        lead,
     )
-    if not clause or _PROSE_CONJUNCTION.search(clause["owner"] or "") or (
-        clause["shared"] and (
-            _PROSE_CONJUNCTION.search(clause["shared"]) or re.search(r"或|\bor\b", clause["shared"], re.I)
-        )
+    possessive = not clause or bool(_PROSE_CONJUNCTION.search(clause["owner"] or ""))
+    if possessive:
+        clause = re.fullmatch(r"\s*(?P<shared>[^,;]+?)\s*时\s*,\s*(?P<listing>[^;]+?)\s*的\s*", lead)
+        if not clause or not _PROSE_CONJUNCTION.search(clause["listing"]):
+            return False
+    if clause["shared"] and (
+        _PROSE_CONJUNCTION.search(clause["shared"]) or re.search(r"或|\bor\b", clause["shared"], re.I)
     ):
         return False
 
@@ -733,9 +830,9 @@ def _prose_categorical_assignment(text, spans, quote, label, conditions, group, 
             rf"\s*(?:在\s*)?{_prose_label(name).pattern}\s*(?:分别\s*)?(?:(?:为|是|=|:)\s*)?",
             clause["listing"],
         )
-        if not listing:
+        if not listing and not possessive:
             continue
-        members = _PROSE_CONJUNCTION.split(clause["listing"][listing.end():].strip())
+        members = _PROSE_CONJUNCTION.split(clause["listing"][listing.end() if listing else 0:].strip())
         if len(members) != len(group) or len({re.sub(r"\s+", "", item) for item in members}) != len(members):
             continue
         if any(
@@ -743,10 +840,21 @@ def _prose_categorical_assignment(text, spans, quote, label, conditions, group, 
             for item in members
         ):
             continue
+        if not listing:
+            conjunction = f"(?:{_PROSE_CONJUNCTION.pattern})"
+            joined = conjunction.join(_prose_label(member).pattern for member in members)
+            if not re.search(
+                rf"(?:^|[,;])\s*(?:加入了?|以)\s*{joined}\s*(?:分别\s*)?作(?:为)?\s*[^,;]*?的\s*"
+                rf"{_prose_label(name).pattern}\s*(?:后|时)?\s*(?:[,;]|$)",
+                before_quote,
+            ):
+                continue
         positions = [index for index, item in enumerate(members) if literal.fullmatch(item)]
         if len(positions) != 1:
             continue
         shared = [(key, item) for key, item in conditions.items() if key != name]
+        if possessive and (len(shared) != 1 or type(shared[0][1].get("value")) not in (int, float)):
+            continue
         if shared and (
             len(shared) != 1 or not clause["shared"] or not _prose_shared_condition(
                 text, spans, quote.start() + clause.start("shared"), quote.start() + clause.end("shared"), *shared[0],
@@ -768,7 +876,7 @@ def _prose_shared_condition(text, spans, start, end, name, condition) -> bool:
             and re.fullmatch(rf"{parameter}{literal.pattern}\s*", text[start:end])
         )
     values = [item for item in spans if start <= item.start < item.end <= end]
-    if type(value) not in (int, float) or len(values) != 1 or not _scalar_condition_matches(condition, values, 0):
+    if type(value) not in (int, float) or len(values) != 1 or not _scalar_condition_matches(name, condition, values, 0):
         return False
     span = values[0]
     lead = text[start:span.start]
@@ -790,7 +898,7 @@ def _point_condition_matches(text, spans, quote, label, group, selected, end, na
     position = group.index(selected)
     if len(group) > 1:
         if pair := _prose_parallel_condition(text, spans, quote, label, option):
-            return len(pair[2]) == len(group) and _scalar_condition_matches(condition, pair[2], position)
+            return len(pair[2]) == len(group) and _scalar_condition_matches(name, condition, pair[2], position)
         if _prose_categorical_assignment(text, spans, quote, label, option, group, position):
             return True
     start = selected.sentence[0]

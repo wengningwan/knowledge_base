@@ -90,7 +90,9 @@ _TABLE_RULES = (
     "行名同时含条件和指标时，设 metric_column 和 row_condition，保留该行名列。"
     "变化率行保留原行标签，比较基准由程序从原行和原值核对。"
     "列标题是样品时登记 column_states，对比列填 null。"
-    "条件横向排列且重复表头时，按所在分组阅读去除率等结果，不能沿用第一排的条件。"
+    "同一批列的表头明确给出横向实验条件、其他行给出结果时，condition_columns 和 result_columns 填同一批列，"
+    "首列是横向条件名及结果行指标名时填 metric_column。只有统计口径或样品表头的列仍按各自原用途登记。"
+    "重复表头按各自分组核对，不登记为样品状态，也不沿用第一排条件。"
     "同源数表用 curve_bindings 登记曲线编号和同行的横纵列，引用确立图表关系的正文。"
 )
 _INVENTORY_PROMPT = (
@@ -107,6 +109,7 @@ _INVENTORY_PROMPT = (
 _SHARED_PROMPT = (
     "只登记全篇共用题录、物质、材料、配方、样品状态及制备。"
     "为原文能区分的物质和状态分配唯一编号，重复提及沿用同一编号。"
+    "物质全名填 reported_name，按物质字段模板提交。"
     "样品独有的基线表写入该状态的 state_factors 和 evidence_ids，按原表量名、分组、单位及列限定登记测量值。"
     "前序状态必须在本次返回的 sample_states 中登记，字段出处路径中的参数名按 JSON Pointer 转义，~ 写为 ~0，/ 写为 ~1。"
     "制备记录保留原料、步骤、装置和条件。供货样品仅记录原文已有的配方、状态和已报告的制备资料。"
@@ -129,14 +132,19 @@ _GROUNDED_RESULT_RULES = (
     "仅使用已登记的实验、物质、样品和曲线编号。"
     "原文属于实验整体或跨样品时不指定单个样品。源段落含多个指标时分别登记，明确量名和对象。"
     "数值优先用 source_text 的 value_span_id 指向原文，metric 使用原文量名，"
-    "quote 逐字复制能证明量名与取值关系的最短原文。对象在紧邻前段时填写 subject_evidence_id。"
+    "quote 逐字复制能证明量名与取值关系的最短原文。对象在紧邻前段时填写 subject_evidence_id，并列入该结果的 evidence_ids。"
+    "原句只报告某一条件或添加剂下的整体结果时，用 conditions 表达条件。entity_id 仅填写可在本实验核对的被测物质。"
     "原文按顺序对应多个条件与结果时，quote 保留两个完整的列表，每个结果分别登记其条件和数值位置。"
     "类别条件使用原文名称和原文组别。原句只用动作引出列表时，条件名使用原文动作。"
+    "有共同条件的并列结果保留该条件所在分句。对照组单独报值时，只填写该值可核对的条件。"
     "拟合主体使用原文中出现的最短完整名称，写在 subject，metric 只写参数名或符号。"
     "段落有 provenance_segments 时，优先按对应句子的编号引用本文结果和引用研究，段落用于补充上下文。"
     "正文量值、单位、范围和限定语照录。表格映射已覆盖的结果交给程序。"
+    "表征正文列出多个实测峰位或其他独立量值时逐个登记。原文把整组数值归给同一对象时，"
+    "每个结果的 subject 填该对象在量值句中出现的原文名称，quote 保留完整列表和归属语句。"
+    "只有形貌或趋势描述时使用 reported_result，result 逐字引用，使用 evidence_ids 定位原文。"
     "区分实测、模型拟合、作者推算、引用限值和解释。"
-    "拟合参数用 fit_result 标出 model_parameters 或 fit_quality_summary，并取原文符号。"
+    "按单个原文条件登记拟合观测及对应曲线，fit_result 标出 model_parameters 或 fit_quality_summary，并取原文符号。"
     "已有实验遗漏的公共条件和参数定义放入 run_details。"
     "数值、方法细节、公式、机理或结果子项在正文出现也要登记。"
     "专用字段按契约填写，新增结果子项以原文名写入 result_details。"
@@ -869,6 +877,14 @@ def normalize_sample_material_references(record, sources):
                 member["entity_id"] = None
     for observation in record["observations"]:
         run = runs.get(observation["run_id"])
+        if run and observation.get("observation_type") == "reported_result":
+            subjects = observation["sample_state_ids"]
+            entity = observation.get("entity_id")
+            if (
+                entity in materials and subjects and set(subjects) <= set(run["sample_state_ids"])
+                and all(states.get(subject) == entity for subject in subjects)
+            ):
+                observation.pop("entity_id")
         sample = observation.get("sample_state_id")
         material = states.get(sample)
         if not run or not material or sample not in run["sample_state_ids"]:
@@ -1477,6 +1493,16 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
             validate_method_run_references(result["experiment_runs"], catalog, scoped_refs, notices)
         for item in result.get("observations", ()):
             if refs := scoped_refs.get(item["run_id"]):
+                for member in item.get("results", [item]):
+                    anchor = member.get("source_text") or {}
+                    subject_ref = anchor.get("subject_evidence_id")
+                    member_refs = member["evidence_ids"]
+                    if (
+                        subject_ref in refs and sources[subject_ref]["origin"] == "text"
+                        and anchor["evidence_id"] in refs and anchor["evidence_id"] in member_refs
+                        and subject_ref not in member_refs
+                    ):
+                        member["evidence_ids"] = [*member_refs, subject_ref]
                 trim_observation_context(item, refs, notices)
         scoped_observations = {item["observation_id"] for item in result.get("observations", ())
                                if item.get("run_id") in planned_ids
