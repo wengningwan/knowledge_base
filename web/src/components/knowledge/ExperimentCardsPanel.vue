@@ -6,21 +6,6 @@
     <a-spin v-if="loading && !snapshot" tip="正在读取实验卡片…" />
     <a-alert v-if="error" type="error" show-icon :message="error" />
     <template v-if="snapshot">
-      <details v-if="inventory.length" class="experiment-inventory" :open="snapshot.status !== 'draft'">
-        <summary>实验清单（{{ inventory.length }} 项）</summary>
-        <ol>
-          <li v-for="(experiment, index) in inventory" :key="index">
-            <strong>{{ experiment.name }}</strong>
-            <div v-if="experiment.parts.length > 1">{{ experiment.parts.join('、') }}</div>
-            <div v-if="experiment.sections.length" class="inventory-meta">{{ experiment.sections.join('、') }}</div>
-            <div v-if="snapshot.status !== 'draft'" class="inventory-meta">
-              {{ extractionLabel('做法', experiment.methods_complete) }} ·
-              {{ extractionLabel('结果', experiment.results_complete) }}
-            </div>
-          </li>
-        </ol>
-        <a :href="inventoryMarkdownUrl" download="实验清单.md">下载 Markdown</a>
-      </details>
       <a-alert
         v-if="!snapshot.canonical_available && snapshot.status === 'draft' && !snapshot.review?.records?.length"
         type="info"
@@ -86,22 +71,6 @@ let timer = null
 let disposed = false
 
 const active = computed(() => ['pending', 'running'].includes(snapshot.value?.status))
-const inventory = computed(() => snapshot.value?.coverage?.experiment_inventory || [])
-const inventoryMarkdownUrl = computed(() => {
-  const literal = (text) => text.replace(/\s+/g, ' ').replace(/[\\<>&*_`~[\]()]/g, '\\$&')
-  const sections = inventory.value.map((experiment, index) => [
-    `## ${index + 1}. ${literal(experiment.name)}`,
-    ...experiment.parts.map((part) => `- ${literal(part)}`),
-    ...(experiment.sections.length ? [`\n原文位置  ${experiment.sections.map(literal).join('、')}`] : [])
-  ].join('\n'))
-  return `data:text/markdown;charset=utf-8,${encodeURIComponent(['# 实验清单', ...sections].join('\n\n') + '\n')}`
-})
-const extractionLabel = (label, status) => ({
-  true: `${label}已提取`,
-  false: `${label}待提取`,
-  needs_review: `${label}待核对`,
-  null: `清单暂无${label}出处`
-}[String(status)])
 const canonicalRevisionId = computed(() => snapshot.value?.canonical_available ? snapshot.value.revision_id : '')
 const canRetry = computed(() => props.canManage && ['failed', 'cancelled'].includes(snapshot.value?.status))
 const statusLabel = computed(() => ({
@@ -212,9 +181,4 @@ defineExpose({ canonicalRevisionId })
 .experiment-panel.is-draft { overflow: hidden; }
 .experiment-toolbar { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; font-weight: 600; }
 .experiment-panel > :deep(.ant-alert) { margin-bottom: 12px; }
-.experiment-inventory { flex-shrink: 0; max-height: 36vh; margin: 0 0 12px; overflow: auto; }
-.experiment-inventory summary { cursor: pointer; font-weight: 600; }
-.experiment-inventory ol { margin: 8px 0; }
-.experiment-inventory li { padding: 4px 0; }
-.inventory-meta { color: var(--color-text-secondary); }
 </style>
