@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from yuxi.knowledge.adsorption_contract import STRUCTURE_PROMPT_VERSION, STRUCTURE_VERSION
 from yuxi.permissions import ResourcePermission, require_knowledge_base_permission
+from yuxi.repositories.knowledge_file_repository import merge_json_object
 from yuxi.storage.postgres.models_business import User
 from yuxi.storage.postgres.models_knowledge import (
     KnowledgeBase,
@@ -47,8 +48,10 @@ class KnowledgeStructureRepository:
             raise StructureNotFoundError("文档不存在或不属于当前知识库")
         return record, kb
 
-    async def finish_index(self, session, *, kb_id, file_id, uid, markdown_file, data, task_id, owner):
-        """在入库任务的 lease 事务中发布原文索引状态。"""
+    async def finish_index(
+        self, session, *, kb_id, file_id, uid, markdown_file, data, task_id, owner, usage_patch=None
+    ):
+        """在入库任务的 lease 事务中发布原文索引状态；入库向量化的用量补丁在同一事务合并。"""
         record, kb = await self.require_file(
             session, kb_id=kb_id, file_id=file_id, uid=uid, permission=ResourcePermission.MANAGE, lock=True,
         )
@@ -60,10 +63,21 @@ class KnowledgeStructureRepository:
         for name in ("status", "error_message", "processing_task_id", "processing_owner", "chunk_count", "token_count"):
             if name in data:
                 setattr(record, name, data[name])
+        if usage_patch:
+            record.model_usage = merge_json_object(record.model_usage, usage_patch)
         record.updated_by = uid
         record.updated_at = utc_now()
         await session.flush()
         return record, kb
+
+    async def mark_model_usage_in_session(self, session, *, task_id, model_usage, only_pending=True) -> bool:
+        """在任务租约事务内写入版本行的用量；按任务标识定位，不经过 require_input，旧任务迟到写入也能落行。"""
+        revision = await session.get(KnowledgeStructureRevision, task_id, with_for_update=True)
+        if revision is None or (only_pending and revision.status != "pending"):
+            return False
+        revision.model_usage = model_usage
+        await session.flush()
+        return True
 
     async def latest(self, session, *, kb_id, file_id):
         """按文档归属读取最新尝试，不跨文件猜测结果。"""
@@ -101,8 +115,8 @@ class KnowledgeStructureRepository:
             raise StructureConflictError("已有更新的实验抽取版本")
         return revision, record
 
-    async def save_result(self, session, *, task_id, uid, result):
-        """只在有效 Task lease 内保存完整草稿，等待任务终态提交。"""
+    async def save_result(self, session, *, task_id, uid, result, model_usage=None):
+        """只在有效 Task lease 内保存完整草稿，等待任务终态提交；用量记录与草稿同一事务写入。"""
         revision, _file = await self.require_input(session, task_id=task_id, uid=uid, lock=True)
         if revision.status != "pending":
             raise StructureConflictError("实验草稿已结束")
@@ -120,6 +134,8 @@ class KnowledgeStructureRepository:
             revision_id=task_id, card_index=index, content=card,
         ) for index, card in enumerate(result["cards"]))
         revision.coverage = {**result["coverage"], "canonical": result["canonical"]}
+        if model_usage is not None:
+            revision.model_usage = model_usage
         revision.schema_version = result["schema_version"]
         revision.prompt_version = result["prompt_version"]
         revision.updated_at = utc_now()

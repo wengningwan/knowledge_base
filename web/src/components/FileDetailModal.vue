@@ -1,7 +1,7 @@
 <template>
   <a-modal
     v-model:open="visible"
-    :width="['review', 'experiments'].includes(viewMode) ? '1200px' : '800px'"
+    :width="['review', 'experiments', 'usage'].includes(viewMode) ? '1200px' : '800px'"
     :footer="null"
     :closable="false"
     wrap-class-name="file-detail"
@@ -71,7 +71,7 @@
     </div>
     <div v-else-if="file && hasAvailableView" class="file-detail-content">
       <a-alert
-        v-if="viewMode !== 'source' && (file.markdown_file || file.has_parsed_markdown) && ['parsing', 'error_parsing'].includes(file.status)"
+        v-if="!['source', 'usage'].includes(viewMode) && (file.markdown_file || file.has_parsed_markdown) && ['parsing', 'error_parsing'].includes(file.status)"
         type="warning"
         show-icon
         message="当前显示上一版解析结果"
@@ -152,6 +152,15 @@
           <p>{{ contentState.error || '暂无分块信息' }}</p>
         </div>
       </div>
+      <ModelUsagePanel
+        v-else-if="viewMode === 'usage'"
+        :key="`usage-${file.file_id}`"
+        :kb-id="kbId"
+        :file-id="file.file_id"
+        :markdown-file="file.markdown_file || ''"
+        :parse-assets-file="file.parse_assets_file || ''"
+        :file-status="file.status"
+      />
       <ExperimentCardsPanel
         v-if="viewMode === 'experiments'"
         ref="experimentPanel"
@@ -200,13 +209,14 @@ import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
 import FigureAnalysisPanel from '@/components/knowledge/FigureAnalysisPanel.vue'
 import DocumentReviewPanel from '@/components/knowledge/DocumentReviewPanel.vue'
 import ExperimentCardsPanel from '@/components/knowledge/ExperimentCardsPanel.vue'
+import ModelUsagePanel from '@/components/knowledge/ModelUsagePanel.vue'
 import ChunkPreviewPanel from '@/components/knowledge/ChunkPreviewPanel.vue'
 import {
   createDocumentParseLoader, emptyDocumentContent, emptyDocumentAssets, documentMarkdown
 } from '@/utils/document_parse_state'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
 import AgentFilePreview from '@/components/AgentFilePreview.vue'
-import { Download, ChevronDown, FileSearch, FileText, Rows3, Image, ScanText, FlaskConical, X } from '@lucide/vue'
+import { Download, ChevronDown, FileSearch, FileText, Rows3, Image, ScanText, FlaskConical, Gauge, X } from '@lucide/vue'
 
 const props = defineProps({
   open: {
@@ -408,6 +418,7 @@ const availableViewModes = computed(() => {
   if (hasChunkPreview.value) modes.push('chunks')
   if (canPreviewParseAssets(file.value)) modes.push('figures', 'review')
   if (hasMarkdownPreview.value) modes.push('experiments')
+  modes.push('usage')
   return modes
 })
 const hasAvailableView = computed(() => availableViewModes.value.length > 0)
@@ -432,7 +443,8 @@ const viewModeOptions = computed(() => {
     chunks: makeViewModeOption('Chunks', 'chunks', Rows3),
     figures: makeViewModeOption('图片解析', 'figures', Image),
     review: makeViewModeOption('校对结果', 'review', ScanText),
-    experiments: makeViewModeOption('实验卡片', 'experiments', FlaskConical)
+    experiments: makeViewModeOption('实验卡片', 'experiments', FlaskConical),
+    usage: makeViewModeOption('用量', 'usage', Gauge)
   }
   return availableViewModes.value.map((mode) => optionMap[mode])
 })
@@ -551,6 +563,7 @@ const chunkCount = computed(
   () => contentState.value.lines?.length || 0
 )
 const viewInfoText = computed(() => {
+  if (viewMode.value === 'usage') return ''
   if (viewMode.value === 'figures') return assetsState.value.loading ? '' : `${assetsState.value.figures.length} 张图片`
   if (viewMode.value === 'review') {
     if (!assetsState.value.loaded || assetsState.value.loading || assetsState.value.error) return ''
@@ -901,6 +914,12 @@ onBeforeUnmount(resetLocalState)
   .modal-title-wrapper { flex-wrap: wrap; }
   .file-title { flex-basis: 100%; }
   .header-controls { flex-wrap: wrap; }
+}
+
+/* 用量视图的窄屏规则：视图切换按钮收窄、下载按钮隐藏；弹窗头部不是容器查询的容器，按视口宽度判断。 */
+@media (max-width: 540px) {
+  .view-controls .ant-segmented-item-label { padding: 0 3px; }
+  .download-btn { display: none; }
 }
 
 /* 下载按钮样式 */

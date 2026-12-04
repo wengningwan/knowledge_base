@@ -1,4 +1,5 @@
 import asyncio
+import json
 import mimetypes
 import os
 import re
@@ -264,6 +265,7 @@ class KnowledgeBase(ABC):
             FileParseControl, cleanup_unpublished_attempt, save_parse_bundle,
         )
         from yuxi.services.ocr_service import parse_document_result
+        from yuxi.services.model_usage import build_parse_usage, unpublished_parse
         from yuxi.storage.minio import get_minio_client
 
         attempt_id = uuid.uuid4().hex
@@ -296,6 +298,7 @@ class KnowledgeBase(ABC):
             control.filename = str(file_meta.get("filename") or file_meta.get("original_filename") or file_id)
             control.file_claimed = True
             control.runtime = dict(getattr(record, "parse_runtime", None) or {})
+            control.previous_usage = dict(getattr(record, "model_usage", None) or {})
 
         try:
             file_path = file_meta.get("minio_url") or file_meta.get("path")
@@ -335,10 +338,20 @@ class KnowledgeBase(ABC):
                     if cleanup is None:
                         raise ValueError("当前知识库不支持重新解析派生数据清理")
                     await cleanup(kb_id, file_id)
+                # 用量构造失败不能把已经解析成功的文档变成解析失败：退回只带版本号与未发布尝试的信封。
+                try:
+                    model_usage = build_parse_usage(result.metadata, control.previous_usage, attempt_id=attempt_id)
+                except Exception as usage_exc:
+                    logger.error(f"[model_usage] file_id={file_id} stage=parse usage_build_failed error={type(usage_exc).__name__}")
+                    model_usage = {"schema_version": 1, "parse_attempt_id": attempt_id}
+                    carried = control.previous_usage.get("last_unpublished_parse")
+                    if carried:
+                        model_usage["last_unpublished_parse"] = carried
                 data = {
                     "status": FileStatus.PARSED, "markdown_file": markdown_url,
                     "parse_assets_file": assets_url, "parse_runtime": None,
                     "error_message": None, "processing_task_id": None, "processing_owner": None,
+                    "model_usage": model_usage,
                 }
                 if operator_id:
                     data["updated_by"] = operator_id
@@ -356,15 +369,31 @@ class KnowledgeBase(ABC):
             return published_meta
         except (Exception, asyncio.CancelledError) as exc:
             await cleanup_unpublished_attempt(kb_id, file_id, attempt_id)
-            error = "解析任务已取消" if isinstance(exc, asyncio.CancelledError) else str(exc)
-            await repo.update_fields_if_status(
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            error = "解析任务已取消" if cancelled else str(exc)
+            # 已发生的用量与失败状态同一条语句写入；构造快照失败不能掩盖原始的失败原因。
+            patch, unpublished = None, None
+            try:
+                unpublished = unpublished_parse(
+                    control.usage_snapshot(), attempt_id=attempt_id,
+                    status="cancelled" if cancelled else "failed", reason=error, ended_at=utc_isoformat(),
+                )
+                patch = {"schema_version": 1, "last_unpublished_parse": unpublished}
+            except Exception as usage_exc:
+                logger.warning(f"[model_usage] file_id={file_id} unpublished_snapshot_failed error={type(usage_exc).__name__}")
+            published = await repo.update_fields_if_status(
                 kb_id=kb_id, file_id=file_id, allowed_statuses={FileStatus.PARSING},
                 processing_task_id=processing_task_id, processing_owner=processing_owner,
                 data={
                     "status": FileStatus.ERROR_PARSING, "error_message": error,
                     "processing_task_id": None, "processing_owner": None,
                 },
+                json_merge={"model_usage": patch} if patch else None,
             )
+            if unpublished and published is None and processing_owner is not None:
+                # 执行权已丢失时无法证明归属：不写库，只把快照数值留在日志里。
+                calls = {key: item["calls"] for key, item in unpublished["stages"].items()}
+                logger.warning(f"[model_usage] file_id={file_id} unpublished_usage_not_written reason=owner_lost calls={json.dumps(calls)}")
             raise
 
     async def update_file_params(

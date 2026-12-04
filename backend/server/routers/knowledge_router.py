@@ -1057,6 +1057,20 @@ async def get_document_parse_assets(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@knowledge.get("/databases/{kb_id}/documents/{doc_id}/model-usage")
+async def get_document_model_usage(
+    kb_id: str, doc_id: str, current_user: User = Depends(require_knowledge_base_read)
+):
+    """在知识库与文档归属检查后返回各环节的模型用量。"""
+    from yuxi.services.document_model_usage_service import DocumentUsageNotFound, read_document_model_usage
+
+    await _ensure_database_supports_documents(kb_id, "用量查看")
+    try:
+        return await read_document_model_usage(kb_id, doc_id)
+    except DocumentUsageNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @knowledge.get("/databases/{kb_id}/documents/{doc_id}/experiment-cards")
 async def get_document_experiment_cards(
     kb_id: str, doc_id: str, current_user: User = Depends(require_knowledge_base_read),

@@ -26,6 +26,17 @@ SQL_IN_BATCH_SIZE = 10_000
 KB_FILE_STATS_CACHE_TTL = 10
 
 
+def merge_json_object(current, patch) -> dict:
+    """合并 JSON 对象的顶层键；补丁里值为 None 的键表示删除，其余键整体替换。"""
+    merged = dict(current) if isinstance(current, dict) else {}
+    for key, value in patch.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return merged
+
+
 class KnowledgeFileRepository:
     @asynccontextmanager
     async def lock_file_operation(self, kb_id: str, file_id: str, control=None) -> AsyncIterator[None]:
@@ -62,9 +73,9 @@ class KnowledgeFileRepository:
             yield
 
     async def publish_parse_assets_in_session(
-        self, session, *, kb_id, file_id, markdown_file, previous_assets_file, assets_file
+        self, session, *, kb_id, file_id, markdown_file, previous_assets_file, assets_file, usage_patch=None
     ) -> bool:
-        """只更新仍指向同一正文与附属版本的文件，调用方负责 Task lease。"""
+        """只更新仍指向同一正文与附属版本的文件，调用方负责 Task lease；用量补丁随同一次加锁合并。"""
         record = await session.scalar(select(KnowledgeFile).where(
             KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id,
             KnowledgeFile.markdown_file == markdown_file,
@@ -73,6 +84,8 @@ class KnowledgeFileRepository:
         if record is None:
             return False
         record.parse_assets_file = assets_file
+        if usage_patch:
+            record.model_usage = self._merge_json(record.model_usage, usage_patch)
         record.updated_at = utc_now()
         await session.flush()
         return True
@@ -99,6 +112,12 @@ class KnowledgeFileRepository:
                 record.status = "parsed"
                 record.chunk_count = record.token_count = 0
                 record.error_message = None
+                # 分块与向量已被调用方删除，入库向量化的用量随之失效；列为空时保持为空，不造出没有版本号的坏信封。
+                usage = dict(record.model_usage) if isinstance(record.model_usage, dict) else None
+                if usage is not None:
+                    for key in ("embedding", "chunking_embedding"):
+                        usage.pop(key, None)
+                    record.model_usage = usage
             await session.flush()
             return True
 
@@ -278,6 +297,7 @@ class KnowledgeFileRepository:
         "markdown_file",
         "parse_assets_file",
         "parse_runtime",
+        "model_usage",
         "status",
         "content_hash",
         "file_size",
@@ -863,11 +883,12 @@ class KnowledgeFileRepository:
         data: dict[str, Any],
         processing_task_id: str | None = None,
         processing_owner: str | None = None,
+        json_merge: dict[str, Any] | None = None,
     ) -> KnowledgeFile | None:
         lease_task_id = processing_task_id or data.get("processing_task_id")
         lease_owner = processing_owner or data.get("processing_owner")
         sanitized_data = self._sanitize_data(data)
-        if not sanitized_data:
+        if not sanitized_data and not json_merge:
             return await self.get_by_file_id(file_id)
 
         filters = [
@@ -902,15 +923,73 @@ class KnowledgeFileRepository:
                 database_now = await session.scalar(select(func.timezone("utc", func.clock_timestamp())))
                 if task_record.lease_expires_at is None or task_record.lease_expires_at <= database_now:
                     return None
-                for key, value in sanitized_data.items():
-                    setattr(file_record, key, value)
+                self._apply(file_record, sanitized_data, json_merge)
                 await session.flush()
                 return file_record
 
+            if json_merge:
+                # 没有租约身份的合并同样在行锁下进行，避免读改写互相覆盖。
+                file_record = await session.scalar(select(KnowledgeFile).where(*filters).with_for_update())
+                if file_record is None:
+                    return None
+                self._apply(file_record, sanitized_data, json_merge)
+                await session.flush()
+                return file_record
             result = await session.execute(
                 update(KnowledgeFile).where(*filters).values(**sanitized_data).returning(KnowledgeFile)
             )
             return result.scalar_one_or_none()
+
+    @classmethod
+    def _apply(cls, record, data: dict[str, Any], json_merge: dict[str, Any] | None) -> None:
+        """在已锁定的文件行上写入普通字段，再按列合并 JSON 补丁。"""
+        for key, value in data.items():
+            setattr(record, key, value)
+        for column, patch in (json_merge or {}).items():
+            setattr(record, column, cls._merge_json(getattr(record, column, None), patch))
+
+    # JSON 列的合并规则由模块级 merge_json_object 拥有，仓储内部各处沿用。
+    _merge_json = staticmethod(merge_json_object)
+
+    async def merge_model_usage(
+        self, *, kb_id: str, file_id: str, patch: dict[str, Any], allowed_statuses: set[str] | None = None,
+        processing_task_id: str | None = None, processing_owner: str | None = None, attempt_id: str | None = None,
+    ) -> bool:
+        """在文件行锁下合并用量；状态、执行 owner 与解析版本条件不满足时不写并返回 False。"""
+        async with pg_manager.get_async_session_context() as session:
+            return await self.merge_model_usage_in_session(
+                session, kb_id=kb_id, file_id=file_id, patch=patch, allowed_statuses=allowed_statuses,
+                processing_task_id=processing_task_id, processing_owner=processing_owner, attempt_id=attempt_id,
+            )
+
+    async def merge_model_usage_in_session(
+        self, session, *, kb_id: str, file_id: str, patch: dict[str, Any], allowed_statuses: set[str] | None = None,
+        processing_task_id: str | None = None, processing_owner: str | None = None, attempt_id: str | None = None,
+    ) -> bool:
+        """在调用方的事务里锁定文件行并合并用量，供已持有 Task 行锁的路径使用。"""
+        filters = [KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id]
+        if allowed_statuses:
+            filters.append(KnowledgeFile.status.in_(sorted(allowed_statuses)))
+        if processing_task_id is not None:
+            filters.append(KnowledgeFile.processing_task_id == processing_task_id)
+        if processing_owner is not None:
+            filters.append(KnowledgeFile.processing_owner == processing_owner)
+        if attempt_id is not None:
+            # 附属指针的目录就是解析版本；换版本后迟到的写入被拒绝。
+            filters.append(KnowledgeFile.parse_assets_file.contains(f"/parsed/{file_id}/{attempt_id}/"))
+        record = await session.scalar(select(KnowledgeFile).where(*filters).with_for_update())
+        if record is None:
+            return False
+        # updated_at 原样写回：中间快照不应触发列级 onupdate，否则文件会在按更新时间排序的列表里跳动。
+        await session.execute(
+            update(KnowledgeFile)
+            .where(KnowledgeFile.id == record.id)
+            .values(model_usage=self._merge_json(record.model_usage, patch), updated_at=KnowledgeFile.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        # Core 更新不回写身份映射；让这份实例上的旧值失效，同一事务里再读到的是刚写入的值。
+        session.expire(record, ["model_usage"])
+        return True
 
     @staticmethod
     async def fail_task_processing_in_session(session, *, task_id: str, error: str) -> int:

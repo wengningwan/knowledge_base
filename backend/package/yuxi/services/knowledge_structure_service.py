@@ -31,9 +31,10 @@ from yuxi.repositories.knowledge_structure_repository import (
     StructureNotFoundError,
 )
 from yuxi.repositories.task_repository import TaskRepository
+from yuxi.services.model_usage import stats_record
 from yuxi.services.task_service import TaskContext, tasker
 from yuxi.storage.postgres.manager import pg_manager
-from yuxi.utils.datetime_utils import utc_now
+from yuxi.utils.datetime_utils import utc_isoformat, utc_now
 from yuxi.utils.logging_config import logger
 
 TASK_TYPE = "knowledge_structure"
@@ -41,7 +42,7 @@ TASK_TYPE = "knowledge_structure"
 
 async def finish_index_with_structure(
     *, kb_id, file_id, operator_id, markdown_file, source_hash, data,
-    processing_task_id=None, processing_owner=None,
+    processing_task_id=None, processing_owner=None, usage_patch=None,
 ):
     """同事务发布原文 indexed 与结构化任务意图，事务提交后才投递。"""
     repo = KnowledgeStructureRepository()
@@ -55,7 +56,7 @@ async def finish_index_with_structure(
             raise asyncio.CancelledError("原文入库已取消")
         published_file, kb = await repo.finish_index(
             session, kb_id=kb_id, file_id=file_id, uid=operator_id, markdown_file=markdown_file,
-            data=data, task_id=processing_task_id, owner=processing_owner,
+            data=data, task_id=processing_task_id, owner=processing_owner, usage_patch=usage_patch,
         )
         structure_task = await _create_structure_intent(
             session, file=published_file, model_spec=kb.llm_model_spec,
@@ -380,44 +381,89 @@ async def run_knowledge_structure(context):
     control = StructureTaskControl(context)
     await control.check_cancelled()
     await control.set_progress(5, "读取冻结 Markdown 和同版分块位置")
-    async with file_repo.lock_file_operation(control.kb_id, control.file_id, control):
-        async with pg_manager.get_async_session_context() as session:
-            revision, file = await repo.require_input(
-                session, task_id=context.task_id, uid=context.payload["operator_id"],
+    revision = None
+    try:
+        async with file_repo.lock_file_operation(control.kb_id, control.file_id, control):
+            async with pg_manager.get_async_session_context() as session:
+                revision, file = await repo.require_input(
+                    session, task_id=context.task_id, uid=context.payload["operator_id"],
+                )
+            if not revision.model_spec:
+                raise ValueError("请在知识库详情 → 配置 → 基础信息中选择入库模型并保存，再重试实验卡片任务")
+            await _record_structure_usage(context, repo, control, revision, "running")
+            markdown = await _read_structure_markdown(
+                revision.markdown_file, kb_id=revision.kb_id, file_id=revision.file_id,
             )
-        if not revision.model_spec:
-            raise ValueError("请在知识库详情 → 配置 → 基础信息中选择入库模型并保存，再重试实验卡片任务")
-        markdown = await _read_structure_markdown(
-            revision.markdown_file, kb_id=revision.kb_id, file_id=revision.file_id,
+            if source_sha256(markdown) != revision.source_sha256:
+                raise ValueError("冻结正文指纹不匹配，停止实验抽取")
+            parse_assets = await _read_structure_assets(revision, file.parse_assets_file)
+            chunks = []
+            for chunk in await KnowledgeChunkRepository().list_by_file_id(revision.file_id):
+                source = chunk.source_metadata
+                if (
+                    chunk.kb_id == revision.kb_id and chunk.file_id == revision.file_id and isinstance(source, dict)
+                    and source.get("chunk_preset_id") == "paper" and source.get("source_sha256") == revision.source_sha256
+                ):
+                    chunks.append({"chunk_index": chunk.chunk_index, "source_spans": source.get("source_spans")})
+        await control.check_cancelled()
+        result = await extract_paper_record(
+            markdown, file_id=revision.file_id, source_hash=revision.source_sha256, model_spec=revision.model_spec,
+            parse_assets=parse_assets, chunks=chunks, reuse_batches=context.payload.get("reuse_batches", False),
+            control=control,
         )
-        if source_sha256(markdown) != revision.source_sha256:
-            raise ValueError("冻结正文指纹不匹配，停止实验抽取")
-        parse_assets = await _read_structure_assets(revision, file.parse_assets_file)
-        chunks = []
-        for chunk in await KnowledgeChunkRepository().list_by_file_id(revision.file_id):
-            source = chunk.source_metadata
-            if (
-                chunk.kb_id == revision.kb_id and chunk.file_id == revision.file_id and isinstance(source, dict)
-                and source.get("chunk_preset_id") == "paper" and source.get("source_sha256") == revision.source_sha256
-            ):
-                chunks.append({"chunk_index": chunk.chunk_index, "source_spans": source.get("source_spans")})
-    await control.check_cancelled()
-    result = await extract_paper_record(
-        markdown, file_id=revision.file_id, source_hash=revision.source_sha256, model_spec=revision.model_spec,
-        parse_assets=parse_assets, chunks=chunks, reuse_batches=context.payload.get("reuse_batches", False),
-        control=control,
-    )
-    await control.check_cancelled()
-    # 使用现有文件操作锁与 Task lease 事务，排除正文发布与迟到写入。
-    async with file_repo.lock_file_operation(revision.kb_id, revision.file_id, control):
-        async def save(session, task):
-            """取消标志与证据写入在同一 owning transaction 裁决。"""
-            if task.cancel_requested:
-                raise asyncio.CancelledError("实验抽取已取消")
-            await repo.save_result(session, task_id=context.task_id, uid=context.payload["operator_id"], result=result)
+        await control.check_cancelled()
+        # 使用现有文件操作锁与 Task lease 事务，排除正文发布与迟到写入。
+        async with file_repo.lock_file_operation(revision.kb_id, revision.file_id, control):
+            usage = stats_record(
+                control.usage_stats(), status="completed", scope_id=revision.revision_id, model=revision.model_spec,
+                finished_at=utc_isoformat(),
+            )
 
-        await context.run_owned_transaction(save)
-    return {"revision_id": revision.revision_id, "card_count": len(result["cards"])}
+            async def save(session, task):
+                """取消标志与证据写入在同一 owning transaction 裁决。"""
+                if task.cancel_requested:
+                    raise asyncio.CancelledError("实验抽取已取消")
+                await repo.save_result(
+                    session, task_id=context.task_id, uid=context.payload["operator_id"], result=result, model_usage=usage,
+                )
+
+            await context.run_owned_transaction(save)
+        return {"revision_id": revision.revision_id, "card_count": len(result["cards"])}
+    except asyncio.CancelledError:
+        # 版本尚未读出时无从写入；之后任何位置的取消都把已发生的用量写成终态再抛出。
+        if revision is not None:
+            await _record_structure_usage(context, repo, control, revision, "cancelled")
+        raise
+    except Exception:
+        if revision is not None:
+            # 写入自身出错（例如租约已失效）不能替换原始异常，任务的失败钩子仍要拿到真实原因；
+            # 用户发起的真实取消不在这里吞，原样抛出。
+            try:
+                await _record_structure_usage(context, repo, control, revision, "failed")
+            except asyncio.CancelledError:
+                if context.cancellation_reason != "lease_lost":
+                    raise
+                logger.warning(f"[model_usage] task_id={context.task_id} stage=structure terminal_usage_not_written reason=lease_lost")
+        raise
+
+
+async def _record_structure_usage(context, repo, control, revision, status) -> None:
+    """在任务租约事务内写入版本行的用量；租约失效时写不进去，记录停留进行中并由读取方判为中断。"""
+    usage = stats_record(
+        control.usage_stats(), status=status, scope_id=revision.revision_id, model=revision.model_spec,
+        finished_at=None if status == "running" else utc_isoformat(),
+    )
+
+    async def write(session, task):
+        """按任务标识锁版本行，不经过 require_input：旧任务常因出现新版本而失败，仍要留下用量。"""
+        await repo.mark_model_usage_in_session(session, task_id=context.task_id, model_usage=usage)
+
+    try:
+        await context.run_owned_transaction(write)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(f"[model_usage] task_id={context.task_id} structure_usage_write_failed error={type(exc).__name__}")
 
 
 async def finish_knowledge_structure(session, task, result):
@@ -434,12 +480,21 @@ class StructureTaskControl:
     """让领域抽取在模型调用之间核对取消、权限和正文版本。"""
 
     def __init__(self, context: TaskContext):
-        """保留 durable Task 的唯一执行上下文。"""
+        """保留 durable Task 的唯一执行上下文，并登记本次抽取的模型执行器。"""
         self.context = context
         self.task_id = context.task_id
         self.attempt_id = context.task_id
         self.kb_id = context.payload["kb_id"]
         self.file_id = context.payload["file_id"]
+        self.executors: list = []
+
+    def register_executor(self, executor) -> None:
+        """由模型执行器在创建时调用，成功、失败与取消路径都据此取得用量快照。"""
+        self.executors.append(executor)
+
+    def usage_stats(self) -> dict:
+        """返回第一个已登记执行器的统计；模型尚未创建时返回空字典。"""
+        return self.executors[0].stats() if self.executors else {}
 
     async def check_cancelled(self):
         """撤权、正文变化或 Task 失权后停止抽取。"""

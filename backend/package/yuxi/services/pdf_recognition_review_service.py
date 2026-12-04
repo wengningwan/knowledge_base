@@ -79,7 +79,7 @@ async def review_recognition_page(file_path, page, image, document, executor) ->
             {"blocks": _review_blocks(document.blocks), "targets": _source_review_targets(document.reviews)},
             ensure_ascii=False,
         ),
-        [image, left, right], system_prompt=PAGE_REVIEW_PROMPT, batch_id=f"review-page-{page}",
+        [image, left, right], system_prompt=PAGE_REVIEW_PROMPT, batch_id=f"review-page-{page}", group="page",
         apply=lambda text: _apply_page_review(document, page, text),
     )
 
@@ -94,7 +94,7 @@ async def review_recognition_seam(file_path, left_page, left, right, executor) -
         executor,
         json.dumps(_review_blocks([previous, current]), ensure_ascii=False),
         [await render_pdf_region_async(file_path, page, [0, 0, 1, 1]) for page in (left_page, left_page + 1)],
-        system_prompt=SEAM_REVIEW_PROMPT, batch_id=f"review-seam-{left_page}", apply=_validate_seam,
+        system_prompt=SEAM_REVIEW_PROMPT, batch_id=f"review-seam-{left_page}", group="seam", apply=_validate_seam,
     )
     if seam is None:
         return 0
@@ -139,7 +139,7 @@ async def review_recognition_final(file_path, page, blocks, context, targets, jo
             "targets": prompt_targets, "joins": prompt_joins,
         }, ensure_ascii=False),
         [await render_pdf_region_async(file_path, number, box, scale=scale) for number, box, scale in regions],
-        system_prompt=FINAL_REVIEW_PROMPT, batch_id=f"review-final-{page}",
+        system_prompt=FINAL_REVIEW_PROMPT, batch_id=f"review-final-{page}", group="final",
         apply=lambda text: _validate_final_review(page, blocks, targets, joins, text),
     )
 
@@ -303,17 +303,20 @@ def collect_recognition_uncertainties(document) -> None:
     ]
 
 
-async def _request_review(executor, prompt, images, *, system_prompt, batch_id, apply):
-    """复用原图和输入，针对协议错误或暂时请求失败重试一次。"""
+async def _request_review(executor, prompt, images, *, system_prompt, batch_id, apply, group=None):
+    """复用原图和输入，针对协议错误或暂时请求失败重试一次；协议失败回报给执行器，计入未通过校验。"""
     for attempt in (1, 2):
+        response = None
         try:
             response = await executor.request(
-                prompt, images, system_prompt=system_prompt, batch_id=batch_id, attempt=attempt,
+                prompt, images, system_prompt=system_prompt, batch_id=batch_id, attempt=attempt, group=group,
             )
             if response.truncated:
                 raise InvalidRecognitionResponse("response_truncated")
             return apply(response.text)
         except (InvalidRecognitionResponse, InvalidPdfModelResponse, ModelRequestError) as exc:
+            if response is not None and not response.truncated:
+                executor.reject(response)
             reason = "invalid_response_content" if isinstance(exc, InvalidPdfModelResponse) else exc.reason
             if attempt == 2 or (
                 isinstance(exc, ModelRequestError)

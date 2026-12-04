@@ -259,42 +259,74 @@ class KnowledgeChunkRepository:
         chunk_id: str,
         extraction_result: dict[str, Any],
         attempt_count: int = 1,
+        usage: dict[str, Any] | None = None,
     ) -> None:
+        details = {"status": "succeeded", "attempt_count": attempt_count}
+        if usage is not None:
+            details["usage"] = usage
         async with pg_manager.get_async_session_context() as session:
             await session.execute(
                 update(KnowledgeChunk)
                 .where(KnowledgeChunk.chunk_id == chunk_id)
-                .values(
-                    extraction_result=extraction_result,
-                    graph_extraction_details={
-                        "status": "succeeded",
-                        "attempt_count": attempt_count,
-                    },
-                )
+                .values(extraction_result=extraction_result, graph_extraction_details=details)
             )
 
     async def mark_graph_extraction_pending(self, chunk_id: str) -> None:
+        """失败块重试前回到待处理；累计的用量随之保留，体现“自上次重置以来”。"""
+        async with pg_manager.get_async_session_context() as session:
+            record, current = await self._lock_details(session, chunk_id)
+            if record is None:
+                return
+            pending = {"status": "pending", "attempt_count": 0}
+            if current.get("usage") is not None:
+                pending["usage"] = current["usage"]
+            record.graph_extraction_details = pending
+            await session.flush()
+
+    async def mark_graph_extraction_failed(
+        self, chunk_id: str, attempt_count: int, error: str, usage: dict[str, Any] | None = None
+    ) -> None:
+        details = {"status": "failed", "attempt_count": attempt_count, "last_error": error[:4000], "last_attempt_at": utc_isoformat()}
+        if usage is not None:
+            details["usage"] = usage
         async with pg_manager.get_async_session_context() as session:
             await session.execute(
-                update(KnowledgeChunk)
-                .where(KnowledgeChunk.chunk_id == chunk_id)
-                .values(graph_extraction_details={"status": "pending", "attempt_count": 0})
+                update(KnowledgeChunk).where(KnowledgeChunk.chunk_id == chunk_id).values(graph_extraction_details=details)
             )
 
-    async def mark_graph_extraction_failed(self, chunk_id: str, attempt_count: int, error: str) -> None:
+    async def add_graph_extraction_usage(self, chunk_id: str, usage: dict[str, Any]) -> bool:
+        """非终次的失败尝试之后落一次用量，进程被强制终止时已发生的消耗仍有记录。"""
         async with pg_manager.get_async_session_context() as session:
-            await session.execute(
-                update(KnowledgeChunk)
-                .where(KnowledgeChunk.chunk_id == chunk_id)
-                .values(
-                    graph_extraction_details={
-                        "status": "failed",
-                        "attempt_count": attempt_count,
-                        "last_error": error[:4000],
-                        "last_attempt_at": utc_isoformat(),
-                    }
-                )
+            return await self.add_graph_extraction_usage_in_session(session, chunk_id=chunk_id, usage=usage)
+
+    @classmethod
+    async def add_graph_extraction_usage_in_session(cls, session: AsyncSession, *, chunk_id: str, usage: dict[str, Any]) -> bool:
+        """在调用方的事务里合并块级用量，供已持有 Task 行锁的取消路径使用。"""
+        record, details = await cls._lock_details(session, chunk_id)
+        if record is None:
+            return False
+        details["usage"] = usage
+        record.graph_extraction_details = details
+        await session.flush()
+        return True
+
+    @staticmethod
+    async def _lock_details(session: AsyncSession, chunk_id: str):
+        """锁定块行并取出当前的图谱状态；块不存在时返回 (None, {})。"""
+        record = await session.scalar(select(KnowledgeChunk).where(KnowledgeChunk.chunk_id == chunk_id).with_for_update())
+        if record is None:
+            return None, {}
+        return record, dict(record.graph_extraction_details or {})
+
+    async def list_graph_usage_by_file_id(self, file_id: str) -> list[dict[str, Any]]:
+        """只读取图谱状态列，不加载分块正文。"""
+        async with pg_manager.get_async_session_context() as session:
+            rows = await session.execute(
+                select(KnowledgeChunk.chunk_id, KnowledgeChunk.graph_extraction_details)
+                .where(KnowledgeChunk.file_id == file_id)
+                .order_by(KnowledgeChunk.chunk_index.asc())
             )
+            return [{"chunk_id": chunk_id, "details": details or {}} for chunk_id, details in rows.all()]
 
     async def mark_graph_indexed(
         self,

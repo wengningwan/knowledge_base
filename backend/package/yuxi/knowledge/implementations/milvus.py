@@ -33,6 +33,7 @@ from yuxi.models.providers.cache import model_cache
 from yuxi.repositories.knowledge_chunk_repository import KnowledgeChunkRepository
 from yuxi.repositories.knowledge_file_repository import KnowledgeFileRepository
 from yuxi.services.knowledge_parse_service import complete_storage_mutation
+from yuxi.services.model_usage import UsageAccount, account_record, stats_record
 from yuxi.utils import hashstr, logger
 from yuxi.utils.datetime_utils import utc_isoformat
 
@@ -491,14 +492,14 @@ class MilvusKB(KnowledgeBase):
         except Exception as e:
             logger.warning(f"Failed to load collection into memory: {e}")
 
-    def _get_embedding_function(self, embedding_model_spec: str, *, sync: bool = False):
-        """获取 embedding 编码函数。sync=True 返回同步版本，否则返回异步版本。"""
+    def _get_embedding_function(self, embedding_model_spec: str, *, sync: bool = False, account=None):
+        """获取 embedding 编码函数。sync=True 返回同步版本，否则返回异步版本；传入记账对象时逐次记录用量。"""
         from yuxi.models.embed import select_embedding_model
 
         model = select_embedding_model(embedding_model_spec)
         batch_size = int(getattr(model, "batch_size", 40) or 40)
         method = model.batch_encode if sync else model.abatch_encode
-        return partial(method, batch_size=batch_size)
+        return partial(method, batch_size=batch_size, account=account)
 
     async def _get_or_create_milvus_collection(self, kb_id: str, embedding_model_spec: str | None):
         """获取或创建 Milvus 集合"""
@@ -533,9 +534,31 @@ class MilvusKB(KnowledgeBase):
 
     def _split_text_into_chunks(
         self, text: str, file_id: str, filename: str, params: dict, *, parse_assets: dict | None = None,
+        embedding_account=None,
     ) -> list[dict]:
-        """将文本分割成块"""
-        return chunk_markdown(text, file_id, filename, params, parse_assets=parse_assets)
+        """将文本分割成块；语义切分内部的向量调用经记账对象记录。"""
+        return chunk_markdown(text, file_id, filename, params, parse_assets=parse_assets, embedding_account=embedding_account)
+
+    @staticmethod
+    async def _merge_usage(file_repo, kb_id, file_id, patch, processing_task_id, processing_owner) -> None:
+        """写入用量的中间快照；带执行 owner 条件，失败只记日志，不影响入库。"""
+        try:
+            await file_repo.merge_model_usage(
+                kb_id=kb_id, file_id=file_id, patch=patch, allowed_statuses={FileStatus.INDEXING},
+                processing_task_id=processing_task_id, processing_owner=processing_owner,
+            )
+        except Exception as exc:
+            logger.error(
+                f"[model_usage] file_id={file_id} stages={','.join(patch)} usage_snapshot_failed error={type(exc).__name__}"
+            )
+
+    @staticmethod
+    def _chunking_usage_record(chunking_account, chunk_parser_config, processing_task_id, status, finished_at) -> dict:
+        """语义分块向量化的环节记录；模型取分块配置里的向量模型。"""
+        return account_record(
+            chunking_account, status=status, scope_id=processing_task_id,
+            model=chunk_parser_config.get("embed_model_id"), finished_at=finished_at,
+        )
 
     def _calculate_chunk_stats(self, chunks: list[dict]) -> dict[str, int]:
         return {
@@ -629,12 +652,14 @@ class MilvusKB(KnowledgeBase):
         embedding_function,
         *,
         chunk_batch_size: int = MILVUS_CHUNK_EMBED_BATCH_SIZE,
+        after_batch=None,
     ) -> None:
-        """对 chunks 进行分批嵌入并存储到 Milvus 和 PostgreSQL"""
+        """对 chunks 进行分批嵌入并存储到 Milvus 和 PostgreSQL；每个存储批结束后调用 after_batch 报告进度。"""
         if not chunks:
             return
 
         chunk_batch_size = max(int(chunk_batch_size), 1)
+        stored = 0
         for start in range(0, len(chunks), chunk_batch_size):
             batch_chunks = chunks[start : start + chunk_batch_size]
             texts = [chunk["content"] for chunk in batch_chunks]
@@ -646,6 +671,9 @@ class MilvusKB(KnowledgeBase):
                 batch_chunks,
                 embeddings,
             )
+            stored += len(batch_chunks)
+            if after_batch is not None:
+                await after_batch(stored)
 
     async def _delete_file_chunks_from_milvus(self, collection: Collection, file_id: str) -> None:
         expr = f'file_id == "{file_id}"'
@@ -781,6 +809,13 @@ class MilvusKB(KnowledgeBase):
             file_id=file_id,
             allowed_statuses=allowed_statuses,
             data=claim_data,
+            # 认领与进行中标记同一条语句；上一次入库留下的语义分块记录随之清除。
+            json_merge={"model_usage": {
+                "schema_version": 1, "chunking_embedding": None,
+                "embedding": stats_record(
+                    {}, status="running", scope_id=processing_task_id, model=embedding_model_spec, output_applicable=False
+                ),
+            }},
         )
         if claimed_record is None:
             current_meta = await self._load_file_meta(kb_id, file_id)
@@ -813,10 +848,16 @@ class MilvusKB(KnowledgeBase):
 
         logger.debug(f"[index_file] file_id={file_id}, processing_params={params}")
 
+        # 记账对象贯穿整个入库；终态写入之前失败的路径也能拿到已发生的用量。
+        embedding_account = UsageAccount(output_applicable=False)
+        chunking_account = UsageAccount(output_applicable=False)
+        embedding_items = {"items_total": None, "items_unit": None, "batch_size": None}
+        embedding_done = chunking_written = None
         try:
             chunk_parser_config = dict(params.get("chunk_parser_config") or {})
             chunk_parser_config.setdefault("embed_model_id", (await system_options.get())["embed_model"])
             params["chunk_parser_config"] = chunk_parser_config
+
             # Read markdown
             markdown_content = await self._read_markdown_from_minio(file_meta["markdown_file"])
             filename = file_meta.get("filename")
@@ -835,8 +876,17 @@ class MilvusKB(KnowledgeBase):
 
             # Split
             chunks = self._split_text_into_chunks(
-                markdown_content, file_id, filename, params, parse_assets=parse_assets,
+                markdown_content, file_id, filename, params, parse_assets=parse_assets, embedding_account=chunking_account,
             )
+            if params.get("chunk_preset_id") == "semantic":
+                # 语义切分只在入库内部调用向量模型，没有进行中标记：分块结束后写一次，零调用也写，
+                # 否则短文档会被读成“未记录”。
+                await self._merge_usage(file_repo, kb_id, file_id, {
+                    "chunking_embedding": self._chunking_usage_record(
+                        chunking_account, chunk_parser_config, processing_task_id, "completed", utc_isoformat()
+                    ),
+                }, processing_task_id, processing_owner)
+                chunking_written = True
             self._validate_chunk_capacity(chunks)
             logger.info(
                 f"Split {filename} into {len(chunks)} chunks with params: "
@@ -850,13 +900,29 @@ class MilvusKB(KnowledgeBase):
             collection = await self._get_or_create_milvus_collection(kb_id, embedding_model_spec)
             if not collection:
                 raise ValueError(f"Failed to get Milvus collection for {kb_id}")
-            embedding_function = self._get_embedding_function(embedding_model_spec)
+            embedding_function = self._get_embedding_function(embedding_model_spec, account=embedding_account)
 
             # Clean up existing chunks if any (for re-indexing)
             await self.delete_file_chunks_only(kb_id, file_id)
 
+            embedding_items.update(
+                items_total=len(chunks), items_unit="块",
+                batch_size=int(embedding_function.keywords.get("batch_size") or 0) or None,
+            )
             if chunks:
-                await self._embed_and_store_chunks(kb_id, file_id, collection, chunks, embedding_function)
+
+                async def snapshot_usage(stored: int) -> None:
+                    """每个存储批后落一次中间快照；进程被强制终止时已落库的数值得以保留。"""
+                    nonlocal embedding_done
+                    embedding_done = stored
+                    await self._merge_usage(file_repo, kb_id, file_id, {"embedding": account_record(
+                        embedding_account, status="running", scope_id=processing_task_id,
+                        model=embedding_model_spec, items_done=stored, **embedding_items,
+                    )}, processing_task_id, processing_owner)
+
+                await self._embed_and_store_chunks(
+                    kb_id, file_id, collection, chunks, embedding_function, after_batch=snapshot_usage,
+                )
 
             logger.info(f"Indexed file {file_id} into Milvus")
 
@@ -870,6 +936,11 @@ class MilvusKB(KnowledgeBase):
             }
             if operator_id:
                 update_data["updated_by"] = operator_id
+            # 终态用量与业务状态同一条语句或同一事务。
+            usage_patch = {"embedding": account_record(
+                embedding_account, status="completed", scope_id=processing_task_id,
+                model=embedding_model_spec, finished_at=utc_isoformat(), items_done=len(chunks), **embedding_items,
+            )}
             if params.get("chunk_preset_id") == "paper":
                 from yuxi.services.knowledge_structure_service import finish_index_with_structure
 
@@ -877,11 +948,12 @@ class MilvusKB(KnowledgeBase):
                     kb_id=kb_id, file_id=file_id, operator_id=operator_id,
                     markdown_file=file_meta["markdown_file"], source_hash=source_sha256(markdown_content),
                     data=update_data, processing_task_id=processing_task_id, processing_owner=processing_owner,
+                    usage_patch=usage_patch,
                 )
             else:
                 updated_record = await file_repo.update_fields_if_status(
                     file_id=file_id, kb_id=kb_id, allowed_statuses={FileStatus.INDEXING},
-                    data=update_data, **owner_filter,
+                    data=update_data, json_merge={"model_usage": usage_patch}, **owner_filter,
                 )
             if updated_record is None:
                 raise asyncio.CancelledError("File processing owner was lost")
@@ -902,11 +974,25 @@ class MilvusKB(KnowledgeBase):
             }
             if operator_id:
                 update_data["updated_by"] = operator_id
+            cancelled = isinstance(e, asyncio.CancelledError)
+            # 失败或取消也写入已发生的用量，与失败状态同一条语句；已入库块数取最后一次中间快照。
+            usage_patch = {"embedding": account_record(
+                embedding_account, status="cancelled" if cancelled else "failed",
+                scope_id=processing_task_id, model=embedding_model_spec, finished_at=utc_isoformat(),
+                items_done=embedding_done, **embedding_items,
+            )}
+            if chunking_account.calls and not chunking_written:
+                # 分块中途失败时，语义切分已经发生的用量也随失败状态一起留下。
+                usage_patch["chunking_embedding"] = self._chunking_usage_record(
+                    chunking_account, dict(params.get("chunk_parser_config") or {}), processing_task_id,
+                    "cancelled" if cancelled else "failed", utc_isoformat(),
+                )
             updated_record = await file_repo.update_fields_if_status(
                 file_id=file_id,
                 kb_id=kb_id,
                 allowed_statuses={FileStatus.INDEXING},
                 data=update_data,
+                json_merge={"model_usage": usage_patch},
                 **owner_filter,
             )
             if updated_record is None and processing_owner is not None:

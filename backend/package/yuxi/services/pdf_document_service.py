@@ -148,7 +148,8 @@ async def enrich_document(result, file_path: str, params: dict, control=None):
     if params.get("_defer_figure_analysis") and model_spec and result.figures:
         for figure in result.figures:
             figure.update(analysis_status="pending", analysis="", model=model_spec)
-        result.metadata["figure_analysis"] = {"status": "pending", "model": model_spec}
+        # 图片数随阶段落盘：等待开始和进行中时用量视图据此显示“N 张图片未完成”。
+        result.metadata["figure_analysis"] = {"status": "pending", "model": model_spec, "total": len(result.figures), "completed": 0}
     else:
         await analyze_document_figures(result, params, control)
     result.markdown = render_document(result.blocks)

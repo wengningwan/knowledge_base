@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 from typing import Any
 
@@ -80,17 +81,42 @@ class LLMGraphExtractor(GraphExtractor):
                 '例如 {"extra_body": {"enable_thinking": false}}'
             )
 
-    async def extract(self, text: str, *, chunk_metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def extract(
+        self, text: str, *, chunk_metadata: dict[str, Any] | None = None, account=None
+    ) -> dict[str, Any]:
+        """单次非流式抽取；关闭 SDK 隐式重试，使每一次尝试都由应用层计数与记录用量。"""
         self.validate_options()
         model = select_model(
             model_spec=self.options["model_spec"],
             timeout=self._resolve_timeout_seconds(),
             model_params=self.options.get("model_params") or {},
+            max_retries=0,
         )
         prompt = self._build_prompt(text)
-        response = await model.call(prompt, stream=False)
-        parsed = json_repair.loads(response.content if response else "")
-        return parsed
+        if account is not None:
+            account.record_call()
+        try:
+            response = await model.call(prompt, stream=False)
+        except asyncio.CancelledError:
+            # 请求在途被取消：没有取得响应，计为失败与未知。
+            if account is not None:
+                account.record_failure()
+            raise
+        except Exception:
+            if account is not None:
+                account.record_failure()
+            raise
+        if account is not None:
+            info = getattr(model, "info", None)
+            provider_type = info.get("provider_type") if isinstance(info, dict) else getattr(info, "provider_type", None)
+            account.record_llm_response(response, provider_type=provider_type)
+        try:
+            return json_repair.loads(response.content if response else "")
+        except Exception:
+            # 回了内容但解析不出 JSON：计为未通过校验后原样抛出；被截断的响应已计入截断，不重复计。
+            if account is not None and not account.last_response_truncated:
+                account.record_rejection()
+            raise
 
     def _build_prompt(self, text: str) -> str:
         extraction_prompt = DEFAULT_TRIPLE_EXTRACTION_PROMPT

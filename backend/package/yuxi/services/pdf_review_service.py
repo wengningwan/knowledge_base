@@ -334,6 +334,11 @@ async def _review_batch(result, path, batch_id, issues, executor, scope, *, visi
                 received = None
             _, outcomes = validate_issue_results(result.blocks, received, pending, batch_id=request_id, visual=visual,
                                                  vision_final=vision_final)
+            # 响应无法解析或含有未通过校验的结果时回报执行器；被截断的响应已单独计数。
+            if not response.truncated and (
+                received is None or any(row.get("protocol_errors") or row["status"] == "technical_failed" for row in outcomes)
+            ):
+                executor.reject(response)
             for outcome in outcomes:
                 original = next(row for row in pending if row["id"] == outcome["issue_id"])
                 original.setdefault("review_attempts", []).append({"request_id": request_id, **copy.deepcopy(outcome)})
@@ -455,6 +460,8 @@ async def _suggest_cluster_formulas(result, rows, executor) -> None:
             logger.warning(f"[pdf_review] issue_id={row['id']} cluster_suggestion_failed error={type(exc).__name__}")
             return
         suggestion = _validate_suggestion(response.text)
+        if not response.truncated and not suggestion:
+            executor.reject(response)
         if suggestion:
             row["suggested_content"] = suggestion
             row["suggestion_status"] = "suggested"

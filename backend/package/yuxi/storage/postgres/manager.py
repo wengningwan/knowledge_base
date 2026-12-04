@@ -25,7 +25,7 @@ from yuxi.utils.singleton import SingletonMeta
 
 AGENT_RUN_TERMINAL_STATUS_SQL = ", ".join(f"'{status}'" for status in AGENT_RUN_TERMINAL_STATUSES)
 BUSINESS_SCHEMA_VERSION = 9
-KNOWLEDGE_SCHEMA_VERSION = 6
+KNOWLEDGE_SCHEMA_VERSION = 7
 SCHEMA_VERSION_TABLE = "yuxi_schema_migrations"
 AGENT_RUN_LEASE_SCHEMA_STATEMENTS = (
     "ALTER TABLE IF EXISTS agent_runs ADD COLUMN IF NOT EXISTS worker_id VARCHAR(128)",
@@ -663,6 +663,8 @@ class PostgresManager(metaclass=SingletonMeta):
             "ALTER TABLE IF EXISTS knowledge_files ADD COLUMN IF NOT EXISTS markdown_file VARCHAR(1024)",
             "ALTER TABLE IF EXISTS knowledge_files ADD COLUMN IF NOT EXISTS parse_assets_file VARCHAR(1024)",
             "ALTER TABLE IF EXISTS knowledge_files ADD COLUMN IF NOT EXISTS parse_runtime JSONB",
+            "ALTER TABLE IF EXISTS knowledge_files ADD COLUMN IF NOT EXISTS model_usage JSONB",
+            "ALTER TABLE IF EXISTS knowledge_structure_revisions ADD COLUMN IF NOT EXISTS model_usage JSONB",
             "ALTER TABLE IF EXISTS knowledge_files DROP COLUMN IF EXISTS source_preview_file",
             "ALTER TABLE IF EXISTS knowledge_files ADD COLUMN IF NOT EXISTS status VARCHAR(32)",
             "ALTER TABLE IF EXISTS knowledge_files ADD COLUMN IF NOT EXISTS content_hash VARCHAR(128)",
@@ -1007,6 +1009,22 @@ class PostgresManager(metaclass=SingletonMeta):
         async with self.async_engine.begin() as conn:
             for stmt in stmts:
                 await conn.execute(text(stmt))
+
+    async def upgrade_knowledge_schema_v6_to_v7(self) -> None:
+        """为文档与结构化版本增加按环节的模型用量列，旧数据保持为空。"""
+        self._check_initialized()
+        async with self.async_engine.begin() as conn:
+            for table in ("knowledge_files", "knowledge_structure_revisions"):
+                await conn.execute(text(f"ALTER TABLE IF EXISTS {table} ADD COLUMN IF NOT EXISTS model_usage JSONB"))
+                exists = await conn.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_attribute"
+                        " WHERE attrelid = CAST(:table AS regclass) AND attname = 'model_usage' AND NOT attisdropped)"
+                    ),
+                    {"table": table},
+                )
+                if not exists:
+                    raise RuntimeError(f"{table}.model_usage 未创建，拒绝登记知识库结构版本 {KNOWLEDGE_SCHEMA_VERSION}")
 
     async def ensure_business_schema(self):
         """确保业务 schema 包含后续新增字段（运行时 schema 演进）。"""

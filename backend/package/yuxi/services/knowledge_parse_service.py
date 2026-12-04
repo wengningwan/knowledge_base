@@ -26,6 +26,28 @@ class FileParseControl:
         self.runtime = dict(runtime or {})
         self.file_claimed = False
         self.deadline = getattr(task_context, "deadline", None) or time.monotonic() + 1800
+        self.executors: list = []
+        # 认领时读到的上一版用量，发布时只把未发布的解析尝试带到新版本。
+        self.previous_usage: dict = {}
+
+    def register_executor(self, executor) -> None:
+        """登记本次解析用到的模型执行器，失败路径据此取得已发生的用量。"""
+        self.executors.append(executor)
+
+    def usage_snapshot(self) -> dict:
+        """按环节键汇总已登记执行器的统计，视觉链路的三次校对按分组各成一项。"""
+        from yuxi.services.model_usage import REVIEW_GROUPS
+
+        keys = {"recognition": "model_recognition", "review": "ocr_review", "figures": "figure_analysis"}
+        snapshot = {}
+        for executor in self.executors:
+            stats = executor.stats()
+            if executor.groups:
+                for group, key in REVIEW_GROUPS:
+                    snapshot[key] = {"model": executor.model_spec, "stats": stats["groups"].get(group) or {}}
+            elif executor.stage in keys:
+                snapshot[keys[executor.stage]] = {"model": executor.model_spec, "stats": stats}
+        return snapshot
 
     async def check_cancelled(self) -> None:
         """所有网络、模型和发布动作前核查当前任务控制。"""

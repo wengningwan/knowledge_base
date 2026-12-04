@@ -16,6 +16,7 @@ import httpx
 from yuxi.knowledge.parser.base import BaseDocumentProcessor, DocumentParserException
 from yuxi.knowledge.parser.pdf_structure import normalize_oxr_result
 from yuxi.knowledge.parser.result import ParsedDocument
+from yuxi.utils.datetime_utils import utc_isoformat
 
 
 # SoMark 官方 API 的 feature_config 能力开关，仅发送解析链路真实消费的项。
@@ -104,8 +105,11 @@ class OXRParser(BaseDocumentProcessor):
                     and remote.get("server_url_fingerprint") == fingerprint
                 )
                 async with httpx.AsyncClient(follow_redirects=False) as client:
+                    # 远端调用的起止时刻随元数据留给模型用量记录；恢复任务时沿用首次提交的时刻。
+                    started_at = remote.get("started_at") if isinstance(remote.get("started_at"), str) else None
                     if not can_resume:
                         await self._check(control)
+                        started_at = utc_isoformat()
                         with path.open("rb") as source:
                             mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
                             files = [("file", (path.name, source, mime))]
@@ -126,6 +130,7 @@ class OXRParser(BaseDocumentProcessor):
                             "remote_task_id": remote_task_id,
                             "source_hash": source_hash,
                             "server_url_fingerprint": fingerprint,
+                            "started_at": started_at,
                         }
                         if control is not None:
                             # 已知提交编号先落地；取消只阻止后续查询和发布。
@@ -173,6 +178,7 @@ class OXRParser(BaseDocumentProcessor):
                             except (ValueError, TypeError) as exc:
                                 raise self._error("OXR 成功响应缺少有效文档结构", "invalid_response") from exc
                             result.metadata.update({"parser": self.service_name, "source_hash": source_hash})
+                            result.metadata.setdefault("oxr", {}).update(started_at=started_at, finished_at=utc_isoformat())
                             return result
                         if status == "failed":
                             if control is not None:

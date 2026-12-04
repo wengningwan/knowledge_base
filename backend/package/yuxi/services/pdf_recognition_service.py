@@ -6,6 +6,7 @@ import asyncio
 import time
 import uuid
 from collections import defaultdict
+from datetime import UTC, datetime
 
 from yuxi.knowledge.parser.base import DocumentParserException
 from yuxi.knowledge.parser.pdf_final_source import check_final_page_joins, check_final_source_page
@@ -171,6 +172,10 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
                 "request_id": request_id,
                 "status": "running",
                 "reason": None,
+                "started_at": datetime.now(UTC).isoformat(),
+                # 结局标记：是否收到响应、响应是否被截断，供汇总时区分失败、截断与未通过校验。
+                "response_received": False,
+                "truncated": False,
                 "stop_reasons": {"finish_reason": None, "stop_reason": None},
                 "usage": _recognition_usage(None),
                 "queue_seconds": None,
@@ -188,6 +193,8 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
                     request_id=request_id,
                 )
                 outcome.update(
+                    response_received=True,
+                    truncated=response.truncated,
                     usage=_recognition_usage(response.usage),
                     stop_reasons={
                         "finish_reason": response.finish_reason,
@@ -319,8 +326,11 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
         for page in result.metadata["final_source_check"]["unverified_pages"]:
             if f"final-{page}" not in review_stage["failed_checks"]:
                 review_stage["failed_checks"].append(f"final-{page}-unverified")
-    if review_spec:
-        result.metadata["recognition_review"] = review_stage
+    # 三次校对共用一个执行器，分组统计随元数据交给发布与失败快照；未选校对模型时也写入，
+    # 发布时才能把三个环节记为“未启用”而不是“未记录”。
+    if review_executor is not None:
+        review_stage["execution"] = review_executor.stats()
+    result.metadata["recognition_review"] = review_stage
     if review_stage["failed_checks"]:
         result.metadata["review_status"] = "incomplete"
     elif any(row["status"] == "unresolved" for row in result.reviews):

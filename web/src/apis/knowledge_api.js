@@ -239,6 +239,11 @@ export const documentApi = {
     return apiGet(`/api/knowledge/databases/${kbId}/documents/${docId}/parse-assets`, { cache: 'no-store' })
   },
 
+  /** 按环节读取文档的模型用量；数值为空表示没有数据，不能当成 0。 */
+  getDocumentModelUsage: async (kbId, docId) => {
+    return apiGet(`/api/knowledge/databases/${kbId}/documents/${docId}/model-usage`, { cache: 'no-store' })
+  },
+
   /** 读取与当前正文绑定的实验卡片机器草稿。 */
   getExperimentCards: async (kbId, docId) => {
     return apiGet(`/api/knowledge/databases/${kbId}/documents/${docId}/experiment-cards`)

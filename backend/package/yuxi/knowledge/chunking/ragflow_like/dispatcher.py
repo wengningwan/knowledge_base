@@ -14,8 +14,9 @@ def chunk_markdown(
     processing_params: dict[str, Any],
     *,
     parse_assets: dict | None = None,
+    embedding_account=None,
 ) -> list[dict[str, Any]]:
-    """选择分块策略；论文分支直接产出显式来源记录。"""
+    """选择分块策略；论文分支直接产出显式来源记录，语义切分的向量调用经记账对象记录用量。"""
     params = dict(processing_params or {})
     preset_id = normalize_chunk_preset_id(params.get("chunk_preset_id"))
     parser_config = params.get("chunk_parser_config") if isinstance(params.get("chunk_parser_config"), dict) else {}
@@ -23,7 +24,7 @@ def chunk_markdown(
         from yuxi.knowledge.chunking.paper import chunk_paper
 
         return chunk_paper(markdown_content, file_id, filename, parser_config, parse_assets=parse_assets)
-    text_chunks = _dispatch_markdown_parser(preset_id, filename, markdown_content, parser_config)
+    text_chunks = _dispatch_markdown_parser(preset_id, filename, markdown_content, parser_config, embedding_account)
     return _build_chunk_records(text_chunks, file_id, filename, markdown_content, parse_assets=parse_assets)
 
 
@@ -96,7 +97,7 @@ def _build_chunk_records(
 
 
 def _dispatch_markdown_parser(
-    preset_id: str, filename: str, markdown_content: str, parser_config: dict[str, Any]
+    preset_id: str, filename: str, markdown_content: str, parser_config: dict[str, Any], embedding_account=None
 ) -> list[str]:
     parser_id = map_to_internal_parser_id(preset_id)
 
@@ -109,7 +110,7 @@ def _dispatch_markdown_parser(
     if parser_id == "laws":
         return laws.chunk_markdown(filename, markdown_content, parser_config)
     if parser_id == "semantic":
-        return semantic.chunk_markdown(markdown_content, parser_config)
+        return semantic.chunk_markdown(markdown_content, parser_config, account=embedding_account)
     if parser_id == "separator":
         return separator.chunk_markdown(markdown_content, parser_config)
 

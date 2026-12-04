@@ -29,6 +29,7 @@ from yuxi.storage.neo4j import (
     safe_neo4j_label,
 )
 from yuxi.storage.postgres.manager import pg_manager
+from yuxi.services.model_usage import UsageAccount, chunk_usage_record
 from yuxi.utils import logger
 from yuxi.utils.datetime_utils import utc_isoformat
 
@@ -290,7 +291,7 @@ class MilvusGraphService:
         from yuxi.services.knowledge_parse_service import complete_storage_mutation
 
         kb_id = kb.kb_id
-        extractor_options = self._runtime_extractor_options(config)
+        extractor_options = self.runtime_extractor_options(config)
         extractor = GraphExtractorFactory.create(config["extractor_type"], extractor_options)
         worker_count = self._get_worker_count(config)
         total_pending = await self.chunk_repo.count_graph_pending_by_kb_id(kb_id, file_id=file_id)
@@ -338,7 +339,7 @@ class MilvusGraphService:
                     active_extractions += 1
                     extraction_started_at = time.monotonic()
                     try:
-                        await self._get_chunk_extraction_result(kb_id, chunk, extractor)
+                        await self._get_chunk_extraction_result(kb_id, chunk, extractor, context)
                         await put_queue_item(write_queue, chunk.chunk_id)
                     except Exception as exc:
                         extraction_failed += 1
@@ -367,7 +368,7 @@ class MilvusGraphService:
                     chunk = await self.chunk_repo.get_by_chunk_id(chunk_id)
                     if chunk is None or chunk.kb_id != kb_id or (file_id is not None and chunk.file_id != file_id):
                         raise ValueError(f"图谱写入找不到范围内的 chunk: {chunk_id}")
-                    extraction_result = await self._get_chunk_extraction_result(kb_id, chunk, extractor)
+                    extraction_result = await self._get_chunk_extraction_result(kb_id, chunk, extractor, context)
                     write_started_at = time.monotonic()
                     entities, triples = await complete_storage_mutation(
                         asyncio.to_thread(self.write_chunk_graph, kb_id, chunk, extraction_result)
@@ -587,13 +588,18 @@ class MilvusGraphService:
         return max(1, min(worker_count, 1000))
 
     @staticmethod
-    def _runtime_extractor_options(config: dict[str, Any]) -> dict[str, Any]:
+    def runtime_extractor_options(config: dict[str, Any]) -> dict[str, Any]:
         options = dict(config.get("extractor_options") or {})
         options.pop("prompt", None)
         return options
 
-    async def _get_chunk_extraction_result(self, kb_id: str, chunk, extractor: GraphExtractor) -> dict[str, Any]:
+    async def _get_chunk_extraction_result(
+        self, kb_id: str, chunk, extractor: GraphExtractor, context=None
+    ) -> dict[str, Any]:
+        """逐块抽取：每次尝试的用量都并入块行，取消时把在途请求记为失败与未知后再抛出。"""
         extractor_type = extractor.extractor_type
+        # 块行用量带上实际使用的模型，读取方不必依赖知识库当前的配置。
+        model_spec = extractor.options.get("model_spec")
         if chunk.extraction_result:
             return normalize_extraction_result(chunk.extraction_result, extractor_type)
 
@@ -607,16 +613,36 @@ class MilvusGraphService:
             "file_id": chunk.file_id,
             "chunk_index": chunk.chunk_index,
         }
+        # 用量在块行上累计：先取回已有的记录，没有或已损坏时从空开始。
+        account = UsageAccount.restore(details.get("usage")) or UsageAccount()
         for attempt in range(1, GRAPH_EXTRACTION_MAX_ATTEMPTS + 1):
             try:
-                extraction_result = await extractor.extract(chunk.content, chunk_metadata=metadata)
-                normalized_result = normalize_extraction_result(extraction_result, extractor_type)
-                await self.chunk_repo.update_extraction_result(chunk.chunk_id, normalized_result, attempt)
+                extraction_result = await extractor.extract(chunk.content, chunk_metadata=metadata, account=account)
+                try:
+                    normalized_result = normalize_extraction_result(extraction_result, extractor_type)
+                except (ValueError, TypeError, KeyError) as exc:
+                    # 模型回了内容但结果不合约束：计为未通过校验，再走同一次重试。
+                    if not account.last_response_truncated:
+                        account.record_rejection()
+                    raise exc
+                await self.chunk_repo.update_extraction_result(
+                    chunk.chunk_id, normalized_result, attempt, usage=chunk_usage_record(account, model_spec)
+                )
                 return normalized_result
+            except asyncio.CancelledError:
+                # 在途请求的失败已由抽取器记录；这里只把已有用量落库。
+                await self._record_chunk_usage_on_cancel(context, chunk.chunk_id, chunk_usage_record(account, model_spec))
+                raise
             except Exception as exc:
                 if attempt >= GRAPH_EXTRACTION_MAX_ATTEMPTS:
-                    await self.chunk_repo.mark_graph_extraction_failed(chunk.chunk_id, attempt, str(exc))
+                    await self.chunk_repo.mark_graph_extraction_failed(
+                        chunk.chunk_id, attempt, str(exc), usage=chunk_usage_record(account, model_spec)
+                    )
                     raise
+                try:
+                    await self.chunk_repo.add_graph_extraction_usage(chunk.chunk_id, chunk_usage_record(account, model_spec))
+                except Exception as usage_exc:
+                    logger.error(f"[model_usage] chunk_id={chunk.chunk_id} stage=graph_extraction usage_write_failed error={type(usage_exc).__name__}")
                 delay = GRAPH_EXTRACTION_RETRY_DELAYS_SECONDS[attempt - 1]
                 logger.warning(
                     f"Chunk 图谱抽取重试 kb_id={kb_id} chunk_id={chunk.chunk_id} "
@@ -625,6 +651,22 @@ class MilvusGraphService:
                 await asyncio.sleep(delay)
 
         raise RuntimeError(f"Chunk 图谱抽取未返回结果: {chunk.chunk_id}")
+
+    async def _record_chunk_usage_on_cancel(self, context, chunk_id: str, usage: dict[str, Any]) -> None:
+        """取消路径在任务租约事务内落用量；租约已失效时写不进去，块保持待处理。"""
+        if context is None:
+            await self.chunk_repo.add_graph_extraction_usage(chunk_id, usage)
+            return
+
+        async def write(session, task):
+            await self.chunk_repo.add_graph_extraction_usage_in_session(session, chunk_id=chunk_id, usage=usage)
+
+        try:
+            await context.run_owned_transaction(write)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"[model_usage] chunk_id={chunk_id} usage_write_failed error={type(exc).__name__}")
 
     def write_chunk_graph(
         self,
@@ -1150,7 +1192,7 @@ class MilvusGraphService:
         return {
             "locked": bool(config.get("locked")),
             "extractor_type": config.get("extractor_type"),
-            "extractor_options": self._runtime_extractor_options(config),
+            "extractor_options": self.runtime_extractor_options(config),
             "created_at": config.get("created_at"),
             "created_by": config.get("created_by"),
             "updated_at": config.get("updated_at"),

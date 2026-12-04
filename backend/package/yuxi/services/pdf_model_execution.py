@@ -12,6 +12,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from yuxi.services.model_usage import COUNT_KEYS, TOKEN_KEYS, UsageAccount, normalize_usage, response_truncated
 from yuxi.services.pdf_model_capture import capture_pdf_model_exchange, pdf_model_capture_path
 from yuxi.utils.logging_config import logger
 
@@ -39,12 +40,7 @@ class PdfModelResponse:
     @property
     def truncated(self) -> bool:
         """根据供应商的停止原因识别达到输出上限的回执。"""
-        return any(
-            value and value.lower().rsplit(".", 1)[-1] in {
-                "length", "max_tokens", "max_output_tokens", "max_completion_tokens", "token_limit", "model_length",
-            }
-            for value in (self.finish_reason, self.stop_reason)
-        )
+        return response_truncated(self)
 
 
 def content_digest(value) -> str:
@@ -53,36 +49,15 @@ def content_digest(value) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def normalize_usage(response) -> dict:
-    """归一真实服务字段，缺失或冲突不伪造为零。"""
-    standard = getattr(response, "usage_metadata", None)
-    legacy = getattr(response, "token_usage", None)
-    source = standard if isinstance(standard, dict) and standard else legacy
-    standard_source = source is standard and isinstance(standard, dict) and bool(standard)
-    result = {key: None for key in ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "provider_cached_input_tokens")}
-    result.update(status="unknown", source="none")
-    if not isinstance(source, dict) or not source:
-        return result
-    names = {"input_tokens": "input_tokens" if standard_source else "prompt_tokens", "output_tokens": "output_tokens" if standard_source else "completion_tokens", "total_tokens": "total_tokens"}
-    values = {key: source.get(name) for key, name in names.items()}
-    input_details = source.get("input_token_details" if standard_source else "prompt_tokens_details") or {}
-    output_details = source.get("output_token_details" if standard_source else "completion_tokens_details") or {}
-    values["reasoning_tokens"] = output_details.get("reasoning" if standard_source else "reasoning_tokens") if isinstance(output_details, dict) else None
-    values["provider_cached_input_tokens"] = input_details.get("cache_read" if standard_source else "cached_tokens") if isinstance(input_details, dict) else None
-    malformed = any(value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0) for value in values.values())
-    if malformed:
-        result["status"] = "inconsistent"
-        return result
-    result.update(values, source="usage_metadata" if standard_source else "token_usage")
-    if values["input_tokens"] is not None and values["output_tokens"] is not None:
-        total = values["input_tokens"] + values["output_tokens"]
-        if values["total_tokens"] is not None and values["total_tokens"] != total:
-            return {**{key: None for key in values}, "status": "inconsistent", "source": result["source"]}
-        result["total_tokens"] = total
-        result["status"] = "reported" if values["total_tokens"] is not None else "reported_parts"
-    elif any(value is not None for value in values.values()):
-        result["status"] = "partial"
-    return result
+def _account_stats(account: UsageAccount) -> dict:
+    """记账对象的快照沿用执行器对外的键名，正常返回数由结局推导。"""
+    data = account.snapshot()
+    tokens = {key: data.pop(key) for key in TOKEN_KEYS}
+    data["returned"] = data["responses"] - data["truncated_responses"] - data["rejected_responses"]
+    data.update(
+        call_seconds=round(data["call_seconds"], 2), queue_seconds=round(data["queue_seconds"], 2), known_tokens=tokens
+    )
+    return data
 
 
 ACQUIRE = """
@@ -113,13 +88,45 @@ class PdfModelExecutor:
         self.stage = stage
         self.model = model
         self.concurrency = 2
-        self.calls = self.vision_calls = self.cache_hits = self.responses = self.failed_requests = 0
-        self.queue_seconds = self.call_seconds = 0.0
-        self.usage_totals = {key: 0 for key in ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "provider_cached_input_tokens")}
-        self.unknown_usage_requests = 0
-        self.routes = {}
+        self.vision_calls = 0
+        self.provider_type = None
+        self.total = UsageAccount()
+        self.routes: dict[str, UsageAccount] = {}
+        self.groups: dict[str, UsageAccount] = {}
+        # 请求成功返回后保留到调用方回报校验结果，供 reject 归到同一组计数。
+        self._request_buckets: dict[str, list[UsageAccount]] = {}
         self._redis = None
         self._fingerprint = self._gate = None
+        if control is not None and hasattr(control, "register_executor"):
+            control.register_executor(self)
+
+    @property
+    def calls(self) -> int:
+        return self.total.calls
+
+    @property
+    def responses(self) -> int:
+        return self.total.responses
+
+    @property
+    def failed_requests(self) -> int:
+        return self.total.failed_requests
+
+    @property
+    def cache_hits(self) -> int:
+        return self.total.cache_hits
+
+    @property
+    def queue_seconds(self) -> float:
+        return self.total.queue_seconds
+
+    @property
+    def call_seconds(self) -> float:
+        return self.total.call_seconds
+
+    @property
+    def unknown_usage_requests(self) -> int:
+        return self.total.unknown_usage_requests
 
     async def initialize(self):
         """读取有效并发配置，PDF请求显式关闭SDK固定超时与自动重试。"""
@@ -143,15 +150,16 @@ class PdfModelExecutor:
         attempt=1,
         system_prompt=None,
         request_id=None,
+        group=None,
     ):
-        """默认日志只记安全规模和真实用量，取消时释放当前请求的共享槽。"""
+        """默认日志只记安全规模和真实用量；请求结局互斥，取消时释放当前请求的共享槽。"""
         await self._check()
         client = await self._connection()
         self._configuration()
         token = uuid.uuid4().hex
         image_list = [images] if isinstance(images, bytes) else list(images)
         route = "figures" if self.stage == "figures" else "vision" if image_list else "text"
-        route_stats = self._route(route)
+        buckets = [self.total, self.routes.setdefault(route, UsageAccount())]
         request_id = request_id or uuid.uuid4().hex
         capture = await pdf_model_capture_path(self.control, request_id)
         manifest = captured_result = None
@@ -175,13 +183,18 @@ class PdfModelExecutor:
                 if not acquired:
                     await asyncio.sleep(0.2)
             queue_s = time.monotonic() - queued
-            self.queue_seconds += queue_s
-            route_stats["queue_seconds"] += queue_s
-            queue_recorded = True
             await self._check()
-            self.calls += 1
-            route_stats["calls"] += 1
-            self.vision_calls += int(bool(image_list))
+            # 取消检查通过之后才计请求数，保证每次计数都以响应或失败收尾；分组也到这一刻才建立，
+            # 否则排队时被取消的请求会留下一个没有任何请求的分组。
+            if group:
+                buckets.append(self.groups.setdefault(group, UsageAccount()))
+            for bucket in buckets:
+                bucket.queue_seconds += queue_s
+                bucket.record_call()
+            queue_recorded = True
+            self._request_buckets[request_id] = buckets
+            if image_list:
+                self.vision_calls += 1
             logger.info(f"{prefix} request_start images={len(image_list)} input_chars={len(prompt) + len(system_prompt or '')} input_image_bytes={sum(len(data) for data in image_list)} queue_s={queue_s:.2f} model={json.dumps(self.model_spec)}")
             started = time.monotonic()
             received = False
@@ -205,16 +218,22 @@ class PdfModelExecutor:
                     raise PdfModelUnavailable("共享模型准入已丢失")
                 response = await operation
                 received = True
-                usage = normalize_usage(response)
-                self.responses += 1
-                route_stats["responses"] += 1
-                self._record_usage(usage, route_stats)
+                usage = normalize_usage(response, provider_type=self.provider_type)
+                truncated = response_truncated(response)
+                for bucket in buckets:
+                    bucket.record_response(usage, truncated=truncated)
                 content = _response_text(response)
                 finish_reason = _stop_reason(getattr(response, "finish_reason", None))
                 stop_reason = _stop_reason(getattr(response, "stop_reason", None))
                 call_s = time.monotonic() - started
                 logger.info(f"{prefix} response_received output_chars={len(content) if isinstance(content, str) else 0} usage={json.dumps(usage, sort_keys=True)} call_s={call_s:.2f}")
                 if not isinstance(content, str):
+                    # 收到了响应但无法作为文本读取：归入未通过校验，不重复计为失败；
+                    # 被截断的响应已计入截断，三者互斥，不再同时计为未通过校验。
+                    if not truncated:
+                        for bucket in buckets:
+                            bucket.record_rejection()
+                    self._request_buckets.pop(request_id, None)
                     raise InvalidPdfModelResponse("invalid_response_content")
                 return PdfModelResponse(
                     content,
@@ -235,26 +254,25 @@ class PdfModelExecutor:
                     }
                     if isinstance(exc, ModelRequestError):
                         captured_result.update(error_type=exc.error_type, reason=exc.reason)
-                self.failed_requests += 1
-                route_stats["failed_requests"] += 1
                 if not received:
-                    self.unknown_usage_requests += 1
-                    route_stats["unknown_usage_requests"] += 1
+                    # 只有没取得响应的请求才算失败；响应被拒绝或截断已计入响应。
+                    for bucket in buckets:
+                        bucket.record_failure()
+                    self._request_buckets.pop(request_id, None)
                 logger.warning(f"{prefix} request_failed error={getattr(exc, 'error_type', type(exc).__name__)} usage_status={'recorded' if received else 'unknown'} call_s={time.monotonic() - started:.2f}")
                 raise
             finally:
                 call_s = time.monotonic() - started
-                self.call_seconds += call_s
-                route_stats["call_seconds"] += call_s
+                for bucket in buckets:
+                    bucket.add_call_seconds(call_s)
                 for task in (operation, monitor):
                     if task is not None and not task.done():
                         task.cancel()
                 await asyncio.gather(*(task for task in (operation, monitor) if task is not None), return_exceptions=True)
         finally:
             if not queue_recorded:
-                queue_s = time.monotonic() - queued
-                self.queue_seconds += queue_s
-                route_stats["queue_seconds"] += queue_s
+                for bucket in buckets:
+                    bucket.queue_seconds += time.monotonic() - queued
             if acquired:
                 try:
                     async with asyncio.timeout(3):
@@ -280,6 +298,12 @@ class PdfModelExecutor:
                         logger.warning(
                             f"[pdf_model_capture] request_id={request_id} write_skipped reason=insufficient_task_time"
                         )
+
+    def reject(self, response) -> None:
+        """调用方在协议校验失败时回报，使这次响应计入未通过校验而不是正常返回。"""
+        buckets = self._request_buckets.pop(getattr(response, "request_id", None), None)
+        for bucket in buckets or ():
+            bucket.record_rejection()
 
     async def wait_before_retry(self, batch_id: str, reason: str, delay: float) -> bool:
         """在共享槽外退避，等待期间检查任务归属和剩余时间。"""
@@ -332,17 +356,32 @@ class PdfModelExecutor:
             pass
 
     def stats(self):
-        """已知token与未知请求分开，不把未知量宣称为完整消耗。"""
-        return {"calls": self.calls, "vision_calls": self.vision_calls, "responses": self.responses,
-                "failed_requests": self.failed_requests, "cache_hits": self.cache_hits,
-                "queue_seconds": round(self.queue_seconds, 2), "call_seconds": round(self.call_seconds, 2),
-                "known_tokens": dict(self.usage_totals), "unknown_usage_requests": self.unknown_usage_requests,
-                "routes": json.loads(json.dumps(self.routes))}
+        """已知token与未知请求分开；有分组时校验各组之和等于总计。"""
+        groups = {name: _account_stats(account) for name, account in self.groups.items()}
+        if groups:
+            tokens = self.total.tokens()
+            for key in COUNT_KEYS:
+                if sum(group[key] for group in groups.values()) != getattr(self.total, key):
+                    raise RuntimeError("用量分组之和与总计不一致")
+            # 没有收到响应的分组各 token 字段全为空，只比较有过响应的分组，否则会把正常情况误判为不一致。
+            responded = [group["known_tokens"] for group in groups.values() if group["responses"]]
+            for key in TOKEN_KEYS:
+                values = [known[key] for known in responded]
+                if values and ((None in values) != (tokens[key] is None) or (None not in values and sum(values) != tokens[key])):
+                    raise RuntimeError("用量分组的 token 之和与总计不一致")
+        return {
+            "vision_calls": self.vision_calls,
+            **_account_stats(self.total),
+            "routes": {name: _account_stats(account) for name, account in self.routes.items()},
+            "groups": groups,
+        }
 
-    def record_cache_hit(self, route):
+    def record_cache_hit(self, route, group=None):
         """本地结果复用没有新请求或新token，只计缓存命中。"""
-        self.cache_hits += 1
-        self._route(route)["cache_hits"] += 1
+        self.total.record_cache_hit()
+        self.routes.setdefault(route, UsageAccount()).record_cache_hit()
+        if group:
+            self.groups.setdefault(group, UsageAccount()).record_cache_hit()
 
     async def _check(self):
         """服从原有任务取消和owner，不自行设置额外模型截止时间。"""
@@ -400,26 +439,9 @@ class PdfModelExecutor:
             config = {name: getattr(info, name, None) for name in ("provider_id", "model_id", "base_url", "provider_type", "api_key", "headers", "extra", "request_body_overrides")}
             self._fingerprint = content_digest(config)
             self._gate = "pdf:model:slots:v2:" + content_digest([str(config["base_url"] or "").rstrip("/"), config["model_id"]])
+            # 用量来源按供应商类型选择：原始字段优先，只有适配层归一化值的供应商例外。
+            self.provider_type = config["provider_type"]
         return self._fingerprint
-
-    def _route(self, name):
-        """文字、视觉与插图各自对账，保持同一请求只有一条归属。"""
-        return self.routes.setdefault(name, {
-            "calls": 0, "responses": 0, "failed_requests": 0, "cache_hits": 0,
-            "unknown_usage_requests": 0, "queue_seconds": 0., "call_seconds": 0.,
-            "known_tokens": {key: 0 for key in self.usage_totals},
-        })
-
-    def _record_usage(self, usage, route_stats):
-        """每次实际响应仅累加一次，推理/缓存子项不再加进total。"""
-        for key in self.usage_totals:
-            if usage.get(key) is not None:
-                self.usage_totals[key] += usage[key]
-                route_stats["known_tokens"][key] += usage[key]
-        if usage["status"] not in {"reported", "reported_parts"}:
-            self.unknown_usage_requests += 1
-            route_stats["unknown_usage_requests"] += 1
-
 
 
 async def run_pdf_workers(items, operation, concurrency):

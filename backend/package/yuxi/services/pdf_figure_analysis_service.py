@@ -65,6 +65,7 @@ async def analyze_document_figures(result, params: dict, control=None) -> None:
             description = cached.get("description") if isinstance(cached, dict) else None
             cache_valid = isinstance(description, str) and bool(description.strip()) and "\ufffd" not in description and len(description) <= 50000
             logger.info(f"{prefix} 插图项开始 figure_id={figure.get('id')} page={figure.get('page')} cache={cache_valid}")
+            response = None
             if cache_valid:
                 executor.record_cache_hit("figures")
                 logger.info(f"{prefix} cache_hit figure_id={figure.get('id')} request_sent=false token_increment=0")
@@ -72,6 +73,8 @@ async def analyze_document_figures(result, params: dict, control=None) -> None:
                 response = await _request_figure(executor, prompt, data, asset.get("mime", "image/png"), str(figure.get("id", index)))
                 description = response.text
             if not description.strip() or "\ufffd" in description or len(description) > 50000:
+                if response is not None and not response.truncated:
+                    executor.reject(response)
                 raise ValueError("invalid_figure_description")
             if control:
                 await control.check_cancelled()
@@ -88,10 +91,14 @@ async def analyze_document_figures(result, params: dict, control=None) -> None:
         finished += 1
         logger.info(f"{prefix} 插图解析进度 processed={finished}/{total} figure_id={figure.get('id')} status={figure.get('analysis_status')}")
 
-    await run_pdf_workers(list(enumerate(result.figures, 1)), analyze, executor.concurrency)
-    succeeded = sum(figure.get("analysis_status") == "completed" for figure in result.figures)
-    stage.update(status="completed" if succeeded == total else "incomplete", model=model_spec,
-                 completed=succeeded, total=total, execution=executor.stats())
+    try:
+        await run_pdf_workers(list(enumerate(result.figures, 1)), analyze, executor.concurrency)
+        succeeded = sum(figure.get("analysis_status") == "completed" for figure in result.figures)
+        stage.update(status="completed" if succeeded == total else "incomplete", model=model_spec,
+                     completed=succeeded, total=total)
+    finally:
+        # 取消或异常时同样挂出统计，任务处理器据此写入终态。
+        stage["execution"] = executor.stats()
     logger.info(f"{prefix} 插图解析阶段结束 succeeded={succeeded}/{total} elapsed_s={time.monotonic() - started:.1f} execution={json.dumps(executor.stats(), sort_keys=True)}")
 
 

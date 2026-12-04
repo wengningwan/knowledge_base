@@ -1416,6 +1416,7 @@ async def _request_stage(executor, control, stage, schema, instruction, payload,
                 return result, notices
     for attempt in (1, 2):
         await control.check_cancelled()
+        response = None
         try:
             response = await _await_model_response(executor, control, stage, attempt, data, system)
         except ModelRequestError as error:
@@ -1446,6 +1447,9 @@ async def _request_stage(executor, control, stage, schema, instruction, payload,
             )
             return result, notices
         except (RecursionError, ValueError) as error:
+            # 响应未通过校验时回报执行器；被截断的响应已单独计数。
+            if response is not None and not response.truncated:
+                executor.reject(response)
             problem = str(error)
         system += f"\n上次阶段响应未通过校验（{problem}）。请完整返回本阶段 JSON。"
     raise ValueError(f"论文结构化 {stage} 阶段两次模型响应校验失败。{problem}")

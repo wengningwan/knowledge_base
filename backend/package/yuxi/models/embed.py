@@ -49,7 +49,7 @@ class BaseEmbeddingModel(ABC):
     async def aencode_queries(self, queries: list[str] | str) -> list[list[float]]:
         return await self.aencode(queries)
 
-    def batch_encode(self, messages: list[str], batch_size: int | None = None) -> list[list[float]]:
+    def batch_encode(self, messages: list[str], batch_size: int | None = None, *, account=None) -> list[list[float]]:
         batch_size = batch_size or self.batch_size
         data = []
         task_id = None
@@ -60,7 +60,7 @@ class BaseEmbeddingModel(ABC):
         for i in range(0, len(messages), batch_size):
             group_msg = messages[i : i + batch_size]
             logger.info(f"Encoding [{i}/{len(messages)}] messages (bsz={batch_size})")
-            response = self.encode(group_msg)
+            response = self.encode(group_msg, account=account)
             data.extend(response)
             if task_id:
                 self.embed_state[task_id]["progress"] = i + len(group_msg)
@@ -70,7 +70,7 @@ class BaseEmbeddingModel(ABC):
 
         return data
 
-    async def abatch_encode(self, messages: list[str], batch_size: int | None = None) -> list[list[float]]:
+    async def abatch_encode(self, messages: list[str], batch_size: int | None = None, *, account=None) -> list[list[float]]:
         batch_size = batch_size or self.batch_size
         data = []
         task_id = None
@@ -81,7 +81,7 @@ class BaseEmbeddingModel(ABC):
         for i in range(0, len(messages), batch_size):
             group_msg = messages[i : i + batch_size]
             logger.info(f"Async encoding [{i}/{len(messages)}] messages (bsz={batch_size})")
-            res = await self.aencode(group_msg)
+            res = await self.aencode(group_msg, account=account)
             data.extend(res)
             if task_id:
                 self.embed_state[task_id]["progress"] = i + len(group_msg)
@@ -115,18 +115,30 @@ class OtherEmbedding(BaseEmbeddingModel):
     def build_payload(self, message: list[str] | str) -> dict:
         return {"model": self.model, "input": message}
 
-    def encode(self, message: list[str] | str) -> list[list[float]]:
+    def encode(self, message: list[str] | str, *, account=None) -> list[list[float]]:
+        """同步编码；传入记账对象时按每一次 HTTP 尝试记录响应或失败。"""
         payload = self.build_payload(message)
         retry_index = 0
 
         self._log_long_inputs(message)
 
         while True:
+            if account is not None:
+                account.record_call()
+            started = time.monotonic()
             try:
                 response = requests.post(self.base_url, json=payload, headers=self.headers, timeout=60)
                 response.raise_for_status()
-                return self._extract_embeddings(response.json())
+                try:
+                    body = _json_body(response.json())
+                except ValueError:
+                    body = None
+                if account is not None:
+                    _finish_attempt(account, started)
+                    _record_embedding(account, body)
+                return self._extract_embeddings(body)
             except requests.RequestException as e:
+                _finish_attempt(account, started, failed=True)
                 retry = self._prepare_retry(
                     message,
                     retry_index=retry_index,
@@ -141,17 +153,33 @@ class OtherEmbedding(BaseEmbeddingModel):
                 logger.error(f"Embedding request failed: {e}, {payload}")
                 raise ValueError(f"Embedding request failed: {e}")
 
-    async def aencode(self, message: list[str] | str) -> list[list[float]]:
+    async def aencode(self, message: list[str] | str, *, account=None) -> list[list[float]]:
+        """异步编码；记账口径与同步版本一致，在途被取消的请求计为失败与未知。"""
         payload = self.build_payload(message)
         self._log_long_inputs(message)
         async with httpx.AsyncClient() as client:
             retry_index = 0
             while True:
+                if account is not None:
+                    account.record_call()
+                started = time.monotonic()
                 try:
                     response = await client.post(self.base_url, json=payload, headers=self.headers, timeout=60)
                     response.raise_for_status()
-                    return self._extract_embeddings(response.json())
+                    try:
+                        body = _json_body(response.json())
+                    except ValueError:
+                        body = None
+                    if account is not None:
+                        _finish_attempt(account, started)
+                        _record_embedding(account, body)
+                    return self._extract_embeddings(body)
+                except asyncio.CancelledError:
+                    # 取消不是 httpx 的异常，不接住的话这次调用只有请求数、没有结局。
+                    _finish_attempt(account, started, failed=True)
+                    raise
                 except httpx.HTTPStatusError as e:
+                    _finish_attempt(account, started, failed=True)
                     retry = self._prepare_retry(
                         message,
                         retry_index=retry_index,
@@ -164,6 +192,7 @@ class OtherEmbedding(BaseEmbeddingModel):
                         continue
                     raise
                 except httpx.RequestError as e:
+                    _finish_attempt(account, started, failed=True)
                     retry = self._prepare_retry(message, retry_index=retry_index, error=e)
                     if retry:
                         retry_index, delay = retry
@@ -233,6 +262,27 @@ class OtherEmbedding(BaseEmbeddingModel):
         for idx, text in enumerate(messages):
             if text and len(text) > threshold:
                 logger.warning(f"超长 embedding 输入 index={idx}, len={len(text)}")
+
+
+def _finish_attempt(account, started: float, *, failed: bool = False) -> None:
+    """记下这一次 HTTP 尝试的耗时；没有取得响应时同时计一次失败。"""
+    if account is not None:
+        account.add_call_seconds(time.monotonic() - started)
+        if failed:
+            account.record_failure()
+
+
+def _json_body(value):
+    """响应体不是对象时视为无法解析，交给既有的格式校验报错。"""
+    return value if isinstance(value, dict) else None
+
+
+def _record_embedding(account, body) -> None:
+    """向量化只回报输入用量；响应体无法解析时按没有取得响应计。"""
+    if body is None:
+        account.record_failure()
+    else:
+        account.record_embedding_response(body.get("usage"))
 
 
 def get_embedding_model_info_by_id(model_id: str) -> dict:

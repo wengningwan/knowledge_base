@@ -14,7 +14,10 @@ class GraphExtractor(ABC):
         self.options = options or {}
 
     @abstractmethod
-    async def extract(self, text: str, *, chunk_metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def extract(
+        self, text: str, *, chunk_metadata: dict[str, Any] | None = None, account=None
+    ) -> dict[str, Any]:
+        """抽取一块正文；account 是可选的用量记账对象，由调用方提供。"""
         pass
 
     def validate_options(self) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from functools import partial
 from typing import Any
 
 from markdown_it import MarkdownIt
@@ -119,7 +120,7 @@ def _handle_image_caption(tokens, i, result, current_content, title_stack, max_l
 
 
 def chunk_markdown(
-    markdown_content: str, parser_config: dict[str, Any] | None = None, embed_fn: Any | None = None
+    markdown_content: str, parser_config: dict[str, Any] | None = None, embed_fn: Any | None = None, *, account=None
 ) -> list[str]:
     """
     语义化切分 Markdown 内容。
@@ -144,7 +145,8 @@ def chunk_markdown(
                 raise ValueError("语义切分缺少 embed_model_id")
             logger.info(f"语义切分加载Embedding模型: {embed_model_id}")
             embed_model = select_embedding_model(embed_model_id)
-            embed_fn = embed_model.encode
+            # 传入记账对象时，语义切分内部的向量调用逐次记录用量；降级行为不变。
+            embed_fn = embed_model.encode if account is None else partial(embed_model.encode, account=account)
         except Exception as e:
             logger.error(f"加载 Embedding 模型失败: {e}。将退化为简单切分。")
             embed_fn = None
