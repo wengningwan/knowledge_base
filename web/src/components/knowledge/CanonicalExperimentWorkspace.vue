@@ -8,15 +8,25 @@
             {{ titles[key] }}
           </button>
         </section>
-        <button class="review-nav" type="button" :aria-current="view === 'review' ? 'page' : undefined" @click="changeView('review')">
-          人工校对<span v-if="pendingCount"> · {{ pendingCount }}</span>
-        </button>
+        <section>
+          <button class="review-nav" type="button" :class="{ 'is-active': view === 'review' }" @click="changeView('review')">
+            人工校对<span v-if="pendingCount"> · {{ pendingCount }}</span>
+          </button>
+          <div class="review-children" role="group" aria-label="校对类别">
+            <button v-for="topic in reviewTopics" :key="topic.key" type="button" :disabled="correctionQueue?.saving"
+              :aria-current="view === 'review' && reviewTopic === topic.key ? 'page' : undefined" @click="openReviewTopic(topic.key)">
+              {{ topic.label }}
+            </button>
+          </div>
+        </section>
       </nav>
     </aside>
 
     <ExperimentCorrectionQueue
       v-if="reviewOpened"
       v-show="view === 'review'"
+      ref="correctionQueue"
+      v-model:topic="reviewTopic"
       :paper="paper"
       :snapshot="snapshot"
       :can-manage="canManage"
@@ -202,6 +212,9 @@ const chosen = ref({})
 const selectedGroup = ref('')
 const selectedObservation = ref('')
 const reviewOpened = ref(false)
+const correctionQueue = ref(null)
+const reviewTopics = [{ key: 'issues', label: '校验疑点' }, { key: 'missing', label: '缺失说明' }]
+const reviewTopic = ref('issues')
 const emptySelection = () => ({ rowId: '', curveId: '', label: '', note: '', sources: [], sourceId: '' })
 const selection = ref(emptySelection())
 const sourcePane = ref(null)
@@ -382,6 +395,13 @@ function changeView(key) {
   if (key === 'review') reviewOpened.value = true
   selection.value = emptySelection()
   if (mainPane.value) mainPane.value.scrollTop = 0
+}
+
+/** 首次打开时直接选择类别，已打开时沿用队列的草稿切换。 */
+function openReviewTopic(topic) {
+  if (correctionQueue.value) correctionQueue.value.changeTopic(topic)
+  else reviewTopic.value = topic
+  changeView('review')
 }
 
 function chooseItem(collection, index) {
@@ -582,6 +602,9 @@ function onSaved(record) {
 .paper-sidebar nav button:hover, .options button:hover { background: var(--gray-50); }
 .paper-sidebar nav button[aria-current='page'] { border-left-color: var(--main-color); background: var(--main-50); color: var(--main-color); font-weight: 600; }
 .paper-sidebar nav .review-nav { margin-top: 10px; border-top: 1px solid var(--gray-150); padding-block: 11px; }
+.paper-sidebar nav .review-nav.is-active { font-weight: 600; }
+.paper-sidebar nav .review-children button { padding-left: 26px; }
+.paper-sidebar nav .review-children button:disabled { cursor: default; opacity: .6; }
 .paper-content { display: grid; grid-template-columns: minmax(0, 1fr) minmax(235px, 31%); min-height: 0; min-width: 0; }
 .paper-main, .paper-source { min-height: 0; min-width: 0; overflow: auto; padding: 15px; overflow-wrap: anywhere; }
 .paper-source { border-left: 1px solid var(--gray-150); background: var(--gray-50); }
@@ -616,6 +639,8 @@ summary { cursor: pointer; color: var(--main-color); }
   .paper-sidebar nav h2 { display: none; }
   .paper-sidebar nav button { flex: none; width: auto; }
   .paper-sidebar nav .review-nav { margin: 0; border-top: 0; padding-block: 7px; }
+  .paper-sidebar nav .review-children { display: contents; }
+  .paper-sidebar nav .review-children button { padding-left: 12px; }
   .paper-content { display: block; }
   .paper-main, .paper-source { overflow: visible; padding: 12px; }
   .paper-source { border-top: 1px solid var(--gray-150); border-left: 0; }

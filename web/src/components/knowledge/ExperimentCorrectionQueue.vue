@@ -1,13 +1,7 @@
 <template>
   <section class="correction-workspace" aria-label="人工校对">
     <header class="correction-heading">
-      <div class="correction-title">
-        <h2>人工校对</h2>
-        <div class="review-topics" role="group" aria-label="校对类别">
-          <button type="button" :disabled="saving" :aria-pressed="topic === 'issues'" @click="changeTopic('issues')">校验疑点</button>
-          <button type="button" :disabled="saving" :aria-pressed="topic === 'missing'" @click="changeTopic('missing')">缺失说明</button>
-        </div>
-      </div>
+      <h2>人工校对</h2>
       <div class="queue-filters" role="group" aria-label="处理进度">
         <button type="button" :disabled="saving" :aria-pressed="mode === 'pending'" @click="changeMode('pending')">待处理 <strong>{{ pending.length }}</strong></button>
         <button type="button" :disabled="saving" :aria-pressed="mode === 'processed'" @click="changeMode('processed')">已处理 <strong>{{ processed.length }}</strong></button>
@@ -107,7 +101,7 @@ const props = defineProps({
 const kindLabels = { candidate: '确认提取结果', missing: '确认资料缺口', source: '核对原文疑点' }
 const outcomeLabels = { saved: '已保存数据', unreported: '原文未提供', ignored: '已不采用', checked: '已核对，保留现状' }
 const kindOptions = [{ value: 'measurement', label: '测量结果' }, { value: 'preparation', label: '制备操作' }]
-const topic = ref('issues')
+const topic = defineModel('topic', { type: String, required: true })
 const topicViews = reactive({ issues: { mode: 'pending', selectedId: '' }, missing: { mode: 'pending', selectedId: '' } })
 const topicView = computed(() => topicViews[topic.value])
 const mode = computed(() => topicView.value.mode)
@@ -292,18 +286,16 @@ async function submit(action, resolution) {
     saving.value = false
   }
 }
+
+defineExpose({ changeTopic, saving })
 </script>
 
 <style scoped lang="less">
 .correction-workspace { display: flex; flex: 1; flex-direction: column; min-height: 0; color: var(--color-text); }
 .correction-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px; border-bottom: 1px solid var(--gray-150); }
-.correction-title { display: flex; align-items: center; gap: 16px; }
 .correction-heading h2 { margin: 0; font-size: 17px; }
 h3, p { margin: 0; }
 h3 { font-size: 14px; }
-.review-topics { display: flex; gap: 12px; }
-.review-topics button { padding: 5px 0; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--color-text-secondary); cursor: pointer; white-space: nowrap; }
-.review-topics button[aria-pressed='true'] { border-color: var(--main-color); color: var(--main-color); font-weight: 600; }
 .queue-filters { display: flex; gap: 5px; padding: 4px; border-radius: 7px; background: var(--gray-50); }
 .queue-filters button { padding: 6px 10px; border: 0; border-radius: 4px; background: transparent; color: var(--color-text-secondary); cursor: pointer; white-space: nowrap; }
 .queue-filters button[aria-pressed='true'] { color: var(--main-color); background: var(--gray-0); }
