@@ -85,6 +85,12 @@ class KnowledgeStructureRepository:
             KnowledgeStructureRevision.kb_id == kb_id, KnowledgeStructureRevision.file_id == file_id,
         ).order_by(KnowledgeStructureRevision.created_at.desc(), KnowledgeStructureRevision.revision_id.desc()).limit(1))
 
+    async def list_by_file(self, session, *, kb_id, file_id):
+        """按文档归属读取全部尝试，旧的在前；每个版本行是一次真实发生的结构化调用。"""
+        return list((await session.scalars(select(KnowledgeStructureRevision).where(
+            KnowledgeStructureRevision.kb_id == kb_id, KnowledgeStructureRevision.file_id == file_id,
+        ).order_by(KnowledgeStructureRevision.created_at.asc(), KnowledgeStructureRevision.revision_id.asc()))).all())
+
     async def create_revision(self, session, *, task_id, file, model_spec, source_sha256, operator_id):
         """与 Task 意图同事务保存冻结输入。"""
         record = KnowledgeStructureRevision(

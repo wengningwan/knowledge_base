@@ -28,6 +28,9 @@ from yuxi.services.pdf_model_execution import (
     run_pdf_workers,
 )
 from yuxi.services.pdf_recognition_review_service import (
+    FINAL_LEVEL_FULL_DRAFT,
+    FINAL_LEVEL_PAGE,
+    FINAL_REVIEW_LEVELS,
     attach_recognition_review_images,
     collect_recognition_uncertainties,
     review_recognition_final,
@@ -53,6 +56,7 @@ class PdfRecognitionError(DocumentParserException):
             "image_not_supported": "所选模型不支持当前图像输入",
             "connection_failed": "模型服务连接失败",
             "provider_timeout": "模型服务响应超时",
+            "context_length_exceeded": "请求内容超过模型可处理的长度",
             "provider_unavailable": "模型服务暂时不可用",
             "provider_error": "模型服务请求失败",
             "pdf_page_count_failed": "无法读取PDF页数",
@@ -119,16 +123,21 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
                 review_spec, control=control, stage="recognition_review"
             ).initialize()
         except (ValueError, PdfModelUnavailable) as exc:
-            review_stage["failed_checks"].append("setup")
+            review_stage["failed_checks"].append(_failed_check("setup", "internal_error", type(exc).__name__))
             logger.warning(f"{prefix} review=setup error={type(exc).__name__}")
 
     async def check_review(label, operation, *, document=None) -> None:
         """独立记录可选校对失败，保留本次已识别正文。"""
         try:
             changes = await operation
-        except (ValueError, OSError, PdfiumError, ModelRequestError, PdfModelUnavailable) as exc:
-            reason = exc.reason if isinstance(exc, (InvalidRecognitionResponse, ModelRequestError)) else type(exc).__name__
-            review_stage["failed_checks"].append(label)
+        except Exception as exc:
+            # 任务剩余时间耗尽不是这一项校对的失败，交还给任务控制结束整篇解析。
+            if control and control.remaining_seconds() <= 0:
+                raise
+            category, reason = _review_failure_category(exc)
+            review_stage["failed_checks"].append(_failed_check(label, category, reason))
+            if category == "internal_error":
+                logger.exception(f"{prefix} review={label} status=failed")
             if document is not None:
                 for row in document.reviews:
                     if row.get("source_targets"):
@@ -319,13 +328,23 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
         raise DocumentParserException("模型未识别到可用正文", "pdf_model_recognition", "empty_recognition")
     if review_executor and control and control.context:
         await control.context.set_message("PDF 成稿终审")
-    review_stage["corrected"] += await _review_final_document(
-        result, file_path, prefix, control, review_executor, check_review,
-    )
+    (
+        review_stage["corrected"],
+        review_stage["page_levels"],
+        review_stage["full_scope_rejected"],
+        review_stage["dropped_no_change"],
+        final_failures,
+    ) = await _review_final_document(result, file_path, prefix, control, review_executor)
     if review_executor:
+        review_stage["failed_checks"].extend(final_failures)
+        registered = {item["check"] for item in review_stage["failed_checks"]}
         for page in result.metadata["final_source_check"]["unverified_pages"]:
-            if f"final-{page}" not in review_stage["failed_checks"]:
-                review_stage["failed_checks"].append(f"final-{page}-unverified")
+            # 模型声明无法核对的页只登记一个标识，不与同页的其他失败重复。
+            if f"final-{page}" not in registered:
+                requests = review_stage["page_levels"].get(str(page), {}).get("requests", 1)
+                review_stage["failed_checks"].append(
+                    _failed_check(f"final-{page}-unverified", "protocol_rejected", "model_unverified", requests)
+                )
     # 三次校对共用一个执行器，分组统计随元数据交给发布与失败快照；未选校对模型时也写入，
     # 发布时才能把三个环节记为“未启用”而不是“未记录”。
     if review_executor is not None:
@@ -356,8 +375,11 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
     return result
 
 
-async def _review_final_document(result, file_path, prefix, control, executor, check_review) -> int:
-    """所有页用同一份成稿快照，终审结束后再汇总改动。"""
+async def _review_final_document(result, file_path, prefix, control, executor) -> tuple:
+    """所有页用同一份成稿快照，终审结束后再汇总改动。
+
+    返回 (修正数, 每页级别记录, 全文范围是否被以长度超限拒绝, 每页丢弃的无差异条目数, 终审失败检查列表)。
+    """
     from pypdfium2 import PdfiumError
 
     by_page = defaultdict(list)
@@ -365,12 +387,20 @@ async def _review_final_document(result, file_path, prefix, control, executor, c
         by_page[block["page"]].append(block)
     pages = result.metadata["parsed_pages"]
     full_draft = result.markdown if len(result.markdown) <= 24_000 else None
-    headings = [{"page": block["page"], "title": block["content"][:160]} for block in result.blocks if block["type"] == "title"]
+    headings = [
+        {"page": block["page"], "title": block["content"][:160]} for block in result.blocks if block["type"] == "title"
+    ]
     blocks = {block["id"]: block for block in result.blocks}
     native_failed_pages, candidates, outcomes = [], {}, {}
+    page_levels: dict[int, dict] = {}
+    dropped_no_change: dict[int, int] = {}
+    failed_checks: list[dict] = []
+    # 全文范围在本文档被以长度超限拒绝一次后，其余页不再尝试；并发首批的页各自会发出一次被拒的全文范围请求。
+    full_scope_rejected = False
 
     async def review_page(page: int) -> None:
-        """查找本页原文候选，并让终审模型检查这一页。"""
+        """查找本页原文候选，并让终审模型从可用的最高级别开始检查，长度超限或回复截断时降级重发。"""
+        nonlocal full_scope_rejected
         if control:
             await control.check_cancelled()
         try:
@@ -383,26 +413,72 @@ async def _review_final_document(result, file_path, prefix, control, executor, c
         candidates[page] = await asyncio.to_thread(check_final_source_page, page, page_blocks, native)
         if executor is None:
             return
-        context = {"scope": "document", "markdown": full_draft} if full_draft is not None else {
+        page_context = {
             "scope": "page_with_adjacent_context",
             "page_markdown": render_document(page_blocks),
             "previous_end": render_document(by_page.get(page - 1, []))[-900:],
             "next_start": render_document(by_page.get(page + 1, []))[:900],
-            "headings": headings if len(headings) <= 100 else [item for item in headings if abs(item["page"] - page) <= 2],
+            "headings": (
+                headings if len(headings) <= 100
+                else [item for item in headings if abs(item["page"] - page) <= 2]
+            ),
         }
         joins = {}
         for block in page_blocks:
             if (join := block.get("recognition_join")) and (previous := blocks.get(join["block_id"])):
                 joins[block["id"]] = (join, previous)
 
-        async def confirm() -> int:
-            """仅保存通过协议校验的结果，异常时保留既有候选。"""
-            outcomes[page] = await review_recognition_final(
-                file_path, page, page_blocks, context, candidates[page], joins, executor,
-            )
-            return 0
-
-        await check_review(f"final-{page}", confirm())
+        level_record = page_levels[page] = {"level": None, "rejected": [], "requests": 0}
+        levels = [
+            level for level in reversed(FINAL_REVIEW_LEVELS)
+            if level != FINAL_LEVEL_FULL_DRAFT or full_draft is not None
+        ]
+        for level in levels:
+            if level == FINAL_LEVEL_FULL_DRAFT and full_scope_rejected:
+                level_record["rejected"].append(level)
+                continue
+            context = {"scope": "document", "markdown": full_draft} if level == FINAL_LEVEL_FULL_DRAFT else page_context
+            # 按级别计实际发出的请求数；级别内的协议重试不计入。
+            level_record["requests"] += 1
+            try:
+                decisions, model_rows, unverified, dropped = await review_recognition_final(
+                    file_path, page, page_blocks, context, candidates[page], joins, executor, level=level,
+                )
+            except Exception as exc:
+                # 任务剩余时间耗尽不是本页的失败，交还给任务控制结束整篇解析。
+                if control and control.remaining_seconds() <= 0:
+                    raise
+                category, reason = _review_failure_category(exc)
+                # 长度超限在任何级别都降级；回复达到输出上限只在还有更低级别时降级，最低级别维持同级重试后的失败登记。
+                downgrade = (category == "provider_error" and reason == "context_length_exceeded") or (
+                    category == "protocol_rejected" and reason == "response_truncated" and level != FINAL_LEVEL_PAGE
+                )
+                if not downgrade:
+                    level_record["level"] = level
+                    failed_checks.append(
+                        _failed_check(f"final-{page}", category, reason, level_record["requests"])
+                    )
+                    if category == "internal_error":
+                        logger.exception(f"{prefix} review=final-{page} level={level} status=failed")
+                    logger.warning(
+                        f"{prefix} review=final-{page} level={level} status=failed"
+                        f" error={type(exc).__name__} category={category} reason={reason}"
+                    )
+                    return
+                level_record["rejected"].append(level)
+                # 全文范围只有被以长度超限拒绝才让其余页跳过；回复截断按产品决定只降本页。
+                if level == FINAL_LEVEL_FULL_DRAFT and reason == "context_length_exceeded":
+                    full_scope_rejected = True
+                logger.info(f"{prefix} review=final-{page} level={level} status=downgraded reason={reason}")
+                continue
+            outcomes[page] = (decisions, model_rows, unverified)
+            level_record["level"] = level
+            dropped_no_change[page] = dropped
+            return
+        failed_checks.append(
+            _failed_check(f"final-{page}", "budget_exceeded", "context_budget_exceeded", level_record["requests"])
+        )
+        logger.warning(f"{prefix} review=final-{page} status=failed category=budget_exceeded levels={levels}")
 
     await run_pdf_workers(pages, review_page, executor.concurrency if executor else 1)
     seam_rows = check_final_page_joins(result.blocks)
@@ -464,7 +540,25 @@ async def _review_final_document(result, file_path, prefix, control, executor, c
         "unverified_pages": unverified_pages, "failed_pages": sorted(native_failed_pages),
     }
     logger.info(f"{prefix} final_source_check={result.metadata['final_source_check']}")
-    return corrected
+    levels_by_page = {str(page): record for page, record in sorted(page_levels.items())}
+    dropped_by_page = {str(page): count for page, count in sorted(dropped_no_change.items()) if count}
+    return corrected, levels_by_page, full_scope_rejected, dropped_by_page, failed_checks
+
+
+def _failed_check(check: str, category: str, reason: str, attempts: int = 1) -> dict:
+    """生成带失败类别和原因的检查记录；终审的 attempts 按级别计数、同级重试不计，其它检查恒为 1。"""
+    return {"check": check, "category": category, "reason": reason, "attempts": attempts}
+
+
+def _review_failure_category(exc: Exception) -> tuple[str, str]:
+    """把校对异常归入封闭的失败类别，并给出该类别下的具体原因。"""
+    if isinstance(exc, InvalidRecognitionResponse):
+        return "protocol_rejected", exc.reason
+    if isinstance(exc, InvalidPdfModelResponse):
+        return "protocol_rejected", "invalid_response_content"
+    if isinstance(exc, ModelRequestError):
+        return "provider_error", exc.reason
+    return "internal_error", type(exc).__name__
 
 
 def _final_review_identity(row: dict) -> tuple:

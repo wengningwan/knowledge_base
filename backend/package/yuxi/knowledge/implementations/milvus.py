@@ -33,7 +33,7 @@ from yuxi.models.providers.cache import model_cache
 from yuxi.repositories.knowledge_chunk_repository import KnowledgeChunkRepository
 from yuxi.repositories.knowledge_file_repository import KnowledgeFileRepository
 from yuxi.services.knowledge_parse_service import complete_storage_mutation
-from yuxi.services.model_usage import UsageAccount, account_record, stats_record
+from yuxi.services.model_usage import UsageAccount, account_record, stats_record, superseded_index_history
 from yuxi.utils import hashstr, logger
 from yuxi.utils.datetime_utils import utc_isoformat
 
@@ -809,12 +809,13 @@ class MilvusKB(KnowledgeBase):
             file_id=file_id,
             allowed_statuses=allowed_statuses,
             data=claim_data,
-            # 认领与进行中标记同一条语句；上一次入库留下的语义分块记录随之清除。
+            # 认领与进行中标记同一条语句；上一次入库留下的记录转入历史，合计才能算上历次入库。
             json_merge={"model_usage": {
                 "schema_version": 1, "chunking_embedding": None,
                 "embedding": stats_record(
                     {}, status="running", scope_id=processing_task_id, model=embedding_model_spec, output_applicable=False
                 ),
+                "index_history": superseded_index_history,
             }},
         )
         if claimed_record is None:

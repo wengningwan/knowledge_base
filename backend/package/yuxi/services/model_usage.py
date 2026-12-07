@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
+from datetime import UTC, datetime
 
 from yuxi.utils import logger
 from yuxi.utils.datetime_utils import utc_isoformat, utc_now
@@ -519,7 +521,12 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
             return {}
         execution = review.get("execution") if isinstance(review.get("execution"), dict) else {}
         raw_checks = review.get("failed_checks")
-        checks = [item for item in raw_checks if isinstance(item, str)] if isinstance(raw_checks, list) else []
+        # 失败检查的新形态是带 check 字段的对象，旧快照里是标识字符串；两种都按标识归类到环节。
+        checks = [
+            item["check"] if isinstance(item, dict) else item
+            for item in (raw_checks if isinstance(raw_checks, list) else [])
+            if (isinstance(item, dict) and isinstance(item.get("check"), str)) or isinstance(item, str)
+        ]
         model = str(review.get("model") or "")
         recognition = metadata.get("model_recognition")
         total_pages = recognition.get("total_pages") if isinstance(recognition, dict) else None
@@ -616,9 +623,13 @@ def unpublished_parse(snapshot, *, attempt_id, status, reason, started_at=None, 
     }
 
 
-def summarize_totals(stages: list[dict]) -> dict:
-    """对可见环节求和并给出两个下限标记；未记录、中断或无法读取的环节使合计成为下限。"""
-    visible = [item for item in stages if item.get("status") != "not_applicable"]
+def summarize_totals(stages: list[dict], *, extra: Sequence[dict] = ()) -> dict:
+    """对可见环节求和并给出两个下限标记；未记录、中断或无法读取的环节使合计成为下限。
+
+    extra 是当前版本之外有记录的尝试（历次入库、失败的结构化、未发布的解析）：参与求和与下限判定，
+    按环节点名的说明列表仍只列当前版本。
+    """
+    visible = [item for item in [*stages, *extra] if item.get("status") != "not_applicable"]
     models = [item for item in visible if item.get("kind") == "model"]
 
     def total(key):
@@ -640,10 +651,91 @@ def summarize_totals(stages: list[dict]) -> dict:
         "unknown_requests": unknown,
         "unrecorded_chunks": unrecorded,
         "unknown_stages": [item["key"] for item in models if item.get("unknown_usage_requests")],
-        "interrupted_stages": [item["key"] for item in visible if item.get("status") in {"interrupted", "unreadable"}],
-        "not_recorded_stages": [item["key"] for item in visible if item.get("status") == "not_recorded"],
-        "not_run_stages": [item["key"] for item in visible if item.get("status") == "not_run"],
+        "interrupted_stages": [item["key"] for item in stages if item.get("status") in {"interrupted", "unreadable"}],
+        "not_recorded_stages": [item["key"] for item in stages if item.get("status") == "not_recorded"],
+        "not_run_stages": [item["key"] for item in stages if item.get("status") == "not_run"],
+        "previous_unknown_requests": sum(
+            item.get("unknown_usage_requests") or 0 for item in extra if item.get("kind") == "model"
+        ),
     }
+
+
+def record_time(value) -> datetime | None:
+    """解析库内记录的 ISO 时间；列里的时间对象统一到 UTC，解析不了时为空。"""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _time_pairs(values) -> list[tuple[datetime, str]]:
+    """记录里的时间与原字符串；带与不带微秒的字符串不能直接按字面比较。"""
+    pairs = [(record_time(value), value) for value in values if isinstance(value, str)]
+    return [item for item in pairs if item[0] is not None]
+
+
+def earliest_time(values) -> str | None:
+    """取最早的时间字符串。"""
+    pairs = _time_pairs(values)
+    return min(pairs, key=lambda item: item[0])[1] if pairs else None
+
+
+def latest_time(values) -> str | None:
+    """取最晚的时间字符串。"""
+    pairs = _time_pairs(values)
+    return max(pairs, key=lambda item: item[0])[1] if pairs else None
+
+
+def sum_records(records: list[dict]) -> dict:
+    """把若干已通过校验的模型记录相加：计数、耗时与进度相加，开始取最早、结束与最近写入取最晚；
+    某个 token 字段在任一有响应的记录里未知时，相加后该字段为空。"""
+    summary = {key: sum(item[key] for item in records) for key in (*COUNT_KEYS, "returned")}
+    for key in ("call_seconds", "queue_seconds"):
+        summary[key] = round(sum(item[key] for item in records), 2)
+    for key in _ITEM_COUNT_KEYS:
+        values = [item[key] for item in records if item[key] is not None]
+        summary[key] = sum(values) if values else None
+    summary["output_applicable"] = all(item["output_applicable"] for item in records)
+    for name in _TOKEN_FIELDS.values():
+        values = [item[name] for item in records if item["responses"]]
+        summary[name] = sum(values) if values and None not in values else None
+    latest = latest_time(item["recorded_at"] for item in records)
+    summary.update(
+        kind="model",
+        status="completed",
+        scope_id=None,
+        model=None,
+        started_at=earliest_time(item["started_at"] for item in records),
+        finished_at=latest,
+        recorded_at=latest,
+    )
+    return summary
+
+
+def accumulate_record(stored, batch) -> dict:
+    """把一批用量累加到已有的累计记录上；已有记录不合法时从这一批重新开始，并留下日志。模型取这一批的。"""
+    records = [item for item in (coerce_stage_record(stored), coerce_stage_record(batch)) if item is not None]
+    if stored is not None and len(records) < 2:
+        logger.warning("[model_usage] stage=graph_vector stored_record_invalid error=accumulated_usage_reset")
+    summary = sum_records(records)
+    summary["model"] = records[-1]["model"]
+    return summary
+
+
+def superseded_index_history(usage) -> list[dict]:
+    """上一次入库留下的记录追加到历史末尾；没有发出过请求的记录不入历史。"""
+    usage = usage if isinstance(usage, dict) else {}
+    superseded = {
+        key: usage[key]
+        for key in ("embedding", "chunking_embedding")
+        if isinstance(usage.get(key), dict) and usage[key].get("calls")
+    }
+    history = usage.get("index_history") if isinstance(usage.get("index_history"), list) else []
+    return [*history, superseded] if superseded else list(history)
 
 
 def _text(value) -> str | None:

@@ -11,7 +11,13 @@ from yuxi.repositories.knowledge_base_repository import KnowledgeBaseRepository
 from yuxi.repositories.knowledge_chunk_repository import KnowledgeChunkRepository
 from yuxi.repositories.knowledge_file_repository import KnowledgeFileRepository
 from yuxi.repositories.knowledge_structure_repository import KnowledgeStructureRepository
-from yuxi.services.model_usage import COUNT_KEYS, coerce_stage_record, summarize_totals
+from yuxi.services.model_usage import (
+    coerce_stage_record,
+    earliest_time,
+    record_time,
+    sum_records,
+    summarize_totals,
+)
 from yuxi.services.task_service import tasker
 from yuxi.storage.postgres.manager import pg_manager
 from yuxi.utils.datetime_utils import utc_isoformat, utc_now
@@ -32,17 +38,19 @@ STAGES = (
     ("embedding", "入库向量化"),
     ("structure", "实验卡片结构化"),
     ("graph_extraction", "图谱抽取"),
+    ("graph_vector", "实体与关系向量化"),
 )
 LABELS = dict(STAGES)
 PARSE_STAGES = tuple(key for key, _ in STAGES[:7])
 OCR_STAGES = frozenset({"ocr_engine", "ocr_review"})
 NON_MODEL_STAGES = frozenset({"ocr_engine"})
-VECTOR_STAGES = frozenset({"chunking_embedding", "embedding"})
+VECTOR_STAGES = frozenset({"chunking_embedding", "embedding", "graph_vector"})
+# 文件行上每次入库都会被替换的两条记录；被替换后转入历史。
+INDEX_STAGES = ("embedding", "chunking_embedding")
 ACTIVE_STATUSES = frozenset({"pending", "running"})
 # 任务超时上限 6 小时再加 1 小时；进行中的记录超过这个时间按中断处理。
 STALE_AFTER = timedelta(hours=7)
-GRAPH_VECTOR_NOTE = "图谱实体与关系的向量化按知识库分批处理，一批里混合多篇文档，无法按单篇文档统计，未计入上表。"
-_TOKEN_FIELDS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens")
+_FLOOR = datetime.min.replace(tzinfo=UTC)
 
 
 def _view(key: str, status: str, record: dict | None = None) -> dict:
@@ -91,29 +99,15 @@ def _view(key: str, status: str, record: dict | None = None) -> dict:
     return view
 
 
-def _moment(value) -> datetime | None:
-    """解析库内记录的 ISO 时间；列里的时间对象统一到 UTC。"""
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
-    if not isinstance(value, str):
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
 def _stale(value) -> bool:
     """进行中的记录距今超过任务超时上限加 1 小时即视为中断；时间无法读取时同样按中断处理。"""
-    moment = _moment(value)
+    moment = record_time(value)
     return moment is None or utc_now() - moment > STALE_AFTER
 
 
-def _earliest(values) -> str | None:
-    """取最早的时间字符串；带与不带微秒的字符串不能直接按字面比较。"""
-    moments = [(_moment(value), value) for value in values if isinstance(value, str)]
-    moments = [item for item in moments if item[0] is not None]
-    return min(moments, key=lambda item: item[0])[1] if moments else None
+def _started(view: dict) -> datetime:
+    moment = record_time(view["started_at"])
+    return moment if moment is not None else _FLOOR
 
 
 def _text(value) -> str | None:
@@ -151,32 +145,13 @@ def _status_text(view: dict, graph_reasons=()) -> str:
 
 
 def _graph_record(usages: list[dict], model) -> dict:
-    """各块用量之和；某个 token 字段在任一有响应的块里未知时，汇总后该字段为空。"""
-    record = {key: sum(item[key] for item in usages) for key in (*COUNT_KEYS, "returned")}
-    for key in ("call_seconds", "queue_seconds"):
-        record[key] = round(sum(item[key] for item in usages), 2)
-    record["output_applicable"] = all(item["output_applicable"] for item in usages)
-    for name in _TOKEN_FIELDS:
-        values = [item[name] for item in usages if item["responses"]]
-        record[name] = sum(values) if values and None not in values else None
-    record.update(
-        kind="model",
-        status="completed",
-        scope_id=None,
-        model=model if isinstance(model, str) and model else None,
-        started_at=_earliest(item["started_at"] for item in usages),
-        recorded_at=_earliest(item["recorded_at"] for item in usages),
-        finished_at=None,
-        items_total=None,
-        items_done=None,
-        items_unit="块",
-        batch_size=None,
-        retried_items=None,
-    )
+    """各块用量之和；时间由各块记录推出：开始取第一块发出请求的时间，最近写入取最后一块落库的时间。"""
+    record = sum_records(usages)
+    record.update(model=model if isinstance(model, str) and model else None, items_unit="块")
     return record
 
 
-def _graph_view(chunks: list[dict], config: dict) -> tuple[dict, bool]:
+def _graph_view(chunks: list[dict], config: dict) -> dict:
     """按文件聚合各块的图谱用量；任一块的用量不合法时整环节不可读取，不聚合、不跳过。"""
     succeeded = failed = pending = unrecorded = invalid = 0
     has_usage = False
@@ -211,21 +186,26 @@ def _graph_view(chunks: list[dict], config: dict) -> tuple[dict, bool]:
     else:
         status = "completed"
     # 模型取各块用量里最近一次记录的模型标识：它反映实际抽取用的模型，不依赖知识库当前的配置。
-    floor = datetime.min.replace(tzinfo=UTC)
     latest = max(
-        (item for item in usages if item["model"]), key=lambda item: _moment(item["recorded_at"]) or floor, default=None
+        (item for item in usages if item["model"]),
+        key=lambda item: record_time(item["recorded_at"]) or _FLOOR,
+        default=None,
     )
     record = (
         _graph_record(usages, latest["model"] if latest else None)
         if usages and status not in {"unreadable", "not_requested"}
         else None
     )
+    if record:
+        # 还有分块没轮到时环节没有结束，不给结束时间。
+        record["finished_at"] = None if pending else record["finished_at"]
     view = _view("graph_extraction", status, record)
     view.update(
         items_total=len(chunks),
         items_done=succeeded,
         unrecorded_chunks=unrecorded,
-        since=record["recorded_at"] if record else None,
+        # 累计起点是第一块落库的时间，与最近写入时间不是同一个时刻。
+        since=earliest_time(item["recorded_at"] for item in usages) if record else None,
     )
     reasons = []
     if unrecorded:
@@ -235,7 +215,7 @@ def _graph_view(chunks: list[dict], config: dict) -> tuple[dict, bool]:
     if pending:
         reasons.append((pending, "待抽取"))
     view["status_text"] = _status_text(view, reasons)
-    return view, has_usage
+    return view
 
 
 def _unpublished(value) -> dict | None:
@@ -255,6 +235,43 @@ def _unpublished(value) -> dict | None:
         "reason": _text(value.get("reason")),
         "stages": views,
     }
+
+
+def _index_history_views(raw) -> list[dict]:
+    """历次入库留下的记录；被替换的进行中记录按中断列出，不能还显示进行中。"""
+    views = []
+    for entry in raw if isinstance(raw, list) else []:
+        for key in INDEX_STAGES:
+            record = entry.get(key) if isinstance(entry, dict) else None
+            if record is None:
+                continue
+            view = _stored_view(key, record, never_parsed=False)
+            if view["status"] in ACTIVE_STATUSES:
+                view["status"] = "interrupted"
+            views.append(view)
+    return views
+
+
+def _structure_view(revision, *, superseded: bool = False) -> dict:
+    """由结构化版本行得到环节视图；被更新版本替换的尝试不可能仍在进行，进行中的记录按中断列出。"""
+    raw = revision.model_usage
+    record = None if raw is None else coerce_stage_record(raw)
+    if raw is not None and record is None:
+        status = "unreadable"
+    elif revision.status == "pending":
+        fresh = record is not None and record["status"] == "running"
+        status = "running" if fresh and not _stale(revision.created_at) else "pending"
+    elif raw is None:
+        status = "not_recorded"
+    elif revision.status in {"failed", "cancelled"} and record["status"] == "running":
+        status = "interrupted"
+    else:
+        status = record["status"]
+    if superseded and status in ACTIVE_STATUSES:
+        status = "interrupted"
+    view = _view("structure", status, record)
+    view["scope_id"] = revision.revision_id
+    return view
 
 
 def _is_pdf(record) -> bool:
@@ -278,7 +295,7 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
         raise DocumentUsageNotFound(f"文件 {file_id} 不存在或不属于知识库 {kb_id}")
     kb = await KnowledgeBaseRepository().get_by_kb_id(kb_id)
     async with pg_manager.get_async_session_context() as session:
-        revision = await KnowledgeStructureRepository().latest(session, kb_id=kb_id, file_id=file_id)
+        revisions = await KnowledgeStructureRepository().list_by_file(session, kb_id=kb_id, file_id=file_id)
     chunks = await KnowledgeChunkRepository().list_graph_usage_by_file_id(file_id)
 
     # 两个参数列正常总是对象；被直接改库改坏时按空参数处理，不让读取接口报错。
@@ -304,7 +321,6 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
     )
 
     views = {}
-    has_usage = False
     for key in PARSE_STAGES:
         applicable = _parse_applicable(key, is_pdf=is_pdf, vision=vision, ocr=ocr)
         if broken or (applicable and mismatch):
@@ -348,24 +364,18 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
 
     if not (is_pdf and preset == "paper"):
         views["structure"] = _view("structure", "not_applicable")
-    elif revision is None:
+        older_structure = []
+    elif not revisions:
         views["structure"] = _view("structure", "not_run")
+        older_structure = []
     else:
-        raw = revision.model_usage
-        structure_record = None if raw is None else coerce_stage_record(raw)
-        if raw is not None and structure_record is None:
-            structure_status = "unreadable"
-        elif revision.status == "pending":
-            fresh = structure_record is not None and structure_record["status"] == "running"
-            structure_status = "running" if fresh and not _stale(revision.created_at) else "pending"
-        elif raw is None:
-            structure_status = "not_recorded"
-        elif revision.status in {"failed", "cancelled"} and structure_record["status"] == "running":
-            structure_status = "interrupted"
-        else:
-            structure_status = structure_record["status"]
-        views["structure"] = _view("structure", structure_status, structure_record)
-        views["structure"]["scope_id"] = revision.revision_id
+        views["structure"] = _structure_view(revisions[-1])
+        # 更早的版本行是一次次真实发生的结构化尝试：发出过请求的计入合计并单独列出。
+        older_structure = [
+            view
+            for view in (_structure_view(item, superseded=True) for item in revisions[:-1])
+            if view["calls"]
+        ]
 
     config = dict(kb_params or {}).get(GRAPH_CONFIG_KEY)
     if not chunks:
@@ -374,7 +384,19 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
             "graph_extraction", "not_applicable" if status == FileStatus.INDEXED else "not_run"
         )
     else:
-        views["graph_extraction"], has_usage = _graph_view(chunks, config if isinstance(config, dict) else {})
+        views["graph_extraction"] = _graph_view(chunks, config if isinstance(config, dict) else {})
+
+    raw = None if broken else stored.get("graph_vector")
+    vector_record = None if raw is None else coerce_stage_record(raw)
+    if broken or (raw is not None and vector_record is None):
+        vector_status = "unreadable"
+    elif vector_record is None:
+        # 图谱抽取不适用的文档没有实体与关系可向量化；其余情况是还没有向量化过。
+        extraction_status = views["graph_extraction"]["status"]
+        vector_status = "not_applicable" if extraction_status in {"not_applicable", "not_requested"} else "not_run"
+    else:
+        vector_status = vector_record["status"]
+    views["graph_vector"] = _view("graph_vector", vector_status, vector_record)
 
     stages = [views[key] for key, _ in STAGES]
     for view in stages:
@@ -392,6 +414,14 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
         or graph_active
         or any(view["status"] in ACTIVE_STATUSES for view in stages)
     )
+    unpublished = _unpublished(stored.get("last_unpublished_parse"))
+    # 当前版本之外有记录的尝试：被替换的入库、更早的结构化版本。没有发出过请求的不列。
+    history = [] if broken else _index_history_views(stored.get("index_history"))
+    previous = [dict(view, attempt="index") for view in history]
+    previous += [dict(view, attempt="structure") for view in older_structure]
+    previous.sort(key=_started)
+    # 合计覆盖这篇文档有记录的全部尝试，未发布的解析尝试也在内。
+    extra = [*previous, *(unpublished["stages"] if unpublished else [])]
     return {
         "schema_version": 1,
         "file_id": file_id,
@@ -399,7 +429,7 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
         "poll_after_seconds": 10 if polling else None,
         "showing_previous_parse": status in {FileStatus.PARSING, FileStatus.ERROR_PARSING} and ever_parsed,
         "stages": stages,
-        "last_unpublished_parse": _unpublished(stored.get("last_unpublished_parse")),
-        "totals": summarize_totals(stages),
-        "notes": [GRAPH_VECTOR_NOTE] if has_usage else [],
+        "last_unpublished_parse": unpublished,
+        "previous_attempts": previous,
+        "totals": summarize_totals(stages, extra=extra),
     }

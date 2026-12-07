@@ -40,9 +40,10 @@
         </div>
       </div>
       <p v-if="lowerBoundLine" class="usage-muted usage-lower-bound">合计为已知下限：{{ lowerBoundLine }}</p>
+      <p v-if="previous.length" class="usage-muted usage-lower-bound">合计包含当前版本之外有记录的尝试，明细见下方。</p>
       <section v-for="group in groups" :key="group.name" class="usage-group">
         <h4 class="usage-group-title">
-          {{ group.name }}<span v-if="group.stages.length > 1" class="usage-muted"> · {{ group.stages.length }} 个环节</span>
+          {{ group.name }}<span v-if="group.stages.length > 1" class="usage-muted"> · {{ group.stages.length }} 个类别</span>
         </h4>
         <div class="usage-cards">
           <article
@@ -68,39 +69,29 @@
           </article>
         </div>
       </section>
-      <p v-if="omitted.length" class="usage-muted usage-omitted">
-        已省略 {{ omitted.length }} 个本文档不经过的环节：{{ omitted.map((stage) => stage.label).join('、') }}
-      </p>
-      <ul class="usage-muted usage-list">
-        <li v-for="item in LEGEND" :key="item">{{ item }}</li>
-      </ul>
-      <details v-if="unpublished" class="usage-card usage-unpublished" open>
+      <details v-if="previous.length" class="usage-card usage-unpublished" open>
         <summary>
-          <span class="usage-tag" :class="tone(unpublished.status)">{{ statusLabel(unpublished.status) }}</span>
-          <span class="usage-unpublished-title">最近一次未发布的解析尝试（{{ unpublished.attempt_id?.slice(0, 4) || '—' }}）</span>
-          <span class="usage-muted">{{ unpublishedLine }}</span>
+          <span class="usage-unpublished-title">之前有记录的 {{ previous.length }} 项尝试</span>
+          <span class="usage-muted">已计入合计，不属于当前版本</span>
         </summary>
-        <table v-if="unpublished.stages.length" class="usage-table">
+        <table class="usage-table">
           <thead>
-            <tr><th>环节</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>开始时间</th><th>结束时间</th><th>状态</th></tr>
+            <tr><th>环节</th><th>状态</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>耗时</th><th>开始时间</th><th>结束时间</th></tr>
           </thead>
           <tbody>
-            <tr v-for="stage in unpublished.stages" :key="stage.key">
-              <td>{{ stage.label }}</td>
-              <td>{{ stage.calls == null ? '—' : fmt(stage.calls) }}</td>
-              <td>{{ tokenText(stage, 'input_tokens') }}</td>
-              <td>{{ stage.output_applicable === false ? '—' : tokenText(stage, 'output_tokens') }}</td>
-              <td>{{ time(stage.started_at) }}</td>
-              <td>{{ time(stage.finished_at) }}</td>
-              <td><span class="usage-tag" :class="tone(stage.status)">{{ statusLabel(stage.status) }}</span></td>
+            <tr v-for="(attempt, index) in previous" :key="`${attempt.attempt}-${index}`">
+              <td>{{ attempt.label }}</td>
+              <td><span class="usage-tag" :class="tone(attempt.status)">{{ attempt.status === 'completed' ? '完成' : statusLabel(attempt.status) }}</span></td>
+              <td>{{ attempt.calls == null ? '—' : fmt(attempt.calls) }}</td>
+              <td>{{ tokenText(attempt, 'input_tokens') }}</td>
+              <td>{{ attempt.output_applicable === false ? '—' : tokenText(attempt, 'output_tokens') }}</td>
+              <td>{{ duration(attempt.call_seconds) }}</td>
+              <td>{{ time(attempt.started_at) }}</td>
+              <td>{{ time(attempt.finished_at) }}</td>
             </tr>
           </tbody>
         </table>
-        <p v-else class="usage-muted usage-unpublished-empty">这次尝试没有发出任何模型请求。</p>
       </details>
-      <ul v-if="data.notes?.length" class="usage-muted usage-list">
-        <li v-for="(note, index) in data.notes" :key="index"><Info :size="14" /><span>{{ note }}</span></li>
-      </ul>
     </template>
   </div>
 </template>
@@ -108,7 +99,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import dayjs from 'dayjs'
-import { Info, RefreshCw } from '@lucide/vue'
+import { RefreshCw } from '@lucide/vue'
 import { documentApi } from '@/apis/knowledge_api'
 
 const props = defineProps({
@@ -119,14 +110,33 @@ const props = defineProps({
   fileStatus: { type: String, default: '' }
 })
 
-// 分组由前端按环节键固定映射，接口不返回分组。
+// 分组由前端按环节键固定映射，接口不返回分组。接口按细分环节返回，页面按类别展示。
 const GROUPS = [
-  ['解析', ['ocr_engine', 'ocr_review', 'model_recognition', 'recognition_page_review', 'recognition_seam', 'recognition_final', 'figure_analysis']],
-  ['入库', ['chunking_embedding', 'embedding']],
+  ['解析', ['ocr_engine', 'model_recognition', 'review', 'figure_analysis']],
+  ['入库', ['indexing']],
   ['结构化', ['structure']],
-  ['图谱', ['graph_extraction']]
+  ['图谱', ['graph']]
 ]
-const VECTOR_STAGES = ['chunking_embedding', 'embedding']
+// 校对把两条链路的复核环节并成一张卡片：OCR 模型复核，或逐页校对、跨页接缝、成稿终审。
+// 入库把两种向量化并成一张卡片，图谱把抽取与向量化并成一张卡片。
+const CATEGORY_OF = {
+  ocr_review: 'review',
+  recognition_page_review: 'review',
+  recognition_seam: 'review',
+  recognition_final: 'review',
+  chunking_embedding: 'indexing',
+  embedding: 'indexing',
+  graph_extraction: 'graph',
+  graph_vector: 'graph'
+}
+const CATEGORY_LABELS = { review: '校对', indexing: '入库向量化', graph: '图谱' }
+// 类别在页面上的名称与接口名称不同处在此覆盖。
+const LABEL_OVERRIDES = { structure: '实验卡片' }
+// 合并时逐成员相加的计数；全部未知时保持未知，不把 null 当成 0。
+const MERGED_FIELDS = [
+  'calls', 'responses', 'failed_requests', 'returned', 'truncated_responses', 'rejected_responses', 'cache_hits',
+  'input_tokens', 'call_seconds', 'queue_seconds', 'unknown_usage_requests', 'unrecorded_chunks'
+]
 const SKIPPED = ['not_run', 'not_requested', 'not_recorded']
 const STATUS_META = {
   incomplete: ['部分完成', 'warning'],
@@ -145,12 +155,6 @@ const IDLE_STATUS_TEXT = {
   not_requested: '知识库没有选择该环节使用的模型',
   not_recorded: '处理于用量统计上线之前，没有用量记录'
 }
-const LEGEND = [
-  '≥ 已知下限：有请求或分块没取得用量',
-  '— 没有数据',
-  '未知 请求已发出，但用量没有取得',
-  '耗时为各次调用相加，并发请求会重复计时'
-]
 
 const data = ref(null)
 const loading = ref(false)
@@ -160,19 +164,27 @@ let timer = null
 let disposed = false
 
 const stages = computed(() => data.value?.stages || [])
-const byKey = (keys) => stages.value.filter((stage) => keys.includes(stage.key))
+const categories = computed(() => mergeByCategory(stages.value))
 
 const groups = computed(() =>
   GROUPS
-    .map(([name, keys]) => ({ name, stages: byKey(keys).filter((stage) => stage.status !== 'not_applicable') }))
+    .map(([name, keys]) => ({
+      name,
+      // 类别按分组给定的顺序展示，不沿用接口的环节顺序。
+      stages: keys
+        .map((key) => categories.value.find((stage) => stage.key === key))
+        .filter((stage) => stage && stage.status !== 'not_applicable')
+    }))
     .filter((group) => group.stages.length)
 )
-const omitted = computed(() => stages.value.filter((stage) => stage.status === 'not_applicable'))
-const applicable = computed(() => stages.value.filter((stage) => stage.status !== 'not_applicable'))
-const unpublished = computed(() => data.value?.last_unpublished_parse || null)
-// 每个环节的说明与小区块只推导一次，模板按环节键取用。
+const applicable = computed(() => categories.value.filter((stage) => stage.status !== 'not_applicable'))
+// 当前版本之外有记录的尝试（被替换的入库、更早的结构化版本）：单独列出，已计入合计。
+const previous = computed(() =>
+  (data.value?.previous_attempts || []).map((view) => ({ ...view, label: LABEL_OVERRIDES[view.key] || view.label }))
+)
+// 每个类别的说明与小区块只推导一次，模板按类别键取用。
 const cards = computed(() =>
-  Object.fromEntries(stages.value.map((stage) => [stage.key, { lines: describe(stage), blocks: blocks(stage) }]))
+  Object.fromEntries(categories.value.map((stage) => [stage.key, { lines: describe(stage), blocks: blocks(stage) }]))
 )
 
 // 适用环节都没有任何已记录的调用，且至少有一个未记录（含上线前抽取的分块）时，整份文档没有任何用量。
@@ -182,40 +194,35 @@ const allUnrecorded = computed(
     applicable.value.every((stage) => stage.calls == null) &&
     applicable.value.some((stage) => stage.status === 'not_recorded' || stage.unrecorded_chunks > 0)
 )
-// “已经执行或未记录”的环节让空数值显示为未知；尚未执行与未启用不算。
-const UNEXECUTED = ['not_run', 'not_requested']
-const executed = computed(() => applicable.value.some((stage) => !UNEXECUTED.includes(stage.status)))
-const outputExecuted = computed(() =>
-  applicable.value.some((stage) => !UNEXECUTED.includes(stage.status) && stage.output_applicable !== false)
-)
-
 const kpis = computed(() => {
   const totals = data.value?.totals || {}
   const callPrefix = totals.calls_is_lower_bound ? '≥' : ''
   const tokenPrefix = totals.tokens_is_lower_bound ? '≥' : ''
   const calls = totals.calls
   return [
-    { label: '模型调用次数', value: calls == null ? (executed.value ? '未知' : '—') : `${callPrefix}${fmt(calls)}` },
-    { label: '调用耗时合计', value: calls == null ? (executed.value ? '未知' : '—') : `${callPrefix}${duration(totals.call_seconds)}` },
-    { label: '输入 token', value: totals.input_tokens == null ? (executed.value ? '未知' : '—') : `${tokenPrefix}${fmt(totals.input_tokens)}` },
-    { label: '输出 token', value: totals.output_tokens == null ? (outputExecuted.value ? '未知' : '—') : `${tokenPrefix}${fmt(totals.output_tokens)}` }
+    { label: '模型调用次数', value: calls == null ? '—' : `${callPrefix}${fmt(calls)}` },
+    { label: '调用耗时合计', value: calls == null ? '—' : `${callPrefix}${duration(totals.call_seconds)}` },
+    { label: '输入 token', value: totals.input_tokens == null ? '—' : `${tokenPrefix}${fmt(totals.input_tokens)}` },
+    { label: '输出 token', value: totals.output_tokens == null ? '—' : `${tokenPrefix}${fmt(totals.output_tokens)}` }
   ]
 })
 
-const labelOf = (key) => stages.value.find((stage) => stage.key === key)?.label || key
+const labelOf = (key) => categories.value.find((stage) => stage.key === (CATEGORY_OF[key] || key))?.label || CATEGORY_LABELS[key] || key
 
 const lowerBoundLine = computed(() => {
   const totals = data.value?.totals || {}
   if (!totals.tokens_is_lower_bound && !totals.calls_is_lower_bound) return ''
   const parts = []
-  for (const stage of stages.value) {
+  for (const stage of categories.value) {
     if (stage.unknown_usage_requests > 0) parts.push(`${stage.unknown_usage_requests} 次请求未取得用量（${stage.label}）`)
   }
   if (totals.unrecorded_chunks > 0) parts.push(`${totals.unrecorded_chunks} 个分块未记录用量（图谱抽取）`)
-  for (const key of totals.interrupted_stages || []) parts.push(`${labelOf(key)}中断，未落库的用量未记录`)
-  for (const key of totals.not_recorded_stages || []) parts.push(`${labelOf(key)}未记录`)
-  if (totals.not_run_stages?.length) parts.push(`尚未执行：${totals.not_run_stages.map(labelOf).join('、')}。`)
-  return parts.join('；')
+  if (totals.previous_unknown_requests > 0) parts.push(`此前的尝试里有 ${totals.previous_unknown_requests} 次请求未取得用量`)
+  // 同一类别的多个环节可能同时在列表里，按类别名称去重后再列出。
+  for (const label of new Set((totals.interrupted_stages || []).map(labelOf))) parts.push(`${label}中断，未落库的用量未记录`)
+  // 处理于统计上线之前的环节不逐个解释，图例里的“≥”已经说明含义。
+  if (totals.not_run_stages?.length) parts.push(`尚未执行：${[...new Set(totals.not_run_stages.map(labelOf))].join('、')}。`)
+  return parts.length ? parts.join('；') : ''
 })
 
 const headerLine = computed(() => {
@@ -229,15 +236,6 @@ const headerLine = computed(() => {
     const latest = updates.reduce((newest, moment) => (moment.isAfter(newest) ? moment : newest))
     parts.push(`最后更新 ${latest.format('YYYY-MM-DD HH:mm')}`)
   }
-  return parts.join(' · ')
-})
-
-const unpublishedLine = computed(() => {
-  const attempt = unpublished.value
-  if (!attempt) return ''
-  const parts = [`开始 ${time(attempt.started_at)}`, `${time(attempt.ended_at)} 结束`]
-  if (attempt.reason) parts.push(attempt.reason)
-  parts.push('不计入上面的合计')
   return parts.join(' · ')
 })
 
@@ -263,6 +261,68 @@ function tone(status) {
   return STATUS_META[status]?.[1] || 'gray'
 }
 
+// 按类别合并环节：同类别的环节合成一条，键与类别相同的单个环节原样保留。
+function mergeByCategory(items) {
+  const members = new Map()
+  for (const stage of items) {
+    const key = CATEGORY_OF[stage.key] || stage.key
+    members.set(key, [...(members.get(key) || []), stage])
+  }
+  return [...members].map(([key, group]) => {
+    const label = CATEGORY_LABELS[key] || LABEL_OVERRIDES[key] || group[0].label
+    return group.length === 1 && group[0].key === key ? { ...group[0], label } : mergeStage(key, label, group)
+  })
+}
+
+// 合并同类别的环节：本文档不经过的成员不参与，数值取各成员之和，时间取最早开始与最晚结束。
+function mergeStage(key, label, items) {
+  const members = items.filter((stage) => stage.status !== 'not_applicable')
+  if (!members.length) return { ...items[0], key, label, status: 'not_applicable' }
+  const active = members.some((stage) => stage.status === 'running' || stage.status === 'pending')
+  const view = { ...members[0], key, label, status: mergeStatus(members) }
+  for (const field of MERGED_FIELDS) view[field] = sumField(members, field)
+  view.output_applicable = members.some((stage) => stage.output_applicable !== false)
+  view.output_tokens = sumField(members.filter((stage) => stage.output_applicable !== false), 'output_tokens')
+  // 模型取第一个非空成员的：首个成员可能没有模型而后面有。
+  view.model = members.map((stage) => stage.model).find(Boolean) || null
+  // “N 次请求未取得用量”按类别合计生成（完成的成员也可能有）；其余说明取未完成成员的。
+  const notes = members
+    .filter((stage) => stage.status !== 'completed')
+    .flatMap((stage) => (stage.status_text || '').split('；'))
+    .filter((text) => text && !/^\d+ 次请求未取得用量$/.test(text))
+  view.status_text = [view.unknown_usage_requests > 0 ? `${view.unknown_usage_requests} 次请求未取得用量` : '', ...new Set(notes)]
+    .filter(Boolean)
+    .join('；')
+  // 页数、条目数等属于单个环节，合并后不再展示。
+  view.pages = view.items_total = view.items_done = view.items_unit = view.batch_size = view.retried_items = view.since = null
+  view.scope_id = null
+  view.started_at = edgeTime(members, 'started_at', (moment, chosen) => moment.isBefore(chosen))
+  // 还有成员在进行时类别没有结束，不给结束时间。
+  view.finished_at = active ? null : edgeTime(members, 'finished_at', (moment, chosen) => moment.isAfter(chosen))
+  return view
+}
+
+// 仍在进行的成员优先于已结束的失败；全部完成才算完成，有成员未执行或未记录按部分完成。
+function mergeStatus(members) {
+  const statuses = members.map((stage) => stage.status)
+  for (const status of ['running', 'pending', 'failed', 'interrupted', 'unreadable', 'cancelled', 'incomplete']) {
+    if (statuses.includes(status)) return status
+  }
+  if (statuses.every((item) => item === 'completed')) return 'completed'
+  if (statuses.includes('completed')) return 'incomplete'
+  return ['not_recorded', 'not_run', 'not_requested'].find((status) => statuses.includes(status)) || statuses[0]
+}
+
+function sumField(members, field) {
+  const values = members.map((stage) => stage[field]).filter((value) => Number.isFinite(value))
+  return values.length ? values.reduce((total, value) => total + value, 0) : null
+}
+
+function edgeTime(members, field, keep) {
+  const moments = members.map((stage) => stage[field]).filter(Boolean).map(dayjs).filter((moment) => moment.isValid())
+  return moments.length ? moments.reduce((chosen, moment) => (keep(moment, chosen) ? moment : chosen)).toISOString() : null
+}
+
 function statusLabel(status) {
   return STATUS_META[status]?.[0] || status
 }
@@ -277,23 +337,11 @@ function progress(stage) {
       return `${total} 页${stage.retried_items > 0 ? `，其中 ${stage.retried_items} 页重试` : ''}`
     case 'figure_analysis':
       return Number.isFinite(total) ? `${total} 张图片` : ''
-    case 'embedding':
-      if (!Number.isFinite(total)) return ''
-      if (stage.status === 'running') return `${batch(stage)}已入库 ${stage.items_done ?? 0} / ${total} 块`
-      return `${batch(stage)}共 ${total} 块`
     case 'structure':
-      if (stage.status === 'pending' && props.fileStatus === 'indexing') return '入库完成后自动开始'
-      return stage.scope_id ? `当前版本 ${stage.scope_id.slice(0, 6)}` : ''
-    case 'graph_extraction':
-      if (!Number.isFinite(total)) return ''
-      return `已抽取 ${stage.items_done ?? 0} / ${total} 块${stage.since ? ` · 自 ${time(stage.since, 'MM-DD HH:mm')} 起累计` : ''}`
+      return stage.status === 'pending' && props.fileStatus === 'indexing' ? '入库完成后自动开始' : ''
     default:
       return Number.isFinite(total) && stage.items_unit ? `共 ${total} ${stage.items_unit}` : ''
   }
-}
-
-function batch(stage) {
-  return Number.isFinite(stage.batch_size) ? `批大小 ${stage.batch_size} · ` : ''
 }
 
 function describe(stage) {
@@ -301,7 +349,6 @@ function describe(stage) {
   if (stage.status_text) lines.push(stage.status_text)
   else if (IDLE_STATUS_TEXT[stage.status]) lines.push(IDLE_STATUS_TEXT[stage.status])
   if (stage.kind === 'non_model') lines.push('不调用大模型，没有 token 用量')
-  else if (VECTOR_STAGES.includes(stage.key)) lines.push('向量模型无输出 token')
   return lines
 }
 
@@ -311,7 +358,7 @@ function tokenText(stage, field) {
     const lower = stage.status === 'interrupted' || stage.unknown_usage_requests > 0 || stage.unrecorded_chunks > 0
     return `${lower ? '≥' : ''}${fmt(value)}`
   }
-  return !SKIPPED.includes(stage.status) && stage.calls > 0 ? '未知' : '—'
+  return '—'
 }
 
 function callNote(stage) {
@@ -554,24 +601,6 @@ onBeforeUnmount(() => {
   &.gray { background: var(--gray-100); color: var(--color-text-secondary); }
 }
 
-.usage-omitted {
-  margin: 12px 0 0;
-}
-
-.usage-list {
-  display: grid;
-  gap: 4px;
-  margin: 12px 0 0;
-  padding: 0;
-  list-style: none;
-
-  li {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-  }
-}
-
 .usage-unpublished {
   margin-top: 12px;
 
@@ -600,10 +629,6 @@ onBeforeUnmount(() => {
     text-align: left;
     border-bottom: 1px solid var(--gray-150);
   }
-}
-
-.usage-unpublished-empty {
-  margin: 8px 0 0;
 }
 
 .usage-muted {

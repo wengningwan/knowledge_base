@@ -54,7 +54,9 @@ class MilvusGraphVectorStore:
         embedding_model_spec: str,
         record_type: str,
         records: list[dict[str, Any]],
+        account=None,
     ) -> None:
+        """写入一批实体或三元组的向量；传入记账对象时按每一次向量化请求记录用量。"""
         if not records:
             return
         embedding_info = model_cache.get_model_info(embedding_model_spec)
@@ -68,7 +70,7 @@ class MilvusGraphVectorStore:
         else:
             raise ValueError(f"Unsupported graph vector record type: {record_type}")
 
-        embed = self._get_embedding_function(embedding_model_spec)
+        embed = self._get_embedding_function(embedding_model_spec, account=account)
         embeddings = await embed([record["content"] for record in records])
         if record_type == "entity":
             await asyncio.to_thread(self._upsert_entities, collection, records, embeddings)
@@ -141,10 +143,10 @@ class MilvusGraphVectorStore:
                 logger.error(f"Failed to drop Milvus graph collection {collection_name}: {exc}")
                 raise
 
-    def _get_embedding_function(self, embedding_model_spec: str):
+    def _get_embedding_function(self, embedding_model_spec: str, *, account=None):
         model = select_embedding_model(embedding_model_spec)
         batch_size = int(getattr(model, "batch_size", 40) or 40)
-        return partial(model.abatch_encode, batch_size=batch_size)
+        return partial(model.abatch_encode, batch_size=batch_size, account=account)
 
     async def _search_graph_collection(
         self,

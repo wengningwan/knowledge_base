@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from typing import Any
 
 import json_repair
@@ -95,6 +96,7 @@ class LLMGraphExtractor(GraphExtractor):
         prompt = self._build_prompt(text)
         if account is not None:
             account.record_call()
+        started = time.monotonic()
         try:
             response = await model.call(prompt, stream=False)
         except asyncio.CancelledError:
@@ -106,6 +108,10 @@ class LLMGraphExtractor(GraphExtractor):
             if account is not None:
                 account.record_failure()
             raise
+        finally:
+            # 在途被取消的那一次同样已经占用模型，耗时照记。
+            if account is not None:
+                account.add_call_seconds(time.monotonic() - started)
         if account is not None:
             info = getattr(model, "info", None)
             provider_type = info.get("provider_type") if isinstance(info, dict) else getattr(info, "provider_type", None)

@@ -29,7 +29,7 @@ from yuxi.storage.neo4j import (
     safe_neo4j_label,
 )
 from yuxi.storage.postgres.manager import pg_manager
-from yuxi.services.model_usage import UsageAccount, chunk_usage_record
+from yuxi.services.model_usage import UsageAccount, account_record, accumulate_record, chunk_usage_record
 from yuxi.utils import logger
 from yuxi.utils.datetime_utils import utc_isoformat
 
@@ -412,14 +412,26 @@ class MilvusGraphService:
             record_ids = [record["id"] for record in records]
             try:
                 graph_vector_store = await self.get_graph_vector_store()
-                await complete_storage_mutation(
-                    graph_vector_store.upsert_graph_records(
-                        kb_id=kb_id,
-                        embedding_model_spec=kb.embedding_model_spec,
-                        record_type=record_type,
-                        records=records,
-                    )
-                )
+                # 向量化按文档分开发请求：一次请求只含一篇文档的文本，用量才能按文档精确记入。
+                groups: dict[str, list] = {}
+                for record in records:
+                    groups.setdefault(record["file_id"], []).append(record)
+                for owner_file_id, group in groups.items():
+                    account = UsageAccount(output_applicable=False)
+                    try:
+                        await complete_storage_mutation(graph_vector_store.upsert_graph_records(
+                            kb_id=kb_id,
+                            embedding_model_spec=kb.embedding_model_spec,
+                            record_type=record_type,
+                            records=group,
+                            account=account,
+                        ))
+                    finally:
+                        # 成功与否都已占用模型；用量写不进去只记日志，不影响图谱构建。
+                        if account.calls:
+                            await self._record_vector_usage(
+                                kb_id, owner_file_id, account, kb.embedding_model_spec, len(group)
+                            )
                 await self.graph_repo.mark_vector_records_indexed(
                     record_type=record_type,
                     record_ids=record_ids,
@@ -667,6 +679,26 @@ class MilvusGraphService:
             raise
         except Exception as exc:
             logger.warning(f"[model_usage] chunk_id={chunk_id} usage_write_failed error={type(exc).__name__}")
+
+    async def _record_vector_usage(
+        self, kb_id: str, file_id: str, account: UsageAccount, model_spec: str, count: int
+    ) -> None:
+        """把一篇文档一批实体或关系的向量化用量累加到文件行；并发批次在文件行锁下依次相加。"""
+        record = account_record(
+            account, status="completed", model=model_spec, items_total=count, finished_at=utc_isoformat()
+        )
+        try:
+            await KnowledgeFileRepository().merge_model_usage(
+                kb_id=kb_id,
+                file_id=file_id,
+                patch={"graph_vector": lambda current: accumulate_record(
+                    current.get("graph_vector") if isinstance(current, dict) else None, record
+                )},
+            )
+        except Exception as exc:
+            logger.error(
+                f"[model_usage] file_id={file_id} stage=graph_vector usage_write_failed error={type(exc).__name__}"
+            )
 
     def write_chunk_graph(
         self,

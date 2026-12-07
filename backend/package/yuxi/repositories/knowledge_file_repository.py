@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yuxi.storage.postgres.manager import pg_manager
 from yuxi.storage.postgres.models_business import TaskRecord
 from yuxi.storage.postgres.models_knowledge import KnowledgeFile
+from yuxi.services.model_usage import superseded_index_history
 from yuxi.utils import logger
 from yuxi.utils.datetime_utils import utc_now
 
@@ -27,11 +28,17 @@ KB_FILE_STATS_CACHE_TTL = 10
 
 
 def merge_json_object(current, patch) -> dict:
-    """合并 JSON 对象的顶层键；补丁里值为 None 的键表示删除，其余键整体替换。"""
+    """合并 JSON 对象的顶层键；补丁里值为 None 的键表示删除，其余键整体替换。
+
+    值为函数时在行锁下以合并前的整个对象调用，返回值作为该键的新值：追加历史、累加计数这类
+    依赖现有内容的写入必须走这里，否则并发写会互相覆盖。
+    """
     merged = dict(current) if isinstance(current, dict) else {}
     for key, value in patch.items():
         if value is None:
             merged.pop(key, None)
+        elif callable(value):
+            merged[key] = value(current)
         else:
             merged[key] = value
     return merged
@@ -112,11 +119,15 @@ class KnowledgeFileRepository:
                 record.status = "parsed"
                 record.chunk_count = record.token_count = 0
                 record.error_message = None
-                # 分块与向量已被调用方删除，入库向量化的用量随之失效；列为空时保持为空，不造出没有版本号的坏信封。
+                # 分块与向量已被调用方删除，当前入库记录随之失效：发出过请求的转入历史，合计仍然算数；
+                # 列为空时保持为空，不造出没有版本号的坏信封。
                 usage = dict(record.model_usage) if isinstance(record.model_usage, dict) else None
                 if usage is not None:
+                    history = superseded_index_history(usage)
                     for key in ("embedding", "chunking_embedding"):
                         usage.pop(key, None)
+                    if history:
+                        usage["index_history"] = history
                     record.model_usage = usage
             await session.flush()
             return True
