@@ -9,11 +9,11 @@
           </button>
         </section>
         <section>
-          <button class="review-nav" type="button" :class="{ 'is-active': view === 'review' }" @click="changeView('review')">
+          <button class="review-nav" type="button" :disabled="savingParameters" :class="{ 'is-active': view === 'review' }" @click="changeView('review')">
             人工校对<span v-if="pendingCount"> · {{ pendingCount }}</span>
           </button>
           <div class="review-children" role="group" aria-label="校对类别">
-            <button v-for="topic in reviewTopics" :key="topic.key" type="button" :disabled="correctionQueue?.saving"
+            <button v-for="topic in reviewTopics" :key="topic.key" type="button" :disabled="correctionQueue?.saving || savingParameters"
               :aria-current="view === 'review' && reviewTopic === topic.key ? 'page' : undefined" @click="openReviewTopic(topic.key)">
               {{ topic.label }}
             </button>
@@ -27,6 +27,7 @@
       v-show="view === 'review'"
       ref="correctionQueue"
       v-model:topic="reviewTopic"
+      :visible="view === 'review'"
       :paper="paper"
       :snapshot="snapshot"
       :can-manage="canManage"
@@ -44,39 +45,43 @@
           <a-select v-if="observationOptions.length > 1" class="observation-picker" :value="activeObservation?.value"
             :options="observationOptions" aria-label="选择观测结果" @change="chooseObservation" />
           <article v-for="item in visibleObservations" :key="item.observation_id" class="data-row">
-            <header>
-              <h3>{{ observationTitle(item) }}</h3>
-            </header>
-            <template v-if="hasCorrection(item)">
-              <p v-if="!usableLinks(item).length" class="muted">该观测的记录已排除。</p>
-              <dl v-else class="reviewed-values">
-                <template v-for="record in usableLinks(item)" :key="record.record_id">
-                  <dt>
-                    {{ experimentLabel(record.metric) }}<small v-if="record.sample">{{ record.sample }}</small>
-                    <small v-if="reviewStatus[record.status]">{{ reviewStatus[record.status] }}</small>
-                  </dt>
-                  <dd><ExperimentStructureFields :value="{ result: record.result, method: record.test, conditions: record.conditions }" :names="names"
-                    :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" /></dd>
-                </template>
-              </dl>
-              <details>
-                <summary>查看原提取内容</summary>
-                <ExperimentStructureFields :value="item" :names="names" :active-row="selection.rowId"
-                  :bindings="linkedFields(item)" @source="openFieldSource(item, $event)" />
-              </details>
-            </template>
-            <ExperimentStructureFields v-else :value="observationFields(item)" :names="names" :active-row="selection.rowId"
-              :bindings="linkedFields(item)" @source="openFieldSource(item, $event)" />
-            <div v-if="canManage && usableLinks(item).length" class="record-actions">
-              <div v-for="record in usableLinks(item)" :key="record.record_id">
-                <button type="button" class="text-link" @click="openEditor(record)">修改<template v-if="usableLinks(item).length > 1"> {{ experimentLabel(record.metric) }}{{ record.sample ? ' · ' + record.sample : '' }}</template></button>
+            <PaperRecordParameters v-if="parameters.editable" v-bind="recordParameters('observations', item, item, observationTitle(item))"
+              @source="openFieldSource(item, $event)" @clear-source="clearParameterSource" />
+            <template v-else>
+              <header>
+                <h3>{{ observationTitle(item) }}</h3>
+              </header>
+              <template v-if="hasCorrection(item)">
+                <p v-if="!usableLinks(item).length" class="muted">该观测的记录已排除。</p>
+                <dl v-else class="reviewed-values">
+                  <template v-for="record in usableLinks(item)" :key="record.record_id">
+                    <dt>
+                      {{ experimentLabel(record.metric) }}<small v-if="record.sample">{{ record.sample }}</small>
+                      <small v-if="reviewStatus[record.status]">{{ reviewStatus[record.status] }}</small>
+                    </dt>
+                    <dd><ExperimentStructureFields :value="{ result: record.result, method: record.test, conditions: record.conditions }" :names="names"
+                      :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" /></dd>
+                  </template>
+                </dl>
+                <details>
+                  <summary>查看原提取内容</summary>
+                  <ExperimentStructureFields :value="item" :names="names" :active-row="selection.rowId"
+                    :bindings="linkedFields(item)" @source="openFieldSource(item, $event)" />
+                </details>
+              </template>
+              <ExperimentStructureFields v-else :value="observationFields(item)" :names="names" :active-row="selection.rowId"
+                :bindings="linkedFields(item)" @source="openFieldSource(item, $event)" />
+              <div v-if="canManage && usableLinks(item).length" class="record-actions">
+                <div v-for="record in usableLinks(item)" :key="record.record_id">
+                  <button type="button" class="text-link" @click="openEditor(record)">编辑<template v-if="usableLinks(item).length > 1"> {{ experimentLabel(record.metric) }}{{ record.sample ? ' · ' + record.sample : '' }}</template></button>
+                </div>
               </div>
-            </div>
+            </template>
           </article>
           <article v-for="record in visibleManualMeasurements" :key="record.record_id" class="data-row">
             <header>
               <h3>{{ [record.sample, experimentLabel(record.metric)].filter(Boolean).join(' · ') }}</h3>
-              <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
+              <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">编辑</button>
             </header>
             <ExperimentStructureFields :value="{ result: record.result, conditions: record.conditions, method: record.test }" :names="names"
               :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" />
@@ -92,40 +97,41 @@
             </div>
             <template v-for="item in selectedItems(collection)" :key="chosenIndex(collection)">
               <article class="data-row">
-                <header>
-                  <h3 v-if="collection === 'series_sets'">
+                <PaperRecordParameters
+                  v-bind="recordParameters(collection, item, readingFields(collection, item), collection === 'document' ? '论文信息' : recordTitle(collection, item))"
+                  @source="openFieldSource(item, $event)" @clear-source="clearParameterSource">
+                  <template v-if="collection === 'series_sets'" #title>
                     <button type="button" class="text-link curve-source-trigger" :aria-pressed="selection.curveId === item.series_set_id"
                       @click="openCurveSource(item)">{{ recordTitle(collection, item) }}</button>
-                  </h3>
-                  <h3 v-else>{{ collection === 'document' ? '论文信息' : recordTitle(collection, item) }}</h3>
-                </header>
-                <ExperimentCurvePreview v-if="collection === 'series_sets'" :key="item.series_set_id" :curve="item" :names="names" />
-                <ExperimentStructureFields :value="readingFields(collection, item)" :names="names" :active-row="selection.rowId" :bindings="linkedFields(item)"
-                  @source="openFieldSource(item, $event)" />
+                  </template>
+                  <template v-if="collection === 'series_sets'" #preview>
+                    <ExperimentCurvePreview :key="item.series_set_id" :curve="item" :names="names" />
+                  </template>
+                </PaperRecordParameters>
               </article>
               <template v-if="collection === 'synthesis_routes'">
                 <article v-for="step in item.operations" :key="step.operation_id" class="data-row">
-                  <header>
-                    <h3>{{ step.sequence }}. {{ step.operation_labels?.map(experimentLabel).join('、') || step.label || experimentLabel(step.operation_type) }}</h3>
-                  </header>
-                  <ExperimentStructureFields :value="stepFields(step)" :names="names" :active-row="selection.rowId"
-                    :bindings="linkedFields(step)" @source="openFieldSource(step, $event)" />
-                  <dl v-if="hasCorrection(step)" class="reviewed-values">
-                    <template v-for="record in usableLinks(step)" :key="record.record_id">
-                      <dt>{{ record.sample }}</dt>
-                      <dd>
-                        {{ experimentLabel(record.metric) }}<small v-if="reviewStatus[record.status]">{{ reviewStatus[record.status] }}</small>
-                        <ExperimentStructureFields :value="{ method: record.test, conditions: record.conditions }" :names="names"
-                          :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" />
-                      </dd>
-                    </template>
-                  </dl>
-                  <p v-if="hasCorrection(step) && !usableLinks(step).length" class="muted">该步骤的样品记录已排除。</p>
-                  <div v-if="canManage && usableLinks(step).length" class="record-actions">
-                    <div v-for="record in usableLinks(step)" :key="record.record_id">
-                      <button type="button" class="text-link" @click="openEditor(record)">修改 {{ record.sample }}</button>
+                  <PaperRecordParameters
+                    v-bind="recordParameters('operations', step, stepFields(step), stepTitle(step))"
+                    @source="openFieldSource(step, $event)" @clear-source="clearParameterSource" />
+                  <template v-if="!parameters.editable">
+                    <dl v-if="hasCorrection(step)" class="reviewed-values">
+                      <template v-for="record in usableLinks(step)" :key="record.record_id">
+                        <dt>{{ record.sample }}</dt>
+                        <dd>
+                          {{ experimentLabel(record.metric) }}<small v-if="reviewStatus[record.status]">{{ reviewStatus[record.status] }}</small>
+                          <ExperimentStructureFields :value="{ method: record.test, conditions: record.conditions }" :names="names"
+                            :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" />
+                        </dd>
+                      </template>
+                    </dl>
+                    <p v-if="hasCorrection(step) && !usableLinks(step).length" class="muted">该步骤的样品记录已排除。</p>
+                    <div v-if="canManage && usableLinks(step).length" class="record-actions">
+                      <div v-for="record in usableLinks(step)" :key="record.record_id">
+                        <button type="button" class="text-link" @click="openEditor(record)">编辑</button>
+                      </div>
                     </div>
-                  </div>
+                  </template>
                 </article>
               </template>
             </template>
@@ -135,7 +141,7 @@
             <article v-for="record in manualPreparation" :key="record.record_id" class="data-row">
               <header>
                 <h3>{{ [record.sample, experimentLabel(record.metric)].filter(Boolean).join(' · ') }}</h3>
-                <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">修改</button>
+                <button v-if="canManage" type="button" class="text-link" @click="openEditor(record)">编辑</button>
               </header>
               <ExperimentStructureFields :value="{ conditions: record.conditions, method: record.test }" :names="names"
                 :active-row="selection.rowId" :evidence-ids="record.evidence_ids" @source="openFieldSource(record, $event)" />
@@ -162,7 +168,7 @@
       </aside>
     </div>
 
-    <a-modal :open="editorOpen" title="修改实验记录" :width="1000" :footer="null" :mask-closable="false"
+    <a-modal :open="editorOpen" title="编辑实验记录" :width="1000" :footer="null" :mask-closable="false"
       :closable="!reviewEditor?.saving" :keyboard="!reviewEditor?.saving" destroy-on-close @cancel="closeEditor">
       <ExperimentReviewWorkspace v-if="editorOpen" ref="reviewEditor" :snapshot="snapshot" :can-manage="canManage"
         :save-review="saveReview" editor-only @saved="onSaved" @cancel="closeEditor" />
@@ -171,7 +177,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, reactive, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
 import {
@@ -182,12 +188,15 @@ import ExperimentCorrectionQueue from './ExperimentCorrectionQueue.vue'
 import ExperimentCurvePreview from './ExperimentCurvePreview.vue'
 import ExperimentReviewWorkspace from './ExperimentReviewWorkspace.vue'
 import ExperimentStructureFields from './ExperimentStructureFields.vue'
+import PaperRecordParameters from './PaperRecordParameters.vue'
 
 const props = defineProps({
   paper: { type: Object, required: true },
   snapshot: { type: Object, required: true },
   canManage: { type: Boolean, default: false },
-  saveReview: { type: Function, required: true }
+  saveReview: { type: Function, required: true },
+  parameters: { type: Object, required: true },
+  saveParameters: { type: Function, required: true }
 })
 
 const titles = {
@@ -221,6 +230,14 @@ const sourcePane = ref(null)
 const mainPane = ref(null)
 const reviewEditor = ref(null)
 const editorOpen = ref(false)
+const parameterDrafts = reactive(new Map())
+const savingParameters = ref(false)
+const identifiers = {
+  document: 'document_id', chemical_entities: 'entity_id', material_identities: 'material_id',
+  sample_batches: 'sample_batch_id', sample_states: 'sample_state_id', synthesis_routes: 'route_id',
+  operations: 'operation_id', experiment_runs: 'run_id', series_sets: 'series_set_id',
+  observations: 'observation_id', mechanism_claims: 'claim_id'
+}
 
 const records = computed(() => props.snapshot.review?.records || [])
 const pendingCount = computed(() => (props.snapshot.review?.tasks || []).filter(task => !task.resolution).length)
@@ -234,8 +251,10 @@ const links = computed(() => {
   }
   return grouped
 })
-const manualMeasurements = computed(() => records.value.filter(record => record.kind === 'measurement' && !record.canonical_id && accepted.has(record.status)))
-const manualPreparation = computed(() => records.value.filter(record => record.kind === 'preparation' && !record.canonical_id && accepted.has(record.status)))
+const manualMeasurements = computed(() => records.value.filter(record => record.kind === 'measurement' && !record.canonical_id &&
+  accepted.has(record.status) && !collectionItems('observations').some(item => item.observation_id === 'review:' + record.record_id)))
+const manualPreparation = computed(() => records.value.filter(record => record.kind === 'preparation' && !record.canonical_id &&
+  accepted.has(record.status) && !collectionItems('synthesis_routes').some(item => item.route_id === 'route:review:' + record.record_id)))
 const navigation = computed(() => groups.map(group => ({
   ...group,
   views: group.views.filter(key => (viewCollections[key] || []).some(collection => collectionItems(collection).length) ||
@@ -244,18 +263,27 @@ const navigation = computed(() => groups.map(group => ({
 const currentCollections = computed(() => (viewCollections[view.value] || []).filter(collection => collectionItems(collection).length))
 const names = computed(() => {
   const labels = new Map()
-  const identifiers = {
-    chemical_entities: 'entity_id', material_identities: 'material_id', sample_batches: 'sample_batch_id',
-    sample_states: 'sample_state_id', synthesis_routes: 'route_id', experiment_runs: 'run_id',
-    series_sets: 'series_set_id', observations: 'observation_id', mechanism_claims: 'claim_id'
-  }
   for (const [collection, field] of Object.entries(identifiers)) {
+    if (collection === 'document' || collection === 'operations') continue
     for (const item of collectionItems(collection)) {
       if (item[field]) labels.set(item[field], recordTitle(collection, item))
     }
   }
+  for (const route of collectionItems('synthesis_routes')) {
+    for (const step of route.operations || []) {
+      if (step.output_intermediate_id && !labels.has(step.output_intermediate_id)) {
+        labels.set(step.output_intermediate_id, '中间产物 · ' + stepTitle(step))
+      }
+    }
+  }
   return labels
 })
+const referenceChoices = computed(() => ({
+  ...Object.fromEntries(Object.entries(identifiers).filter(([collection]) => collection !== 'operations')
+    .map(([collection, field]) => [collection, collectionItems(collection).map(item => item[field])])),
+  intermediates: [...new Set(collectionItems('synthesis_routes').flatMap(route =>
+    (route.operations || []).map(step => step.output_intermediate_id).filter(Boolean)))]
+}))
 const canonicalEvidence = computed(() => new Map((props.paper.evidence || []).map(source => [source.evidence_id, {
   ...source, quote: source.quote_raw, page: source.pdf_page
 }])))
@@ -347,9 +375,41 @@ function readingFields(collection, item) {
 
 function stepFields(item) {
   const { sequence, ...fields } = item
-  if (!hasCorrection(item)) return fields
+  if (props.parameters.editable || !hasCorrection(item)) return fields
   const { conditions, ...reviewedFields } = fields
   return reviewedFields
+}
+
+function stepTitle(step) {
+  return step.sequence + '. ' + (step.operation_labels?.map(experimentLabel).join('、') || step.label || experimentLabel(step.operation_type))
+}
+
+/** 各栏目共用记录内的编辑、草稿和原文入口。 */
+function recordParameters(collection, item, value, title) {
+  const recordId = item[identifiers[collection]]
+  return {
+    title, collection, recordId, value, names: names.value, referenceChoices: referenceChoices.value, activeRow: selection.value.rowId,
+    bindings: linkedFields(item), metadata: props.parameters.records[collection + '/' + recordId],
+    drafts: parameterDrafts, canManage: props.canManage && props.parameters.editable,
+    busy: savingParameters.value || correctionQueue.value?.saving || editorOpen.value,
+    reviewVersion: props.snapshot.review?.version || 0,
+    saveParameters: saveInlineParameters
+  }
+}
+
+async function saveInlineParameters(change) {
+  savingParameters.value = true
+  try {
+    const saved = await props.saveParameters(change)
+    if (saved) message.success('修改已保存')
+    return saved
+  } finally {
+    savingParameters.value = false
+  }
+}
+
+function clearParameterSource() {
+  selection.value = emptySelection()
 }
 
 /** 新版结果使用字段自己的原文，旧修订仍可使用已保存的记录出处。 */
@@ -361,7 +421,7 @@ function linkedFields(item) {
 }
 
 function chosenIndex(collection) {
-  return chosen.value[collection] || 0
+  return Math.min(chosen.value[collection] || 0, Math.max(0, collectionItems(collection).length - 1))
 }
 
 function selectedItems(collection) {
@@ -575,7 +635,7 @@ function revealHighlight(content) {
 }
 
 async function openEditor(record) {
-  if (!props.canManage) return
+  if (!props.canManage || savingParameters.value) return
   editorOpen.value = true
   await nextTick()
   reviewEditor.value?.editRecord(record)

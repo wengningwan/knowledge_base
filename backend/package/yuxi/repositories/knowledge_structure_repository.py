@@ -193,6 +193,12 @@ class KnowledgeStructureRepository:
         revision.updated_at = utc_now()
         await session.flush()
 
+    async def save_parameter_edits(self, session, revision, edits):
+        """在同一文档事务内提交参数编辑。"""
+        revision.coverage = {**(revision.coverage or {}), "parameter_edits": edits}
+        revision.updated_at = utc_now()
+        await session.flush()
+
     def _check_evidence_refs(self, value, evidence_ids):
         """拒绝 JSON 中跨版本或不存在的字段引用。"""
         if isinstance(value, dict):

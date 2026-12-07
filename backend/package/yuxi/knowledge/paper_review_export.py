@@ -125,30 +125,36 @@ def reviewed_table_observations(coverage: dict) -> list[dict]:
     return observations
 
 
-def customer_paper(canonical: dict) -> dict:
+def customer_paper(canonical: dict, *, original: dict | None = None) -> dict:
     """把已核实的适用结果组放回客户约定的具名字段。"""
     observations = []
     runs = {run["run_id"]: run for run in canonical["experiment_runs"]}
+    original_groups = {item["observation_id"]: item for item in (original or {}).get("observations", [])}
+    original_runs = {run["run_id"]: run for run in (original or {}).get("experiment_runs", [])}
     for item in canonical["observations"]:
         members = item.get("results")
         if item["observation_type"] != "result_group" or not isinstance(members, list) or not members:
             observations.append(item)
             continue
-        run = runs[item["run_id"]]
-        context = " ".join(run.get(name) or "" for name in ("method", "run_type", "technique"))
+        prior = original_groups.get(item["observation_id"], {})
+        methods = (runs[item["run_id"]], original_runs.get(prior.get("run_id"), {}))
+        context = " ".join(run.get(name) or "" for run in methods for name in ("method", "run_type", "technique"))
         composition = bool(item.get("composition_basis") or _COMPOSITION_CONTEXT.search(context))
-        observations.append(_customer_group(members, item, composition) or item)
+        observations.append(_customer_group(members, item, composition, prior.get("results")) or item)
     return {**canonical, "observations": observations}
 
 
-def _customer_group(members, item, composition):
-    """只有字段能逐项回查且不丢失独立结果时才采用具名对象。"""
+def _customer_group(members, item, composition, original_members):
+    """原证据决定具名字段的归属，改过的取值沿用相同字段。"""
     fields, proofs, extra = {}, {}, dict(item.get("result_details", {}))
     links = {path: proof for path, proof in item.get("field_evidence", {}).items()
              if not path.startswith("/results/")}
     composition = composition or any(member["metric_id"] in _COMPOSITION_FIELDS for member in members)
-    for member in members:
+    group_names = {}
+    for index, member in enumerate(members):
         evidence = member.get("field_evidence", {})
+        prior = original_members[index] if isinstance(original_members, list) and len(original_members) == len(members) else {}
+        located = evidence.keys() | (prior.get("field_evidence", {}).keys() if prior.get("metric_id") == member["metric_id"] else set())
         core = {"metric_id", "evidence_ids", "field_evidence"}
         if composition:
             original, value = member["metric_id"], member.get("value", {})
@@ -163,27 +169,37 @@ def _customer_group(members, item, composition):
                         unit is None and original in _COMPOSITION_FIELDS
                     ))
                     or value.get("operator") not in {None, "eq", "="} or "uncertainty" in value
-                    or "normalized_value" in value or "basis" in value or "/value" not in evidence):
+                    or "normalized_value" in value or "basis" in value or "/value" not in located):
                 return None
-            additions = {name: (value["value"], evidence["/value"])}
+            additions = {name: (value["value"], evidence.get("/value"))}
         else:
             named = member.keys() & _ISOTHERM_FIELDS
             if (not named or member.keys() - core - _ISOTHERM_FIELDS - {"result"}
-                    or any(field_pointer(name) not in evidence for name in named)):
+                    or any(field_pointer(name) not in located for name in named)):
                 return None
-            additions = {name: (member[name], evidence[field_pointer(name)]) for name in named}
+            additions = {name: (member[name], evidence.get(field_pointer(name))) for name in named}
             if narrative := member.get("result"):
                 name = member["metric_id"]
-                if name in extra or "/result" not in evidence:
+                if name in extra or "/result" not in located:
                     return None
                 extra[name] = {"raw_text": narrative, "value": narrative, "unit": None}
-                links[field_pointer("result_details", name)] = evidence["/result"]
+                if "/result" in evidence:
+                    links[field_pointer("result_details", name)] = evidence["/result"]
         for name, (value, proof) in additions.items():
             if name in fields:
                 return None
             fields[name] = [value] if name == "pore_structure_interpretation" and isinstance(value, str) else value
-            proofs[field_pointer("results", name)] = proof
+            if proof:
+                proofs[field_pointer("results", name)] = proof
+        group_names[str(index)] = next(iter(additions))
     record = {**item, "results": fields, "field_evidence": {**links, **proofs}}
+    if "custom_parameters" in item:
+        record["custom_parameters"] = [
+            {**entry, "group": ["results", group_names[entry["group"][1]], *entry["group"][2:]]}
+            if len(entry["group"]) > 1 and entry["group"][0] == "results" and entry["group"][1] in group_names
+            else entry
+            for entry in item["custom_parameters"]
+        ]
     if extra:
         record["result_details"] = extra
     return record

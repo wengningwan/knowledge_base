@@ -21,6 +21,12 @@ from yuxi.knowledge.experiment_review import (
     validate_experiment_review,
 )
 from yuxi.knowledge.paper_field_evidence import locate_reviewed_table_value
+from yuxi.knowledge.paper_parameters import (
+    PaperParameterRequest,
+    project_parameters,
+    retain_current_edits,
+    save_parameter_changes,
+)
 from yuxi.knowledge.paper_review_export import customer_paper, reviewed_paper, reviewed_table_observations
 from yuxi.permissions import ResourcePermission
 from yuxi.repositories.knowledge_chunk_repository import KnowledgeChunkRepository
@@ -101,7 +107,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                     key: value for key, value in coverage.items()
                     if key not in {
                         "manual_review", "review_candidates", "canonical", "correction_tasks", "numeric_issue_candidates",
-                        "experiment_inventory",
+                        "experiment_inventory", "parameter_edits",
                     }
                 },
                 "message": revision.error_message or "", "cards": [], "evidence": [],
@@ -156,7 +162,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
             return result
 
 
-async def read_experiment_json(kb_id, file_id, *, uid, revision_id, reviewed=True):
+async def read_experiment_json(kb_id, file_id, *, uid, revision_id, reviewed=True, workspace=False):
     """在当前正文版本内读取机器底稿或带审核回执的正式导出。"""
     repo = KnowledgeStructureRepository()
     async with KnowledgeFileRepository().lock_file_operation(kb_id, file_id):
@@ -179,16 +185,54 @@ async def read_experiment_json(kb_id, file_id, *, uid, revision_id, reviewed=Tru
             canonical = coverage.get("canonical")
             if not isinstance(canonical, dict):
                 raise StructureNotFoundError("当前文档还没有可下载的规范 JSON")
-            if not reviewed:
+            if workspace and coverage.get("review_source") != "canonical":
+                return {"paper": canonical, "records": {}, "version": 0, "editable": False}
+            if not reviewed and not workspace:
                 return canonical
             if coverage.get("manual_review"):
                 cards, evidence = await repo.read_result(session, revision)
                 canonical = reviewed_paper(coverage, cards, evidence)
             if coverage.get("review_source") == "canonical":
-                canonical = customer_paper(canonical)
-                validate_shape(canonical, output_schema())
-                validate_references(canonical)
+                edits = coverage.get("parameter_edits", {})
+                if workspace:
+                    return {**project_parameters(canonical, edits), "editable": True}
+                canonical = _parameter_export(canonical, edits)
             return canonical
+
+
+async def save_paper_parameters(kb_id, file_id, *, uid, change: PaperParameterRequest):
+    """保存当前规范记录内的一组参数改动。"""
+    repo = KnowledgeStructureRepository()
+    async with KnowledgeFileRepository().lock_file_operation(kb_id, file_id):
+        async with pg_manager.get_async_session_context() as session:
+            file, _kb = await repo.require_file(
+                session, kb_id=kb_id, file_id=file_id, uid=uid, permission=ResourcePermission.MANAGE, lock=True,
+            )
+            revision = await repo.latest(session, kb_id=kb_id, file_id=file_id)
+            if (
+                revision is None or revision.status != "draft" or revision.revision_id != change.revision_id
+                or revision.source_sha256 != change.source_sha256 or file.markdown_file != revision.markdown_file
+                or file.status not in {"indexed", "done"}
+            ):
+                raise StructureConflictError("论文结果或正文已更新，请重新打开页面")
+            coverage = revision.coverage or {}
+            if coverage.get("review_source") != "canonical":
+                raise ValueError("该历史版本请重新生成结构化结果后编辑参数")
+            previous = coverage.get("parameter_edits", {})
+            if change.version != previous.get("version", 0) or change.review_version != coverage.get("manual_review", {}).get("version", 0):
+                raise StructureConflictError("论文结果已被修改，请重新打开页面")
+            markdown = await _read_structure_markdown(revision.markdown_file, kb_id=kb_id, file_id=file_id)
+            if source_sha256(markdown) != change.source_sha256:
+                raise StructureConflictError("正文内容已变化，请重新入库")
+            cards, evidence = await repo.read_result(session, revision)
+            paper = reviewed_paper(coverage, cards, evidence)
+            edits = save_parameter_changes(paper, previous, change)
+            try:
+                _parameter_export(paper, edits)
+            except ValueError as exc:
+                raise ValueError("请保留模板必填项，并检查修改的内容、单位和关联记录") from exc
+            await repo.save_parameter_edits(session, revision, edits)
+    return {**project_parameters(paper, edits), "editable": True}
 
 
 async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentReviewRequest):
@@ -329,16 +373,38 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                 }
             review = {"version": version, "items": items, "resolutions": resolutions}
             reviewed_coverage = {**coverage, "manual_review": review}
+            edits = coverage.get("parameter_edits")
+            workspace = None
             if coverage.get("review_source") == "canonical":
                 published = reviewed_paper(reviewed_coverage, cards, evidence)
                 validate_shape(published, output_schema())
                 validate_references(published)
+                if edits:
+                    edits = retain_current_edits(published, edits)
+                    _parameter_export(published, edits)
+                    await repo.save_parameter_edits(session, revision, edits)
+                workspace = {**project_parameters(published, edits or {}), "editable": True}
             table_observations = (
                 reviewed_table_observations(reviewed_coverage) if coverage.get("review_source") == "canonical" else []
             )
             await repo.save_review(session, revision, review)
             tasks = experiment_correction_tasks(reviewed_coverage, evidence, records)
-    return {"version": version, "record": record, "tasks": tasks, "table_observations": table_observations}
+    return {
+        "version": version, "record": record, "tasks": tasks,
+        "table_observations": table_observations, "workspace": workspace,
+    }
+
+
+def _parameter_export(paper, edits):
+    """组装可下载的客户 JSON 并核对字段与关联约束。"""
+    projected = project_parameters(paper, edits, export=True)
+    if edits.get("records"):
+        validate_shape(projected, output_schema())
+        validate_references(projected)
+    canonical = customer_paper(projected, original=paper if projected is not paper else None)
+    validate_shape(canonical, output_schema())
+    validate_references(canonical)
+    return canonical
 
 
 async def retry_experiment_cards(kb_id, file_id, *, uid, revision_id, expected_source_sha256):

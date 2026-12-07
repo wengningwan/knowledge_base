@@ -15,6 +15,7 @@ from yuxi.config.options import system_options
 from yuxi.knowledge.base import KBNameConflictError, KBNotFoundError
 from yuxi.knowledge.chunking.ragflow_like.presets import get_chunk_preset_options
 from yuxi.knowledge.experiment_review import ExperimentReviewRequest, ExperimentReviewValidationError
+from yuxi.knowledge.paper_parameters import PaperParameterRequest
 from yuxi.knowledge.graphs.milvus_graph_service import GraphFileNotFoundError, MilvusGraphService
 from yuxi.knowledge.read_models import KnowledgeBaseDetail
 from yuxi.knowledge.parser.capabilities import SUPPORTED_FILE_EXTENSIONS, is_supported_file_extension
@@ -1095,6 +1096,7 @@ async def download_document_experiment_json(
     kb_id: str, doc_id: str, revision_id: str = Query(pattern=r"^[a-f0-9]{32}$"),
     current_user: User = Depends(require_knowledge_base_read),
     reviewed: bool = True,
+    workspace: bool = False,
 ):
     """下载无外层包装的规范实验 JSON。"""
     from yuxi.repositories.knowledge_structure_repository import StructureConflictError, StructureNotFoundError
@@ -1102,13 +1104,37 @@ async def download_document_experiment_json(
 
     await _ensure_database_supports_documents(kb_id, "实验 JSON 下载")
     try:
-        return await read_experiment_json(kb_id, doc_id, uid=str(current_user.uid), revision_id=revision_id, reviewed=reviewed)
+        return await read_experiment_json(
+            kb_id, doc_id, uid=str(current_user.uid), revision_id=revision_id, reviewed=reviewed, workspace=workspace,
+        )
     except StructureNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except StructureConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ResourcePermissionDenied as exc:
         raise HTTPException(status_code=403, detail="无权读取该知识库的实验 JSON") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@knowledge.post("/databases/{kb_id}/documents/{doc_id}/experiment-cards/parameters")
+async def edit_document_paper_parameters(
+    kb_id: str, doc_id: str, body: PaperParameterRequest,
+    current_user: User = Depends(require_knowledge_base_manage),
+):
+    """保存当前论文记录内的参数。"""
+    from yuxi.repositories.knowledge_structure_repository import StructureConflictError, StructureNotFoundError
+    from yuxi.services.knowledge_structure_service import save_paper_parameters
+
+    await _ensure_database_supports_documents(kb_id, "论文参数编辑")
+    try:
+        return await save_paper_parameters(kb_id, doc_id, uid=str(current_user.uid), change=body)
+    except StructureNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StructureConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ResourcePermissionDenied as exc:
+        raise HTTPException(status_code=403, detail="无权编辑该知识库的论文参数") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

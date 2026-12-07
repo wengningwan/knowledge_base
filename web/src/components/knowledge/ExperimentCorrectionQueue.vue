@@ -17,11 +17,23 @@
         </nav>
         <template v-if="activeTask">
           <section class="correction-editor" aria-label="处理当前待办">
-            <header><h3>{{ activeTask.resolution ? outcomeLabels[activeTask.resolution.outcome] : kindLabels[activeTask.kind] }}</h3><span>{{ activeIndex + 1 }} / {{ queue.length }}</span></header>
+            <header>
+              <h3>{{ isDataGap ? experimentLabel(activeTask.fields.metric) || '缺失数据' : activeTask.resolution ? outcomeLabels[activeTask.resolution.outcome] : kindLabels[activeTask.kind] }}</h3>
+              <span>{{ activeIndex + 1 }} / {{ queue.length }}</span>
+            </header>
             <p v-if="activeTask.resolution?.outcome === 'checked'" class="correction-outcome">核对状态和所选出处已保存，原文和实验数据保留原值。</p>
-            <p class="correction-reason">{{ activeTask.reason }}</p>
+            <p v-if="!isDataGap" class="correction-reason">{{ activeTask.reason }}</p>
+            <template v-if="showGapReceipt">
+              <p class="correction-outcome" role="status">{{ outcomeLabels[activeTask.resolution.outcome] }}</p>
+              <dl v-if="activeTask.resolution.outcome === 'saved'" class="gap-receipt">
+                <div><dt>样品</dt><dd>{{ fields.sample }}</dd></div>
+                <div v-if="fields.kind === 'measurement'"><dt>结果</dt><dd>{{ fields.result }}</dd></div>
+                <div v-if="fields.conditions"><dt>条件</dt><dd>{{ fields.conditions }}</dd></div>
+              </dl>
+              <a-button v-if="canManage" class="edit-gap" :disabled="saving" @click="editingGap = true">修改</a-button>
+            </template>
             <p v-if="showCandidateValue" class="save-hint">原文候选值 {{ activeTask.candidate.raw_text }}</p>
-            <div v-if="tableValues.length" class="correction-fields">
+            <div v-if="tableValues.length && !showGapReceipt" class="correction-fields">
               <label>样品状态<a-select v-model:value="tableSample" :options="tableSampleOptions"
                 :disabled="saving || !canManage" placeholder="请选择该列对应的样品状态" /></label>
               <ul class="table-candidate-values">
@@ -31,30 +43,51 @@
                 </li>
               </ul>
             </div>
-            <div v-if="showRecordFields" class="correction-fields">
+            <div v-if="isDataGap && showRecordFields" class="gap-fields">
+              <label v-if="fields.kind === 'measurement'" class="gap-primary result-field">
+                <span class="required-field">结果</span>
+                <a-input ref="gapInput" v-model:value="fields.result" :maxlength="1000" :disabled="saving || !canManage" aria-required="true" />
+              </label>
+              <label v-else class="gap-primary">
+                <span class="required-field">制备操作</span>
+                <a-input ref="gapInput" v-model:value="fields.metric" :maxlength="1000" :disabled="saving || !canManage" aria-required="true" />
+              </label>
+              <label class="gap-conditions">条件
+                <a-textarea v-model:value="fields.conditions" :maxlength="16000" :auto-size="{ minRows: 1, maxRows: 4 }" :disabled="saving || !canManage" />
+              </label>
+              <label><span class="required-field">样品</span>
+                <a-auto-complete v-model:value="fields.sample" :options="sampleOptions" :disabled="saving || !canManage"
+                  :filter-option="filterSample" aria-required="true" placeholder="选择或填写样品名称" />
+              </label>
+              <label v-if="fields.kind === 'measurement'"><span class="required-field">指标</span>
+                <a-input v-model:value="fields.metric" :maxlength="1000" :disabled="saving || !canManage" aria-required="true" />
+              </label>
+              <label>记录类型<a-select v-model:value="fields.kind" :options="kindOptions" :disabled="saving || !canManage" /></label>
+              <label>测试方法<a-input v-model:value="fields.test" :maxlength="1000" :disabled="saving || !canManage" /></label>
+            </div>
+            <div v-else-if="showRecordFields" class="correction-fields">
               <label>样品<a-auto-complete v-model:value="fields.sample" :options="sampleOptions" :disabled="saving || !canManage" :filter-option="filterSample" placeholder="选择或填写样品名称" /></label>
               <label>指标或操作<a-input v-model:value="fields.metric" :maxlength="1000" :disabled="saving || !canManage" placeholder="待补充" /></label>
               <label v-if="fields.kind === 'measurement'" class="result-field">结果<a-input v-model:value="fields.result" :maxlength="1000" :disabled="saving || !canManage" placeholder="保留原文数值、单位和限定词" /></label>
               <label>条件<a-textarea v-model:value="fields.conditions" :maxlength="16000" :auto-size="{ minRows: 2, maxRows: 5 }" :disabled="saving || !canManage" placeholder="原文未注明可留空" /></label>
             </div>
-            <details v-if="showRecordFields || activeTask.kind === 'source'" class="source-picker" :open="!selectedSources.length">
+            <details v-if="!isDataGap && (showRecordFields || activeTask.kind === 'source')" class="source-picker" :open="!selectedSources.length">
               <summary>{{ selectedSources.length ? '更换或补充出处' : '选择原文出处' }}</summary>
               <a-select v-model:value="fields.evidence_ids" mode="multiple" show-search :options="sourceOptions" :filter-option="filterSource" :disabled="saving || !canManage" placeholder="按页码或原文内容查找" />
             </details>
-            <details v-if="showRecordFields" class="more-fields">
+            <details v-if="showRecordFields && !isDataGap" class="more-fields">
               <summary>记录类型与测试方法</summary>
               <label>记录类型<a-select v-model:value="fields.kind" :options="kindOptions" :disabled="saving || !canManage" /></label>
               <label>测试方法<a-input v-model:value="fields.test" :maxlength="1000" :disabled="saving || !canManage" /></label>
             </details>
             <a-alert v-if="error" type="error" :message="error" show-icon />
-            <p v-if="canManage && showRecordFields && !readyToSave" class="save-hint">补齐样品、指标或操作{{ fields.kind === 'measurement' ? '、结果' : '' }}，并选择出处后即可保存。</p>
-            <div v-if="canManage" class="correction-actions">
+            <p v-if="canManage && showRecordFields && !isDataGap && !readyToSave" class="save-hint">补齐样品、指标或操作{{ fields.kind === 'measurement' ? '、结果' : '' }}，并选择出处后即可保存。</p>
+            <div v-if="canManage && !showGapReceipt" class="correction-actions">
               <a-button v-if="tableValues.length" type="primary" :loading="saving" :disabled="!tableSample"
                 @click="submit('save')">确认样品并保存 {{ tableValues.length }} 个值</a-button>
-              <a-button v-if="activeTask.kind === 'missing' && !recordingMissing" :disabled="saving" @click="recordingMissing = true">填写数据</a-button>
               <a-button v-if="showRecordFields" type="primary" :loading="saving" :disabled="!readyToSave" @click="submit('save')">{{ activeTask.resolution ? '保存修改' : '保存并下一条' }}</a-button>
               <a-button v-if="activeTask.kind === 'source'" :loading="saving" :disabled="!selectedSources.length" @click="submit('resolve', 'checked')">{{ activeTask.resolution?.outcome === 'checked' ? '保存核对出处' : '完成核对，保留现状' }}</a-button>
-              <a-button v-if="activeTask.kind === 'missing'" :type="recordingMissing ? 'default' : 'primary'" :disabled="saving" @click="submit('resolve', 'unreported')">原文未提供</a-button>
+              <a-button v-if="isDataGap" :disabled="saving" @click="submit('resolve', 'unreported')">原文未提供</a-button>
               <a-button :disabled="saving" @click="submit('resolve', 'ignored')">{{ activeTask.record_id ? '排除记录' : '不采用此项' }}</a-button>
             </div>
           </section>
@@ -72,13 +105,18 @@
           </dl>
         </section>
       </div>
-      <section class="correction-source" aria-label="原文摘录">
+      <section v-if="activeTask || topic !== 'missing'" class="correction-source" aria-label="原文摘录">
         <header><h3>原文摘录</h3></header>
-        <p v-if="activeTask && !selectedSources.length" class="source-empty">这条待办暂无原文摘录。<template v-if="canManage && (showRecordFields || activeTask.kind === 'source')">可以在表单中选择出处。</template></p>
+        <label v-if="isDataGap && showRecordFields && canManage" class="gap-source-picker">
+          <span class="required-field">原文出处</span>
+          <a-select v-model:value="fields.evidence_ids" mode="multiple" show-search :options="sourceOptions" :filter-option="filterSource"
+            :disabled="saving" :max-tag-count="1" aria-required="true" placeholder="选择原文出处" />
+        </label>
+        <p v-if="activeTask && !selectedSources.length" class="source-empty">这条事项暂无原文摘录。<template v-if="!isDataGap && canManage && (showRecordFields || activeTask.kind === 'source')">可以在表单中选择出处。</template></p>
         <p v-else-if="!activeTask" class="source-empty">选择校对事项查看出处。</p>
         <article v-for="source in sourcePreviews" v-show="activeTask" :key="source.evidence_id" class="correction-quote">
           <strong>{{ source.page ? 'PDF 第 ' + source.page + ' 页' : '正文出处' }}</strong>
-          <MarkdownPreview :content="source.preview.content" :highlight-text="source.preview.table ? '' : source.preview.highlight" compact />
+          <MarkdownPreview :content="source.preview.content" :highlight-text="source.highlight" compact />
         </article>
       </section>
     </div>
@@ -95,6 +133,7 @@ import { experimentEvidencePreview, experimentLabel } from '@/utils/experimentPr
 const props = defineProps({
   snapshot: { type: Object, required: true },
   paper: { type: Object, required: true },
+  visible: { type: Boolean, default: false },
   canManage: { type: Boolean, default: false },
   saveReview: { type: Function, required: true }
 })
@@ -112,7 +151,8 @@ const draftKey = props.canManage && user.uid && props.snapshot.revision_id
 const drafts = restoreDrafts()
 const saving = ref(false)
 const error = ref('')
-const recordingMissing = ref(false)
+const editingGap = ref(false)
+const gapInput = ref(null)
 const tableSample = ref()
 const tasks = computed(() => props.snapshot.review?.tasks || [])
 const missingInformation = computed(() => props.paper.missing_information || [])
@@ -133,6 +173,8 @@ const processed = computed(() => topicTasks.value.filter(task => task.resolution
 const queue = computed(() => mode.value === 'pending' ? pending.value : processed.value)
 const activeTask = computed(() => queue.value.find(task => task.task_id === topicView.value.selectedId) || queue.value[0])
 const activeIndex = computed(() => queue.value.indexOf(activeTask.value))
+const isDataGap = computed(() => activeTask.value?.kind === 'missing')
+const showGapReceipt = computed(() => isDataGap.value && Boolean(activeTask.value.resolution) && !editingGap.value)
 const taskOptions = computed(() => queue.value.map((task, index) => ({
   value: task.task_id,
   label: [String(index + 1), ...new Set([task.fields.sample, experimentLabel(task.fields.metric)].filter(Boolean)), kindLabels[task.kind]].join(' · ')
@@ -146,19 +188,20 @@ const tableSampleOptions = computed(() => {
     label: [...new Set([item.reported_name, item.state].filter(Boolean))].join(' · ')
   }))
 })
-const showRecordFields = computed(() => !tableValues.value.length && canRecord.value &&
-  (activeTask.value.kind !== 'missing' || recordingMissing.value))
+const showRecordFields = computed(() => !tableValues.value.length && canRecord.value && !showGapReceipt.value)
 const showCandidateValue = computed(() => {
   const raw = activeTask.value?.candidate?.raw_text
-  return raw && (!showRecordFields.value || ![fields.value.result, fields.value.conditions].includes(raw))
+  return raw && !showGapReceipt.value && (!showRecordFields.value || ![fields.value.result, fields.value.conditions].includes(raw))
 })
 const selectedSources = computed(() => (props.snapshot.evidence || []).filter(source => fields.value.evidence_ids.includes(source.evidence_id)))
-const sourcePreviews = computed(() => selectedSources.value.map(source => ({
-  ...source, preview: experimentEvidencePreview(source.quote, {
+const sourcePreviews = computed(() => selectedSources.value.map(source => {
+  const preview = experimentEvidencePreview(source.quote, {
     ...fields.value,
     table_cells: activeTask.value?.table_cells
   }, source.evidence_id)
-})))
+  const highlight = preview.table ? '' : isDataGap.value ? gapHighlights(source.quote) : preview.highlight
+  return { ...source, preview, highlight }
+}))
 const readyToSave = computed(() => fields.value.sample?.trim() && fields.value.metric?.trim() &&
   (fields.value.kind === 'preparation' || fields.value.result?.trim()) && selectedSources.value.length)
 const sampleOptions = computed(() => [...new Set([
@@ -177,10 +220,13 @@ watch(activeTask, task => {
   const draft = savedDraft?.outcome === task.resolution?.outcome ? savedDraft : null
   fields.value = draft?.fields || taskFields(task)
   tableSample.value = draft?.tableSample ?? task.resolution?.sample_state_id
-  recordingMissing.value = draft ? draft.recordingMissing : task.resolution?.outcome === 'saved'
+  editingGap.value = Boolean(task.kind === 'missing' && task.resolution && draft)
 }, { immediate: true })
 
-watch([fields, recordingMissing, tableSample], rememberDraft, { deep: true })
+watch([fields, tableSample], rememberDraft, { deep: true })
+watch([gapInput, () => activeTask.value?.task_id, () => props.visible, saving], ([input, , visible, busy]) => {
+  if (visible && props.canManage && !busy && !error.value) input?.focus()
+}, { flush: 'post' })
 
 function taskFields(task) {
   return { ...task.fields, evidence_ids: [...task.fields.evidence_ids] }
@@ -209,14 +255,12 @@ function persistDrafts() {
 function rememberDraft() {
   const task = activeTask.value
   if (!task || !props.canManage || saving.value) return
-  const baseRecording = task.resolution?.outcome === 'saved'
-  if (recordingMissing.value === baseRecording && tableSample.value === task.resolution?.sample_state_id &&
+  if (tableSample.value === task.resolution?.sample_state_id &&
     JSON.stringify(fields.value) === JSON.stringify(taskFields(task))) {
     drafts.delete(task.task_id)
   } else {
     drafts.set(task.task_id, {
       fields: { ...fields.value, evidence_ids: [...fields.value.evidence_ids] },
-      recordingMissing: recordingMissing.value,
       tableSample: tableSample.value,
       outcome: task.resolution?.outcome
     })
@@ -255,6 +299,17 @@ function filterSource(input, option) {
   return (option.label + ' ' + (source?.quote || '')).toLowerCase().includes(input.toLowerCase())
 }
 
+/** 有字面匹配时高亮填写内容，否则用唯一相关原句呈现前后条件。 */
+function gapHighlights(quote) {
+  const terms = [fields.value.result, fields.value.conditions].map(value => value.trim()).filter(Boolean)
+  if (terms.some(term => quote.includes(term))) return terms
+  const metric = fields.value.metric.trim()
+  if (!metric) return terms
+  const sentences = quote.split(/(?<=[。！？!?])|(?<=\.)[ \t]+(?=[A-Z])|\r?\n/)
+    .map(sentence => sentence.trim()).filter(sentence => sentence.includes(metric) && /\d/.test(sentence))
+  return [...terms, sentences.length === 1 ? sentences[0] : metric]
+}
+
 /** 以服务器提交结果推进队列，失败时保留输入。 */
 async function submit(action, resolution) {
   if (saving.value || !props.canManage || !activeTask.value) return
@@ -274,7 +329,13 @@ async function submit(action, resolution) {
     if (!result) return
     drafts.delete(task.task_id)
     persistDrafts()
-    topicView.value.selectedId = nextId
+    if (task.kind === 'missing' && (task.resolution || !nextId)) {
+      topicView.value.mode = 'processed'
+      topicView.value.selectedId = task.task_id
+      editingGap.value = false
+    } else {
+      topicView.value.selectedId = nextId
+    }
     let successText = action === 'save' ? '数据已保存。' : outcomeLabels[resolution] + '。'
     if (resolution === 'checked') {
       successText = task.resolution ? '核对状态和出处已更新，数据保持原值。' : '已移到「已处理」，原文和实验数据保持原值。'
@@ -318,16 +379,26 @@ header > span { color: var(--color-text-secondary); font-size: 12px; }
 .correction-quote { margin-top: 16px; }
 .correction-quote > strong { display: block; margin-bottom: 8px; color: var(--main-color); font-size: 12px; }
 .correction-quote :deep(table) { font-size: 12px; }
+.correction-quote :deep(.markdown-text-highlight) { color: inherit; background: var(--color-warning-100); border-radius: 2px; }
 .source-empty { padding: 18px 6px; color: var(--color-text-secondary); }
 .correction-reason { padding: 12px 0; line-height: 1.65; }
 .correction-outcome { margin-top: 12px; color: var(--main-color); font-size: 12px; }
 .correction-fields, .more-fields { display: flex; flex-direction: column; gap: 12px; }
+.gap-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.gap-primary, .gap-conditions { grid-column: 1 / -1; }
+.gap-primary { padding: 10px 12px; border: 1px solid var(--main-color); border-radius: 8px; background: var(--main-50); }
+.gap-primary .required-field { color: var(--color-text); font-weight: 600; }
+.required-field::after { content: ' *'; color: var(--color-error-700); }
+.gap-source-picker, .gap-receipt, .edit-gap { margin-top: 12px; }
+.gap-receipt > div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--gray-150); }
+.gap-receipt dt { color: var(--color-text-secondary); }
+.gap-receipt dd { margin: 0; white-space: pre-wrap; }
 .table-candidate-values { padding-left: 20px; margin: 0; line-height: 1.7; }
 label { display: flex; flex-direction: column; gap: 5px; color: var(--color-text-secondary); font-size: 12px; }
 .result-field :deep(input) { font-weight: 600; }
 details { margin-top: 15px; }
 summary { cursor: pointer; color: var(--color-text-secondary); font-size: 12px; }
-.source-picker .ant-select, .more-fields .ant-select { width: 100%; }
+.source-picker .ant-select, .more-fields .ant-select, .gap-source-picker .ant-select { width: 100%; }
 .source-picker .ant-select, .more-fields label { margin-top: 10px; }
 .save-hint { margin-top: 12px; color: var(--color-text-secondary); font-size: 12px; }
 .correction-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }

@@ -241,7 +241,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                     shape = schema["$defs"][name]
                     properties = shape.get("properties", {})
                     omitted = derived_fields.get(name, set()) | (
-                        properties.keys() & {"field_evidence", "review_status", "sample_reported"}
+                        properties.keys() & {"field_evidence", "review_status", "sample_reported", "custom_parameters"}
                     )
                     if "review_status" in properties and "method_reported" in properties:
                         omitted.add("method_reported")
@@ -506,7 +506,7 @@ def remap_record_ids(value: dict | list, ids_by_type: dict[str, dict[str, str]])
                 remap_record_ids(item, ids_by_type)
         return
     for key, child in value.items():
-        field = _reference_field(key)
+        field = paper_reference_field(key)
         if key in _BATCH_MAPS:
             batch_ids = ids_by_type.get("sample_batch_id", {})
             value[key] = {batch_ids.get(old, old): parameter for old, parameter in child.items()}
@@ -677,7 +677,7 @@ def _reference_error(item, ids, owners, *, ignore_series=False) -> str | None:
     for key, value in _fields(item):
         if ignore_series and key == "series_set_ids":
             continue
-        field = _reference_field(key)
+        field = paper_reference_field(key)
         if key in _BATCH_MAPS:
             invalid = value.keys() - ids["sample_batch_id"]
         elif field == "record_id" or field in _TYPED_REFERENCES:
@@ -691,10 +691,11 @@ def _reference_error(item, ids, owners, *, ignore_series=False) -> str | None:
     return None
 
 
-def _reference_field(key: str) -> str:
-    """还原编号列表和别名对应的编号类别。"""
+def paper_reference_field(key: str) -> str | None:
+    """还原规范文档中的引用类别，普通编号字段没有引用目标。"""
     name = key[:-1] if key.endswith("_ids") else key
-    return _REFERENCE_ALIASES.get(name, name)
+    field = _REFERENCE_ALIASES.get(name, name)
+    return field if field in _TYPED_REFERENCES or field == "record_id" else None
 
 
 def _curve_member_has_unknown_subject(member, run) -> bool:

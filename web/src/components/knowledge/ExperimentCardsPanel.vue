@@ -24,6 +24,8 @@
           :snapshot="snapshot"
           :can-manage="canManage"
           :save-review="saveReview"
+          :parameters="canonical"
+          :save-parameters="saveParameters"
         />
       </template>
       <ExperimentReviewWorkspace
@@ -60,10 +62,13 @@ const loading = ref(false)
 const retrying = ref(false)
 const error = ref('')
 const canonical = ref(null)
-const paper = computed(() => canonical.value && ({
-  ...canonical.value,
-  observations: [...(canonical.value.observations || []), ...(snapshot.value?.review?.table_observations || [])]
-}))
+const paper = computed(() => {
+  const current = canonical.value
+  if (!current || current.editable) return current?.paper
+  return { ...current.paper, observations: [
+    ...(current.paper.observations || []), ...(snapshot.value?.review?.table_observations || [])
+  ] }
+})
 const canonicalError = ref('')
 let sequence = 0
 let retrySequence = 0
@@ -97,7 +102,7 @@ const refresh = async () => {
     if (['pending', 'running'].includes(result.status)) timer = setTimeout(refresh, 3000)
     if (result.status === 'draft' && result.canonical_available) {
       try {
-        const record = await documentApi.getExperimentJson(kbId, fileId, result.revision_id, false)
+        const record = await documentApi.getExperimentJson(kbId, fileId, result.revision_id, false, true)
         if (!disposed && request === sequence) canonical.value = record
       } catch (cause) {
         if (!disposed && request === sequence) canonicalError.value = cause.message || '完整结构化数据读取失败，请重新读取。'
@@ -116,7 +121,9 @@ const refresh = async () => {
 /** 用服务端提交的记录替换本页投影，旧页签响应不能覆盖新文档。 */
 const saveReview = async (change) => {
   const current = snapshot.value
-  const result = await documentApi.saveExperimentReview(String(props.kbId), String(props.fileId), {
+  const kbId = String(props.kbId)
+  const fileId = String(props.fileId)
+  const result = await documentApi.saveExperimentReview(kbId, fileId, {
     ...change,
     revision_id: current.revision_id,
     source_sha256: current.source_sha256,
@@ -132,7 +139,23 @@ const saveReview = async (change) => {
   snapshot.value = { ...current, review: {
     version: result.version, records, tasks: result.tasks, table_observations: result.table_observations
   } }
+  if (result.workspace) canonical.value = result.workspace
   return change.task_id ? result : result.record
+}
+
+/** 只采用服务器成功提交后返回的当前记录。 */
+const saveParameters = async (change) => {
+  const current = snapshot.value
+  const result = await documentApi.savePaperParameters(String(props.kbId), String(props.fileId), {
+    ...change,
+    revision_id: current.revision_id,
+    source_sha256: current.source_sha256,
+    version: canonical.value.version,
+    review_version: change.review_version
+  })
+  if (disposed || snapshot.value !== current) return false
+  canonical.value = result
+  return true
 }
 
 /** 重试携带当前正文版本，服务端再次校验权限。 */

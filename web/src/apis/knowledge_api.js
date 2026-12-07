@@ -250,14 +250,19 @@ export const documentApi = {
   },
 
   /** 读取指定草稿的正式导出，工作台也可读取同版本机器底稿。 */
-  getExperimentJson: async (kbId, docId, revisionId, reviewed = true) => {
-    const query = buildQuery({ revision_id: revisionId, reviewed })
+  getExperimentJson: async (kbId, docId, revisionId, reviewed = true, workspace = false) => {
+    const query = buildQuery({ revision_id: revisionId, reviewed, workspace })
     return apiGet(`/api/knowledge/databases/${kbId}/documents/${docId}/experiment-cards/json?${query}`)
   },
 
   /** 保存当前草稿的一条人工审核记录。 */
   saveExperimentReview: async (kbId, docId, change) => {
     return apiAdminPost(`/api/knowledge/databases/${kbId}/documents/${docId}/experiment-cards/review`, change)
+  },
+
+  /** 保存论文当前记录的参数修改。 */
+  savePaperParameters: async (kbId, docId, change) => {
+    return apiAdminPost(`/api/knowledge/databases/${kbId}/documents/${docId}/experiment-cards/parameters`, change)
   },
 
   /** 仅重试指定正文版本的失败或取消任务。 */

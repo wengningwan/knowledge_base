@@ -6,7 +6,8 @@
       <ExperimentText :text="converted" />
     </details>
     <ExperimentStructureFields v-if="Object.keys(quantityContext).length" :value="quantityContext" :names="names"
-      :active-row="activeRow" :evidence-ids="scopeIds" :bindings="fieldBindings" :path="fieldPath" @source="emit('source', $event)" />
+      :active-row="activeRow" :evidence-ids="scopeIds" :bindings="fieldBindings" :path="fieldPath"
+      :parameters="parameters" :record-path="recordPath" @source="emit('source', $event)" />
   </div>
   <ul v-else-if="list.length" class="paper-values">
     <li v-for="[item, index] in list" :key="index">
@@ -14,10 +15,10 @@
         @click="selectRow(index, item)">{{ rowLabel(field) }} {{ index + 1 }}</button>
       <ExperimentStructureFields :value="item" :names="names" :field="field"
         :active-row="activeRow" :evidence-ids="scopeIds" :bindings="fieldBindings" :path="childPath(index)"
-        @source="emit('source', $event)" />
+        :parameters="parameters" :record-path="[...recordPath, String(index)]" @source="emit('source', $event)" />
     </li>
   </ul>
-  <dl v-else-if="pairs.length" class="paper-facts">
+  <dl v-else-if="pairs.length || customRows.length" class="paper-facts">
     <div v-for="[key, item] in pairs" :key="key" class="fact-row"
       :class="{ 'has-source': isLinkedRow(key, item), 'is-selected': activeRow === rowId(key) }" @click="clickRow($event, key, item)">
       <dt>
@@ -27,8 +28,12 @@
       <dd>
         <ExperimentStructureFields :value="item" :names="names" :field="key"
           :active-row="activeRow" :evidence-ids="scopeIds" :bindings="fieldBindings" :path="childPath(key)"
-          @source="emit('source', $event)" />
+          :parameters="parameters" :record-path="[...recordPath, key]" @source="emit('source', $event)" />
       </dd>
+    </div>
+    <div v-for="(item, index) in customRows" :key="'custom-' + index" class="fact-row">
+      <dt>{{ item.name }}</dt>
+      <dd><ExperimentText :text="item.value" /></dd>
     </div>
   </dl>
   <span v-else-if="text && field === 'doi'">{{ text }}</span>
@@ -38,6 +43,7 @@
 <script setup>
 import { computed, useId } from 'vue'
 import { experimentLabel, experimentUnit, experimentValue } from '@/utils/experimentPresentation'
+import { isParameterReference, parameterPointer } from '@/utils/paperParameters'
 import ExperimentText from './ExperimentText.vue'
 
 const props = defineProps({
@@ -47,21 +53,23 @@ const props = defineProps({
   activeRow: { type: String, default: '' },
   evidenceIds: { type: Array, default: () => [] },
   bindings: { type: Object, default: null },
-  path: { type: String, default: '' }
+  path: { type: String, default: '' },
+  parameters: { type: Object, default: null },
+  recordPath: { type: Array, default: () => [] }
 })
 const emit = defineEmits(['source'])
 const scope = useId()
 const formulaField = computed(() => /(?:equation|expression|公式|方程|表达式)/i.test(props.field))
 const internal = new Set(['evidence_ids', 'record_id', 'document_id', 'observation_id', 'claim_id', 'operation_id',
   'reagent_use_id', 'route_id', 'observation_ids', 'normalized_value', 'normalized_unit', 'unit_canonical',
-  'field_evidence'])
+  'field_evidence', 'evidence_id', 'assignment_evidence_ids', 'source_cell', 'source_text'])
 const quantityFields = new Set(['kind', 'value', 'reported_value', 'raw_text', 'operator', 'unit',
   'unit_raw', 'reported_unit', 'minimum', 'maximum', 'minimum_inclusive', 'maximum_inclusive'])
 const categories = new Set(['article_type', 'provenance_scope', 'extraction_origin', 'entity_class', 'material_class',
   'state', 'operation_type', 'role', 'run_type', 'technique', 'series_kind', 'data_availability', 'axis_consistency_status',
   'observation_type', 'metric_id', 'claim_type', 'causal_strength', 'status', 'data_origin', 'kind', 'basis', 'range_semantics',
   'composition_basis', 'normalization_status'])
-const isReference = key => key.endsWith('_id') && key !== 'metric_id' || key.endsWith('_ids')
+const isReference = isParameterReference
 const object = computed(() => props.value && typeof props.value === 'object' && !Array.isArray(props.value) ? props.value : null)
 const scopeIds = computed(() => object.value?.evidence_ids || props.evidenceIds)
 const fieldBindings = computed(() => object.value?.field_evidence || props.bindings)
@@ -69,7 +77,13 @@ const fieldPath = computed(() => object.value?.field_evidence ? '' : props.path)
 const childPath = key => fieldPath.value + '/' + String(key).replaceAll('~', '~0').replaceAll('/', '~1')
 const bindingAt = key => fieldBindings.value?.[childPath(key)]
 const rowId = key => scope + ':' + key
-const rowLabel = key => props.names.get(key) || experimentLabel(key)
+const recordPointer = key => parameterPointer([...props.recordPath, key])
+const hasCustomAt = key => props.parameters?.custom?.some(item => {
+  const group = parameterPointer(item.group)
+  const row = recordPointer(key)
+  return group === row || group.startsWith(row + '/')
+})
+const rowLabel = key => props.parameters?.labels?.[recordPointer(key)] || props.names.get(key) || experimentLabel(key)
 const isQuantity = value => value && (typeof value.value === 'number' || typeof value.value === 'string' || value.reported_value != null ||
   value.minimum != null && value.maximum != null || value.raw_text != null)
 const quantity = computed(() => {
@@ -99,12 +113,13 @@ function isLinkedRow(key, value) {
 /** 本行的证据优先于上层，关联编号按页面所显示的名称定位。 */
 function selectRow(field, value) {
   const key = typeof field === 'number' ? props.field : field
-  const referenceIds = isReference(key) ? [value].flat() : []
+  const original = props.parameters?.original_values?.[recordPointer(field)] ?? value
+  const referenceIds = isReference(key) ? [original].flat() : []
   const binding = bindingAt(field)
   emit('source', {
     id: rowId(field), field: key, parentField: props.field, label: rowLabel(key),
-    metric: key === 'value' ? object.value?.metric_id : key,
-    value: referenceIds.length ? referenceIds.map(id => props.names.get(id)).filter(Boolean) : value,
+    metric: key === 'value' ? props.parameters?.original_values?.[recordPointer('metric_id')] ?? object.value?.metric_id : key,
+    value: referenceIds.length ? referenceIds.map(id => props.names.get(id)).filter(Boolean) : original,
     evidenceIds: binding?.evidence_ids || value?.evidence_ids || scopeIds.value,
     binding,
     referenceIds
@@ -132,9 +147,11 @@ function wording(value, key) {
 }
 
 const list = computed(() => Array.isArray(props.value) && props.value.some(item => typeof item === 'object' && item !== null)
-  ? props.value.map((item, index) => [item, index]).filter(([item]) => visible(item, props.field)) : [])
+  ? props.value.map((item, index) => [item, index]).filter(([item, index]) => visible(item, props.field) || hasCustomAt(index)) : [])
 const pairs = computed(() => object.value ? Object.entries(object.value).filter(([key, value]) =>
-  !internal.has(key) && visible(value, key)) : [])
+  !internal.has(key) && (visible(value, key) || hasCustomAt(key))) : [])
+const customRows = computed(() => (props.parameters?.custom || []).filter(item =>
+  parameterPointer(item.group) === parameterPointer(props.recordPath)))
 const text = computed(() => Array.isArray(props.value) ? props.value.filter(item => visible(item, props.field))
   .map(item => wording(item, props.field)).join('、') :
   visible(props.value, props.field) && !object.value ? wording(props.value, props.field) : '')
