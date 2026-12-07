@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v9"
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v10"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -108,6 +108,16 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "name": nonempty_text, "runs": {"type": "array", "minItems": 1, "items": inventory_run},
             },
         },
+        "result_inventory": {
+            "type": "object", "required": ["run_id", "evidence_ids", "value_span_id", "metric"],
+            "additionalProperties": False,
+            "properties": {
+                "run_id": record_id_ref, "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
+                "value_span_id": nonempty_text, "metric": nonempty_text, "subject": nonempty_text,
+                "sample_state_id": record_id_ref, "entity_id": record_id_ref,
+                "conditions": schema["$defs"]["paper_run"]["properties"]["conditions"],
+            },
+        },
         "run_details": {
             "type": "object", "required": ["run_id", "evidence_ids"], "additionalProperties": False,
             "properties": {
@@ -152,6 +162,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
                 "sample_scope": {"enum": ["experiment", "state"]},
                 "condition_columns": table_indices, "result_columns": table_indices,
+                "result_rows": {**table_indices, "minItems": 1, "uniqueItems": True},
                 "ignored_columns": table_indices, "metric_column": table_index, "sample_column": table_index,
                 "sample_state_by_condition_column": table_index,
                 "row_condition": {

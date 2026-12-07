@@ -45,6 +45,11 @@ from yuxi.knowledge.paper_observation_merge import (
     reported_estimate_key,
 )
 from yuxi.knowledge.paper_registry import assign_batch_ids
+from yuxi.knowledge.paper_result_inventory import (
+    prose_inventory_entries,
+    reconcile_result_inventory,
+    result_coverage,
+)
 from yuxi.knowledge.paper_sources import (
     compact_source,
     link_bibliography_evidence,
@@ -62,6 +67,7 @@ from yuxi.knowledge.table_observations import (
     project_table_observations,
     read_reported_quantity,
     table_columns,
+    table_inventory_entries,
     table_named_in_sources,
     table_rows,
 )
@@ -76,6 +82,7 @@ _SHARED_FIELDS = (
     "sample_states", "synthesis_routes", "evidence_attributions",
 )
 _METHOD_FIELDS = ("experiment_runs", "table_mappings", "evidence_attributions")
+_COUNT_FIELDS = ("result_inventory", "table_mappings")
 _RESULT_FIELDS = (
     "run_details", "series_sets", "table_mappings", "observations", "mechanism_claims",
     "missing_information", "evidence_attributions", "reported_conflicts",
@@ -84,6 +91,9 @@ _AUDIT_FIELDS = ("run_details", "observations", "table_mappings", "audit_facts",
 _TABLE_RULES = (
     "表格映射用真实原表出处和既有实验编号。列号及行号按输入，行号计入表头。"
     "条件列、指标行名列、结果列、样品列和注释列分别登记。单行参数表可以全为 condition_columns。"
+    "混合本文和引用数据的表用 result_rows 列出本文原行号。同一张表内条件或结果所属实验不同，按互不重叠的结果格分别映射。"
+    "只有映射内所有结果均适用于同一物质时才填 entity_id，只有适用于该组结果的原格才列入 condition_columns。"
+    "原表省略连续行的样品名称时，逐行登记可由同组原表确认的样品，label 使用原表显示的名称。"
     "同一实验逐日运行、连续扫描等观测可用实验级归属，由同行变量区分。"
     "状态名称或状态变量确实区分实验样品时才按状态归属，不能把多日或多循环挂到同一个范围状态。"
     "可用整列条件区分状态时登记 sample_state_by_condition_column，复合行名才逐行绑定。"
@@ -102,6 +112,7 @@ _INVENTORY_PROMPT = (
     "实验清单中的每个可导出子项用唯一 run_id，单一实验也有一个子项。名称采用作者的术语。"
     "methods 列装置、步骤、样品使用、条件表和公式等出处。results 列观测、拟合结果、数据表、图、解释和结论的出处。"
     "在结果段报告的条件也可同时列入 methods。同段或图表可以支撑多个子项时按实际归属引用。"
+    "一张表同时报告不同实验或计算的结果时，把该表分别列入相关子项的 results。"
     "shared_sources 列题录、原料、材料、样品配方、样品状态及制备出处，包括后文出现的新炭、处理后或再生状态。"
     "材料基线检测可作为相关主实验的辅助子项。仅引用的规格和来料信息归共用资料。"
     "只提交编号和出处范围，暂不填数值、表格列或图轴。参考文献以及本文引用的他人实验不作为主实验。"
@@ -150,6 +161,14 @@ _GROUNDED_RESULT_RULES = (
     "专用字段按契约填写，新增结果子项以原文名写入 result_details。"
     "field_sources 可为实验条件、方法或子项提供字段路径与最短连续出处。"
 )
+_COUNT_PROMPT = (
+    "按 catalog.experiments 核对本研究的定量结果清单。正文每项只填写原文数值位置编号、量名、可确认的对象和必要条件，"
+    "范围是一项，单位、引用数据、实验设置和纯定性描述不计为结果。优先用陈述结果的原句位置。"
+    "同一结果在不同句或原表重复时登记一处，原表可读时由程序按原格清点。"
+    "原表只提交表格映射。表格只展示部分行时，能证实每行均为本文结果则省略 result_rows，否则只登记可确认的行。"
+    "此阶段不填曲线编号、坐标或正式结果。"
+    + _TABLE_RULES
+)
 _RESULT_PROMPT = (
     "只提取 catalog.experiments 中已登记的实验成果、图、所用曲线、公式参数和作者解释。"
     "同一事实在摘要和结果中重复时优先登记正文数据，可附上其他一致出处，不重建实验。"
@@ -157,6 +176,7 @@ _RESULT_PROMPT = (
     "结果中明确出现的材料目录样品状态和物质由 run_details 补登编号，evidence_ids 引用出现该对象名称的原文。"
     "校对跨出处冲突时提供两处证据。"
     "数表提交结果行列映射，纯运行参数表由做法任务处理。"
+    "有 result_inventory 时按原文位置逐项填报，仍须提取后来发现的结果。有 table_inventory 时按原表复用已清点映射或纠正具体归属。"
     "同时登记曲线与原图、轴、样品和可核实的同源数表关系，坐标 data_points 留空由程序按同行取值。"
     "所有轴记录都填写 unit，原图没有报告单位时填 null。倍率保留在原轴表达式，按原图照录。"
     "正文报告图中端点时，关联确有同一图号出处且条件一致的曲线。"
@@ -168,6 +188,7 @@ _AUDIT_PROMPT = (
     "先从原文找已报告的条件、值、公式和结果子项，再对照当前组装结果和数表覆盖。"
     "已有同一对象、条件、指标和数值的记录不重复输出。"
     "只在有原文位置时补充遗漏观测或 run_details，按目录中的原编号提交。"
+    "有 result_gaps 时逐项核对原文位置、实验、指标和对象。优先纠正给出的失败原因。"
     "有 unresolved_fits 时，逐项对照原文复核曲线、拟合分类、主体、参数量名和原值位置。"
     "无法安全补齐的原文事实记录在 audit_facts，引用可逐字核对的原文及量名、对象。"
     "表格缺少用途或归属时，只对确实需纠正的表提交完整映射。"
@@ -177,17 +198,22 @@ _AUDIT_PROMPT = (
 )
 
 _SCOPED_STAGES = {
+    "count": (_COUNT_FIELDS, _COUNT_PROMPT),
     "methods": (_METHOD_FIELDS, _METHOD_PROMPT),
     "results": (_RESULT_FIELDS, _RESULT_PROMPT),
     "audit": (_AUDIT_FIELDS, _AUDIT_PROMPT),
 }
 
 
+class InvalidPaperStageAnswer(ValueError):
+    """阶段响应在重试后仍未通过契约。"""
+
+
 async def extract_paper_record(
     markdown: str, *, file_id: str, source_hash: str, model_spec: str, parse_assets: dict | None, chunks: list[dict],
     reuse_batches: bool, control,
 ) -> dict:
-    """先登记主实验，再并发分读方法和结果。"""
+    """登记实验和共用资料，清点结果，组装后按差额复核。"""
     if not markdown.strip():
         raise ValueError("论文结构化需要非空 Markdown")
     started = monotonic()
@@ -219,6 +245,12 @@ async def extract_paper_record(
                 executor, control, batch, shape, instruction, payload,
                 sources=sources, source_hash=source_hash, reuse_batches=reuse_batches,
             )
+        except InvalidPaperStageAnswer:
+            if not batch.startswith("count-"):
+                raise
+            return {field: [] for field in _COUNT_FIELDS}, [(
+                "incomplete_result_inventory", f"{batch} 清点回复未通过校验，继续提取该组结果。",
+            )]
         except ModelRequestError as error:
             reason = {
                 "credentials_rejected": "模型供应商拒绝了当前凭据",
@@ -239,6 +271,7 @@ async def extract_paper_record(
         if not jobs:
             return []
         results = {}
+        counts_by_group = defaultdict(list)
         lock = asyncio.Lock()
         shapes = {kind: stage_schema(fields) for kind, (fields, _) in _SCOPED_STAGES.items()
                   if any(job[0] == kind for job in jobs)}
@@ -247,12 +280,35 @@ async def extract_paper_record(
         async def complete(item):
             """记录已完成原文组及当前进度。"""
             index, (kind, refs, context, group_index) = item
-            batch = f"{kind}-{(group_index if group_index is not None else index) + 1}"
+            batch_index = index if kind in {"count", "audit"} else group_index
+            batch = f"{kind}-{batch_index + 1}"
             answer = await request(phase, batch, shapes[kind], _SCOPED_STAGES[kind][1], refs, context)
             async with lock:
                 results[index] = answer
                 if group_index is not None:
                     inventory_preview[group_index][f"{kind}_complete"] = "needs_review" if answer[1] else True
+                    if kind == "count":
+                        counts_by_group[group_index].append(answer)
+                        replies = counts_by_group[group_index]
+                        entries = [
+                            *prose_inventory_entries(
+                                [item for checked, _ in replies for item in checked["result_inventory"]], sources,
+                            ),
+                            *table_inventory_entries(
+                                [item for checked, _ in replies for item in checked["table_mappings"]], sources,
+                            ),
+                        ]
+                        runs = groups[group_index]["runs"]
+                        incomplete = any(problems for _, problems in replies)
+                        inventory_preview[group_index]["count_complete"] = "needs_review" if incomplete else (
+                            len(replies) == sum(job[3] == group_index for job in jobs)
+                        )
+                        inventory_preview[group_index]["result_coverage"] = result_coverage(
+                            runs, entries, pending=True,
+                            incomplete_runs=set(missing_grids) | (
+                                {run["run_id"] for run in runs} if incomplete else set()
+                            ),
+                        )
                     await control.publish_inventory(inventory_preview)
                 count = len(results)
                 progress = first + count * (last - first) // len(jobs)
@@ -268,6 +324,11 @@ async def extract_paper_record(
         "识别主实验", "inventory", stage_schema(_INVENTORY_FIELDS), _INVENTORY_PROMPT, primary_refs, {},
     )
     groups = plan["experiment_inventory"]
+    missing_grids = link_planned_table_grids(groups, primary_refs, sources)
+    notices.extend(
+        ("unresolved_table_source", "计划中的表题没有唯一可核对的原表网格。", {"evidence_id": ref})
+        for ref in {ref for refs in missing_grids.values() for ref in refs}
+    )
     inventory_preview = [
         {
             "name": group["name"],
@@ -320,7 +381,46 @@ async def extract_paper_record(
     } for ref, source in (sources | title_excerpts).items()]
 
     jobs = experiment_jobs(groups, primary_refs, record)
-    answers = await parallel("按实验读取做法和结果", jobs, 34, 64)
+    count_jobs = result_count_jobs(jobs, sources)
+    count_answers = await parallel("按原文清点结果", count_jobs, 31, 49)
+    prose_candidates, planned_mappings, incomplete_counts = [], [], set(missing_grids)
+    for (_, _, context, _), (answer, problems) in zip(count_jobs, count_answers, strict=True):
+        notices.extend(problems)
+        prose_candidates.extend(answer["result_inventory"])
+        planned_mappings.extend(answer["table_mappings"])
+        if problems:
+            incomplete_counts.update(run["run_id"] for run in context["experiments"])
+    prose_entries = prose_inventory_entries(prose_candidates, sources)
+    planned_entries = table_inventory_entries(planned_mappings, sources)
+    mapped_tables = {(item["run_id"], item["evidence_id"]) for item in planned_entries}
+    for _, refs, context, _ in count_jobs:
+        grids = {
+            ref for ref in refs if sources[ref]["origin"] == "table"
+            and (grid := table_grid(sources[ref]["quote"], 0, len(sources[ref]["quote"]))) and grid.rows
+        }
+        for run in context["experiments"]:
+            run_id = run["run_id"]
+            for ref in grids.intersection(run["evidence_ids"]):
+                if (run_id, ref) not in mapped_tables:
+                    incomplete_counts.add(run_id)
+                    notices.append((
+                        "incomplete_result_inventory", "清点未能确认本实验在原表中对应的定量结果格。",
+                        {"evidence_id": ref},
+                    ))
+    entries = [*prose_entries, *planned_entries]
+    publish_result_coverage(inventory_preview, groups, entries, incomplete_counts, pending=True)
+    await control.publish_inventory(inventory_preview)
+    for kind, _, context, _ in jobs:
+        if kind != "results":
+            continue
+        run_ids = {run["run_id"] for run in context["experiments"]}
+        context["result_inventory"] = [
+            {key: value for key, value in item.items() if key in {
+                "run_id", "evidence_id", "value_span_id", "metric", "subject", "sample_state_id", "entity_id", "conditions",
+            }} for item in prose_entries if item["run_id"] in run_ids
+        ]
+        context["table_inventory"] = [mapping for mapping in planned_mappings if mapping["run_id"] in run_ids]
+    answers = await parallel("按清单读取做法和结果", jobs, 50, 67)
     mappings, reported_conflicts = [], []
     for (kind, _, _, _), (answer, problems) in zip(jobs, answers, strict=True):
         notices.extend(problems)
@@ -349,17 +449,26 @@ async def extract_paper_record(
                 record["series_sets"].append(item)
             add_assembly_facts(record, answer, notices, f"results-{group_index + 1}", sources)
 
+    extracted_refs = {item["evidence_ids"][0] for item in mappings}
+    mappings.extend(item for item in planned_mappings if item["evidence_ids"][0] not in extracted_refs)
     series_by_run = defaultdict(list)
     for series in record["series_sets"]:
         series_by_run[series["run_id"]].append(series["series_set_id"])
     for run in record["experiment_runs"]:
         run["series_set_ids"] = series_by_run[run["run_id"]]
 
-    await control.set_progress(66, "按原格和原句组装结果")
-    final, measurements, final_notices, table_issues, covered_tables, table_gaps = materialize_paper(
+    await control.set_progress(68, "按清单和出处核对入库结果")
+    final, measurements, final_notices, table_issues, covered_tables, table_gaps, restatements = materialize_paper(
         record, sources, mappings, shared_tables,
     )
-    audit_refs = {gap["evidence_id"] for gap in table_gaps}
+    comparisons = reconcile_result_inventory(
+        entries, record, final, measurements, [*notices, *final_notices], sources, table_gaps=table_gaps,
+        table_candidates=table_inventory_entries(mappings, sources), table_restatements=restatements,
+    )
+    result_gaps = [item for item in comparisons if item["status"] != "accepted"]
+    publish_result_coverage(inventory_preview, groups, comparisons, incomplete_counts)
+    await control.publish_inventory(inventory_preview)
+    audit_refs = {gap["evidence_id"] for gap in [*table_gaps, *result_gaps]}
     for run in runs_without_results(final, planned_runs):
         audit_refs.update(run["results"]["evidence_ids"])
     for notice in [*notices, *final_notices]:
@@ -373,8 +482,10 @@ async def extract_paper_record(
             audit_refs.update(ref for ref in item["evidence_ids"] if isinstance(ref, str))
     audit_jobs = [("audit", refs, context, None) for refs, context in assembly_audit_jobs(
         audit_refs, sources, assembly_catalog(final), final, measurements, mappings, table_gaps, final_notices,
+        result_gaps,
     )]
     audit_facts, corrections = [], []
+    original_record = deepcopy(record) if audit_jobs else None
     updated = False
     for index, (answer, problems) in enumerate(await parallel(
         "局部复核原文疑点", audit_jobs, 70, 90,
@@ -387,8 +498,10 @@ async def extract_paper_record(
         add_assembly_facts(record, answer, notices, f"audit-{index}", sources)
     if updated or corrections:
         before = table_coverage(final, measurements)
+        body_before = verified_prose_coverage(final)
+        original_pass = final, measurements, final_notices, table_issues, covered_tables, table_gaps, restatements
         reviewed_mappings, reviewed_refs = audited_table_mappings(mappings, corrections)
-        final, measurements, final_notices, table_issues, covered_tables, table_gaps = materialize_paper(
+        final, measurements, final_notices, table_issues, covered_tables, table_gaps, restatements = materialize_paper(
             record, sources, reviewed_mappings, shared_tables,
         )
         after = table_coverage(final, measurements)
@@ -396,11 +509,26 @@ async def extract_paper_record(
         if lost_refs:
             reviewed_mappings = [item for item in reviewed_mappings if item["evidence_ids"][0] not in lost_refs]
             reviewed_mappings.extend(item for item in mappings if item["evidence_ids"][0] in lost_refs)
-            final, measurements, final_notices, table_issues, covered_tables, table_gaps = materialize_paper(
+            final, measurements, final_notices, table_issues, covered_tables, table_gaps, restatements = materialize_paper(
                 record, sources, reviewed_mappings, shared_tables,
             )
+        after = table_coverage(final, measurements)
+        if body_before - verified_prose_coverage(final) or any(
+            positions - after.get(ref, set()) for ref, positions in before.items()
+        ):
+            final, measurements, final_notices, table_issues, covered_tables, table_gaps, restatements = original_pass
+            record = original_record
+            notices.append(("discarded_audit_regression", "复核改变了已核实的结果归属，保留复核前的正式结果。"))
+        else:
+            mappings = reviewed_mappings
 
     await control.set_progress(92, "核对最终字段和校对事项")
+    comparisons = reconcile_result_inventory(
+        entries, record, final, measurements, [*notices, *final_notices], sources, table_gaps=table_gaps,
+        table_candidates=table_inventory_entries(mappings, sources), table_restatements=restatements,
+    )
+    publish_result_coverage(inventory_preview, groups, comparisons, incomplete_counts)
+    await control.publish_inventory(inventory_preview)
     for item in final["evidence"]:
         values = scopes[item["evidence_id"]] - {"unknown"}
         if "mixed" in values or len(values) > 1:
@@ -416,9 +544,15 @@ async def extract_paper_record(
             {"record": {"run_id": run["run_id"], "evidence_ids": run["results"]["evidence_ids"]}},
         ))
     problems = [*notices, *final_notices, *field_notices]
+    review_candidates = unassigned_facts(problems, final, sources, measurements)
+    review_candidates.extend(
+        {"target": "observations", "name": item["metric"], "evidence_ids": [item["evidence_id"]],
+         **{key: item[key] for key in ("run_id", "raw_text", "reason", "subject", "row", "column") if key in item}}
+        for item in comparisons if item["status"] != "accepted"
+    )
     issues, correction_tasks = paper_validation_issues(
         final, problems, sources, audit_facts, table_gaps,
-        review_candidates=unassigned_facts(problems, final, sources, measurements),
+        review_candidates=review_candidates,
         reported_conflicts=reported_conflicts,
     )
     final["validation_issues"] = issues
@@ -441,7 +575,7 @@ async def extract_paper_record(
     keep = evidence_references(final)
     keep.update(ref for item in final["validation_issues"] for ref in item["record_ids"] if ref in sources)
     final["evidence"] = [item for item in final["evidence"] if item["evidence_id"] in keep]
-    partial = partial_source or bool(final["validation_issues"] or correction_tasks or final_notices)
+    partial = partial_source or bool(incomplete_counts or final["validation_issues"] or correction_tasks or final_notices)
     final["extraction_metadata"] = {"created_on": utc_now().date().isoformat()}
     final["quality_summary"] = quality_summary(final, partial)
     normalize_quantities(final)
@@ -458,6 +592,7 @@ async def extract_paper_record(
             "source_coverage": "partial" if partial_source else "full", "partial_result": partial,
             "validation_notice_count": len(final_notices), "excluded_characters": excluded,
             "exhaustive_extraction": False, "planning_task_count": 1, "shared_task_count": 1,
+            "result_inventory_task_count": len(count_jobs),
             "method_task_count": sum(kind == "methods" for kind, *_ in jobs),
             "observation_task_count": sum(kind == "results" for kind, *_ in jobs),
             "audit_task_count": len(audit_jobs), "experiment_inventory": inventory_preview,
@@ -465,6 +600,76 @@ async def extract_paper_record(
             "model_execution": executor.stats(),
             "elapsed_seconds": round(monotonic() - started, 2),
         },
+    }
+
+
+def link_planned_table_grids(groups, primary_refs, sources):
+    """补入由同一原表题注唯一对应的网格。"""
+    grids = defaultdict(list)
+    for ref in primary_refs:
+        source = sources[ref]
+        quote = source["quote"]
+        if (source["origin"] == "table" and not source["location"].startswith("Markdown lines ")
+                and (grid := table_grid(quote, 0, len(quote))) and grid.rows):
+            grids[compact_source(source["location"])].append(ref)
+    missing = defaultdict(set)
+    for group in groups:
+        for run in group["runs"]:
+            refs = run["results"]["evidence_ids"]
+            for ref in tuple(refs):
+                source = sources[ref]
+                matches = grids.get(compact_source(source["location"]), ())
+                if source["origin"] != "table" or source["location"].startswith("Markdown lines "):
+                    continue
+                if len(matches) == 1 and matches[0] not in refs:
+                    refs.append(matches[0])
+                elif len(matches) != 1 and not any(item in refs for item in matches):
+                    missing[run["run_id"]].add(ref)
+    return missing
+
+
+def publish_result_coverage(previews, groups, entries, incomplete_runs, *, pending=False):
+    """更新当前修订展示的逐实验覆盖。"""
+    counted_runs = {item["run_id"] for item in entries} | incomplete_runs
+    for preview, group in zip(previews, groups, strict=True):
+        if "result_coverage" in preview or any(run["run_id"] in counted_runs for run in group["runs"]):
+            coverage = result_coverage(group["runs"], entries, pending=pending, incomplete_runs=incomplete_runs)
+            preview["result_coverage"] = coverage
+            if not coverage["inventory_complete"]:
+                preview["count_complete"] = "needs_review"
+
+
+def result_count_jobs(jobs, sources):
+    """只对含正文量值或数表的结果原文发起清点。"""
+    counts = []
+    for kind, refs, context, group_index in jobs:
+        if kind != "results":
+            continue
+        for block in source_groups(refs, sources):
+            if not any(sources[ref]["origin"] == "table" or source_value_spans(sources[ref]) for ref in block):
+                continue
+            visible = set(block)
+            experiments = [run for run in context["experiments"] if visible.intersection(run["evidence_ids"])]
+            counts.append(("count", block, {**context, "experiments": experiments}, group_index))
+    return counts
+
+
+def table_mapping_regions_overlap(left, right):
+    """比较两个同表映射是否争用原结果格。"""
+    if not set(left["result_columns"]).intersection(right["result_columns"]):
+        return False
+    return ("result_rows" not in left or "result_rows" not in right
+            or bool(set(left["result_rows"]).intersection(right["result_rows"])))
+
+
+def verified_prose_coverage(record):
+    """用已核实的数值位置、样品、物质和条件检测复核回退。"""
+    return {
+        (observation_anchor_identity(observation, member),
+         json.dumps((observation["conditions"], member["value"], member.get("fit_result")),
+                    ensure_ascii=False, sort_keys=True))
+        for observation in record["observations"] for member in observation.get("results", [observation])
+        if "value" in member and observation_anchor_identity(observation, member) is not None
     }
 
 
@@ -635,7 +840,7 @@ def grounded_run_subjects(items, collection, detail, sources):
     return grounded
 
 
-def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, gaps, notices):
+def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, gaps, notices, result_gaps):
     """只提交有表格缺口或可定位诊断的原文，携带必要的实验上下文。"""
     published = defaultdict(list)
     for observation in record["observations"]:
@@ -667,7 +872,12 @@ def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, 
             and fit not in unresolved_fits[fit["evidence_id"]]
         ):
             unresolved_fits[fit["evidence_id"]].append(fit)
-    by_ref = {item["evidence_ids"][0]: item for item in mappings}
+    by_ref = defaultdict(list)
+    for mapping in mappings:
+        by_ref[mapping["evidence_ids"][0]].append(mapping)
+    result_gaps_by_ref = defaultdict(list)
+    for item in result_gaps:
+        result_gaps_by_ref[item["evidence_id"]].append(item)
     parents = {fragment: ref for ref, source in sources.items() for fragment in source.get("attribution_refs", ())}
     targets = sorted({parents.get(ref, ref) for ref in refs & sources.keys()},
                      key=lambda ref: (sources[ref]["start_char"], ref))
@@ -678,7 +888,7 @@ def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, 
                 continue
             missing = table_gaps[ref]
             tables[ref] = {
-                "mapping": by_ref.get(ref),
+                "mappings": by_ref.get(ref, []),
                 "published_cells": sorted({
                     position for kind, position, *_ in checked.get(ref, ()) if kind in {"condition", "result"}
                 }),
@@ -702,6 +912,7 @@ def assembly_audit_jobs(refs, sources, catalog, record, measurements, mappings, 
         yield inputs, {
             **catalog, "verified_results": {ref: published[ref] for ref in visible if ref in published},
             "table_coverage": tables,
+            "result_gaps": [item for ref in visible for item in result_gaps_by_ref.get(ref, ())],
             "unresolved_fits": [fit for ref in visible for fit in unresolved_fits.get(ref, ())],
             "experiments": owners,
             "series": [series for series in catalog["series"] if series["run_id"] in run_ids],
@@ -752,15 +963,26 @@ def collect_attributions(answer, scopes):
 
 
 def audited_table_mappings(mappings, corrections):
-    """同一张表只接受一致的回查映射，整表覆盖在再次组装后核对。"""
+    """接收一致或覆盖互不相交原格的复核映射，随后核对已有结果。"""
     proposals = defaultdict(list)
     for mapping in corrections:
         options = proposals[mapping["evidence_ids"][0]]
         if mapping not in options:
             options.append(mapping)
-    selected = {ref: options[0] for ref, options in proposals.items() if len(options) == 1}
-    unchanged = [item for item in mappings if item["evidence_ids"][0] not in selected]
-    return [*unchanged, *selected.values()], selected.keys()
+    selected = {
+        ref: options for ref, options in proposals.items() if len(options) == 1 or (
+            all(item["result_columns"] for item in options)
+            and not any(table_mapping_regions_overlap(item, other) for index, item in enumerate(options)
+                        for other in options[:index])
+        )
+    }
+    unchanged = [item for item in mappings if item["evidence_ids"][0] not in selected or (
+        item["result_columns"] and all(
+            replacement["result_columns"] and not table_mapping_regions_overlap(item, replacement)
+            for replacement in selected[item["evidence_ids"][0]]
+        )
+    )]
+    return [*unchanged, *(item for options in selected.values() for item in options)], selected.keys()
 
 
 def table_coverage(record, measurements):
@@ -834,7 +1056,8 @@ def materialize_paper(raw, sources, mappings, shared_tables):
         run["evidence_ids"] = [ref for ref in run["evidence_ids"]
                                if ref not in staged_refs[run_id] or (run_id, ref) in covered_tables]
     remove_misplaced_sample_results(record, covered_tables)
-    deduplicate_paper_observations(record, measurements, sources)
+    table_restatements = {}
+    deduplicate_paper_observations(record, measurements, sources, table_restatements=table_restatements)
     project_sample_baselines(record, sources, shared_tables)
     for sample in record["sample_states"]:
         sample.pop("state_factors", None)
@@ -850,7 +1073,7 @@ def materialize_paper(raw, sources, mappings, shared_tables):
             *(item for item in series["observation_ids"] if item in surviving),
             *by_series[series["series_set_id"]],
         ]))
-    return record, measurements, notices, table_issues, covered_tables, table_gaps
+    return record, measurements, notices, table_issues, covered_tables, table_gaps, table_restatements
 
 
 def normalize_sample_material_references(record, sources):
@@ -1397,6 +1620,7 @@ async def _request_stage(executor, control, stage, schema, instruction, payload,
         f"\n{instruction}\nJSON Schema:\n{json.dumps(schema, ensure_ascii=False, separators=(',', ':'))}"
     )
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    usage_group = stage.split("-", 1)[0]
     source_ids = {source["evidence_id"] for item in payload["sources"]
                   for source in (item, *item.get("provenance_segments", ()))}
     cache_key = executor.cache_key(
@@ -1412,7 +1636,7 @@ async def _request_stage(executor, control, stage, schema, instruction, payload,
             pass
         else:
             if not notices:
-                executor.record_cache_hit("text")
+                executor.record_cache_hit("text", group=usage_group)
                 return result, notices
     for attempt in (1, 2):
         await control.check_cancelled()
@@ -1452,7 +1676,7 @@ async def _request_stage(executor, control, stage, schema, instruction, payload,
                 executor.reject(response)
             problem = str(error)
         system += f"\n上次阶段响应未通过校验（{problem}）。请完整返回本阶段 JSON。"
-    raise ValueError(f"论文结构化 {stage} 阶段两次模型响应校验失败。{problem}")
+    raise InvalidPaperStageAnswer(f"论文结构化 {stage} 阶段两次模型响应校验失败。{problem}")
 
 
 def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
@@ -1480,7 +1704,7 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
         if used_ids.intersection(catalog["reserved_run_ids"]):
             raise ValueError("共用资料编号与已登记实验编号重复")
         validate_shared_sample_registry(result, record_id=payload["record_id"], evidence_ids=set(sources), notices=notices)
-    elif stage.startswith(("methods-", "results-", "audit-")):
+    elif stage.startswith(("count-", "methods-", "results-", "audit-")):
         planned_ids = {run["run_id"] for run in catalog["experiments"]}
         methods = stage.startswith("methods-")
         extracting = not stage.startswith("audit-")
@@ -1514,6 +1738,15 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
         scoped_series = {item["series_set_id"] for item in result.get("series_sets", catalog.get("series", ()))
                          if item["run_id"] in planned_ids and evidence_references(item) <= scoped_refs[item["run_id"]]}
         scoped_records = planned_ids | scoped_observations | scoped_series
+        count_locations = {
+            fragment["evidence_id"]: {span["value_span_id"] for span in fragment.get("value_spans", [])}
+            for source in payload["sources"] for fragment in (source, *source.get("provenance_segments", ()))
+        } if stage.startswith("count-") else {}
+        count_tables = {item["evidence_id"]: item for item in payload["sources"] if "table_columns" in item
+                        } if stage.startswith("count-") else {}
+        if stage.startswith("count-"):
+            samples = {item["sample_state_id"] for item in catalog["materials"]["sample_states"]}
+            entities = {item["entity_id"] for item in catalog["materials"]["chemical_entities"]}
         for collection, rows in result.items():
             kept = []
             for item in rows:
@@ -1527,11 +1760,34 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources):
                     problem = "缺失说明引用了本批次以外的记录。"
                 elif collection == "mechanism_claims" and set(item["supported_by_observation_ids"]) - scoped_observations:
                     problem = "机理解释引用了本批次以外的观测。"
+                elif collection == "result_inventory" and item["value_span_id"] not in count_locations.get(
+                    item["evidence_ids"][0], set(),
+                ):
+                    problem = "清点条目没有有效的原文数值位置。"
+                elif collection == "result_inventory" and (
+                    ("sample_state_id" in item and item["sample_state_id"] not in samples)
+                    or ("entity_id" in item and item["entity_id"] not in entities)
+                ):
+                    problem = "清点条目引用了未登记的样品或物质。"
                 elif collection == "table_mappings":
                     if any(binding["series_set_id"] not in scoped_series for binding in item.get("curve_bindings", ())):
                         problem = "表格引用了本批次以外的曲线。"
                     elif extracting and bool(item["result_columns"]) == methods:
                         problem = "表格映射与当前阶段的列职责不符。"
+                    elif stage.startswith("count-"):
+                        ref = item["evidence_ids"][0]
+                        table = count_tables.get(ref)
+                        if table is None:
+                            problem = "清点映射未引用可读取的原表网格。"
+                        elif "result_rows" in item:
+                            rows_shown = {row["id"] for row in table["table_rows"]}
+                            if set(item["result_rows"]) - rows_shown:
+                                problem = "清点映射引用了本次未展示的原表行。"
+                            elif len(rows_shown) < table["table_row_count"]:
+                                notices.append((
+                                    "incomplete_result_inventory", "原表只展示部分行，已登记可确认的结果格。",
+                                    {"evidence_id": ref, "record": item},
+                                ))
                 if problem:
                     notices.append(("invalid_experiment_scope", f"{stage} 的 {collection} {problem}",
                                     {"collection": collection, "record": item}))
@@ -1712,7 +1968,7 @@ def quality_summary(record: dict, partial_result: bool) -> dict:
 async def _await_model_response(executor, control, stage, attempt, data, system):
     """等待期间报告真实耗时，退出时等待模型请求释放额度。"""
     request = asyncio.create_task(
-        executor.request(data, system_prompt=system, batch_id=stage, attempt=attempt),
+        executor.request(data, system_prompt=system, batch_id=stage, attempt=attempt, group=stage.split("-", 1)[0]),
     )
     started = monotonic()
     try:

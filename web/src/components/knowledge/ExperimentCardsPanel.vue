@@ -12,6 +12,46 @@
         show-icon
         :message="snapshot.message"
       />
+      <template v-if="snapshot.status !== 'draft'">
+        <a-alert :type="noticeType" show-icon :message="statusLabel" :description="snapshot.message" />
+        <a-progress v-if="active" :percent="Math.round(snapshot.progress || 0)" size="small" />
+        <div v-if="canRetry">
+          <a-button :loading="retrying" @click="retry">重试失败任务</a-button>
+        </div>
+      </template>
+      <details v-if="inventory.length" :key="`inventory-${snapshot.revision_id}`" class="experiment-inventory">
+        <summary>实验清单 · {{ inventory.length }} 组</summary>
+        <div class="inventory-content" tabindex="0" role="region" aria-label="实验清单详情">
+          <p v-if="hasResultCoverage" class="inventory-meta">按登记且关联原文的结果项计数。</p>
+          <ul class="inventory-groups">
+            <li v-for="(group, index) in inventory" :key="index">
+              <strong>{{ group.name }}</strong>
+              <div class="inventory-meta">
+                做法{{ extractionState[group.methods_complete] || '未记录' }}
+                · 结果{{ extractionState[group.results_complete] || '未记录' }}
+                <template v-if="group.count_complete === false"> · 正在清点</template>
+              </div>
+              <template v-if="group.result_coverage">
+                <div>{{ formatResultCoverage(group.result_coverage) }}</div>
+                <ul>
+                  <li v-for="run in group.result_coverage.runs" :key="run.run_id">
+                    {{ run.name }} · {{ formatResultCoverage(run) }}
+                    <ul v-if="run.gaps?.length" class="inventory-meta">
+                      <li v-for="(gap, gapIndex) in run.gaps" :key="gapIndex">
+                        {{ gap.metric }}<template v-if="gap.raw_text">「{{ gap.raw_text }}」</template>
+                        · {{ gapState[gap.status] || '待核对' }}
+                        <template v-if="gap.reason"> · {{ gap.reason }}</template>
+                        <template v-if="gap.evidence_id"> · 出处 {{ gap.evidence_id }}</template>
+                      </li>
+                    </ul>
+                  </li>
+                </ul>
+              </template>
+              <div v-else-if="group.parts?.length" class="inventory-meta">{{ group.parts.join('、') }}</div>
+            </li>
+          </ul>
+        </div>
+      </details>
       <template v-if="snapshot.status === 'draft' && snapshot.canonical_available">
         <a-alert v-if="canonicalError" type="error" show-icon :message="canonicalError">
           <template #action><a-button size="small" :loading="loading" @click="refresh">重新读取</a-button></template>
@@ -35,13 +75,6 @@
         :can-manage="canManage"
         :save-review="saveReview"
       />
-      <template v-else>
-        <a-alert :type="noticeType" show-icon :message="statusLabel" :description="snapshot.message" />
-        <a-progress v-if="active" :percent="Math.round(snapshot.progress || 0)" size="small" />
-        <div v-if="canRetry">
-          <a-button :loading="retrying" @click="retry">重试失败任务</a-button>
-        </div>
-      </template>
     </template>
   </div>
 </template>
@@ -76,6 +109,15 @@ let timer = null
 let disposed = false
 
 const active = computed(() => ['pending', 'running'].includes(snapshot.value?.status))
+const inventory = computed(() => snapshot.value?.coverage?.experiment_inventory || [])
+const hasResultCoverage = computed(() => inventory.value.some((group) => group.result_coverage))
+const extractionState = { true: '已完成', false: '待完成', needs_review: '待复核', null: '未标注出处' }
+const gapState = { missing: '未找到', rejected: '未通过校验', mismatched: '与清单不一致', misplaced: '保存在其他栏目' }
+
+/** 显示结果项计数，区分尚未统计与零项。 */
+const formatResultCoverage = ({ expected, found, accepted, inventory_complete: complete }) =>
+  `${complete === false ? '部分清点' : '预期'} ${expected} · 找到 ${found ?? '待统计'} · 已核对 ${accepted ?? '待统计'}`
+
 const canonicalRevisionId = computed(() => snapshot.value?.canonical_available ? snapshot.value.revision_id : '')
 const canRetry = computed(() => props.canManage && ['failed', 'cancelled'].includes(snapshot.value?.status))
 const statusLabel = computed(() => ({
@@ -204,4 +246,10 @@ defineExpose({ canonicalRevisionId })
 .experiment-panel.is-draft { overflow: hidden; }
 .experiment-toolbar { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; font-weight: 600; }
 .experiment-panel > :deep(.ant-alert) { margin-bottom: 12px; }
+.experiment-inventory { flex-shrink: 0; margin-block: 8px 12px; padding: 8px 12px; border: 1px solid var(--gray-150); border-radius: 8px; overflow-wrap: anywhere; }
+.experiment-inventory summary { cursor: pointer; font-weight: 600; }
+.experiment-inventory ul { margin: 0; padding-inline-start: 16px; }
+.inventory-content { max-height: min(42vh, 280px); margin-top: 8px; overflow: auto; }
+.inventory-meta { color: var(--color-text-secondary); font-size: 12px; }
+.inventory-groups > li + li { margin: 8px 0 0; padding: 8px 0 0; border-top: 1px solid var(--gray-150); }
 </style>

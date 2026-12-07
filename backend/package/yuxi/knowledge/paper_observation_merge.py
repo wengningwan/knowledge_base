@@ -129,7 +129,9 @@ def _carry_cell_details(primary, candidates, notices):
                 }))
 
 
-def deduplicate_paper_observations(record: dict, measurements: dict[str, list[Measurement]], sources: dict) -> None:
+def deduplicate_paper_observations(
+    record: dict, measurements: dict[str, list[Measurement]], sources: dict, *, table_restatements: dict,
+) -> None:
     """合并完全重复、直接引用同一陈述及同一原文推算的观测。"""
     seen, exact_aliases, observations = {}, {}, {}
     for item in record["observations"]:
@@ -145,7 +147,7 @@ def deduplicate_paper_observations(record: dict, measurements: dict[str, list[Me
             seen[signature] = observation_id
             observations[observation_id] = item
 
-    table_aliases = _merge_table_restatements(observations, measurements, sources, record["series_sets"])
+    table_aliases = _merge_table_restatements(observations, measurements, sources, record["series_sets"], table_restatements)
     prose_aliases = _merge_anchored_prose(observations, measurements, sources)
     estimate_aliases = _merge_prose_estimates(record, observations, measurements, sources)
     record["observations"] = list(observations.values())
@@ -203,7 +205,7 @@ def _redirect_observation_refs(record, aliases):
         ))
 
 
-def _merge_table_restatements(observations, measurements, sources, series_sets):
+def _merge_table_restatements(observations, measurements, sources, series_sets, restatements):
     """合并正文明确引用同表、同一实验条件和同一数据格的重复结果。"""
     table_label = re.compile(r"(?:表|\btable)\s*([a-z]?\d+[a-z]?)(?!\w)", re.I | re.ASCII)
     axis_names = {series["series_set_id"]: _parameter_name(series["y"]["quantity"] or "").casefold()
@@ -256,6 +258,7 @@ def _merge_table_restatements(observations, measurements, sources, series_sets):
             if len(matches) != 1:
                 continue
             destination, primary, checks = matches[0]
+            restatements.setdefault(id(primary), []).append((observation, member, proof[0][1]))
             label, raw, cells, refs = checks[0]
             combined = list(dict.fromkeys([*refs, *proof[0][3]]))
             primary["evidence_ids"] = combined
