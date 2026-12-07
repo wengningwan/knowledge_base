@@ -199,13 +199,6 @@ def normalize_tool_call_chunks(message: AIMessageChunk) -> None:
 class ModelRequestError(RuntimeError):
     """PDF只公开安全错误类别，不把供应商正文或凭据放入异常链。"""
 
-    # 输入超出模型上下文的供应商说明措辞；输出上限不算，降级输入解决不了输出上限。
-    _CONTEXT_LENGTH_MARKERS = (
-        "maximum model length", "context length", "context_length", "context window",
-        "prompt is too long", "exceeds the maximum number of tokens", "longer than the maximum",
-    )
-    _OUTPUT_LIMIT_MARKERS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
-
     def __init__(self, error):
         """仅保留可决定重试策略的安全错误类别。"""
         self.error_type = type(error).__name__
@@ -226,12 +219,6 @@ class ModelRequestError(RuntimeError):
         elif self.http_status == 429 or self.error_type in {"RateLimitError", "OpenAIRateLimitError"}:
             self.reason = "rate_limited"
             self.retry_after_seconds = _retry_after_seconds(error)
-        elif code == "context_length_exceeded" or (
-            self.http_status == 400
-            and not any(part in message for part in self._OUTPUT_LIMIT_MARKERS)
-            and any(part in message for part in self._CONTEXT_LENGTH_MARKERS)
-        ):
-            self.reason = "context_length_exceeded"
         elif code in {
             "unsupported_image",
             "invalid_image",

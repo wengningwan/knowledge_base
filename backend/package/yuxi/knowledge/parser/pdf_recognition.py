@@ -339,13 +339,6 @@ def decode_recognition_json(text: str):
     return payload
 
 
-def decode_review_json(text: str):
-    """解码校对回复，剥离首尾完整的代码围栏；截断或残缺的围栏不剥离，按无效 JSON 拒绝。"""
-    value = str(text or "").strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", value, flags=re.I)
-    return decode_recognition_json(fenced.group(1) if fenced else value)
-
-
 def validate_recognition_bbox(value) -> list[float]:
     """只接受有限、范围内且有正面积的真实数值坐标。"""
     if (
