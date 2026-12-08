@@ -31,15 +31,19 @@ _RESPECTIVE = re.compile(r"分别|\brespectively\b", re.I)
 _PROSE_QUANTITY_LINK = re.compile(
     r"\s*(?:分别\s*)?(?:(?:高达|达到|为|降至|增至|升至|低至|达|等于|得|=|:|"
     r"(?:is|was|were)\s+(?:estimated|calculated|projected)\s+(?:to be|at)|"
+    r"(?:(?:is|are|was|were)\s+)?(?:in the range of|ranging(?:\s+from)?)\b|"
     r"(?:is|are|was|were|reached|of)\b)\s*)?\$?\s*",
     re.I,
 )
 _PROSE_OPERATOR = re.compile(
     r"(?P<operator><=|>=|[<>≤≥≈~≃]|\\(?:approx|sim|leq|geq)|约(?:为)?|不大于|不小于|小于|大于|"
-    r"\b(?:approximately|approx|about|around|less than|greater than|at most|at least|below|above)\b\.?)\s*$", re.I,
+    r"\b(?:approximately|approx|about|around|less than|greater than|at most|at least|up to|below|above)\b\.?)\s*$",
+    re.I,
 )
 _TRAILING_OPERATOR = re.compile(r"\s*(?:或?以上|或?以下|or more\b|or less\b)", re.I)
 _PROSE_RANGE = re.compile(r"\s*(?P<separator>[~–—至到±]|\\(?:pm|sim)|-(?=\s*[+-]?\d)|to\b)\s*", re.I)
+_PROSE_RANGE_LINK = re.compile(r"\b(?:in the range of|ranging(?:\s+from)?)\s*\$?\s*$", re.I)
+_PAREN_UNCERTAINTY = re.compile(r"\s*\(\s*(?:±|\\pm)\s*")
 _UNIT_SYMBOL = (
     r"(?:(?:da|[fpnumcdhkMGTµμ])?(?:mol|bar|Pa|Hz|eV|[gmlLsKAVWJCNTΩFS])|"
     r"min|rpm|psi|ppm|ppb|a\.u\.|(?:wt|vol|at)\s*%|Å|°[CF]?|deg[CF]|[%‰]|\\%|[ahdy]|天|年|小时|分钟|秒|倍)"
@@ -203,7 +207,8 @@ def ground_paper_results(
         ):
             tables[ref] = [[_visible(quote[start:end]) for start, end in row] for row in grid.rows]
     runs = {item["run_id"]: item for item in record["experiment_runs"]}
-    entity_names = {item["reported_name"] for item in record["chemical_entities"]}
+    entities = {item["entity_id"]: item for item in record["chemical_entities"]}
+    entity_names = {item["reported_name"] for item in entities.values()}
     series_by_id = {item["series_set_id"]: item for item in record["series_sets"]}
     states = {item["sample_state_id"]: item for item in record["sample_states"]}
     batches = {item["sample_batch_id"]: item for item in record["sample_batches"]}
@@ -290,9 +295,12 @@ def ground_paper_results(
                             ):
                                 reason = "需从原文确认所选拟合数值的对象。"
                         if not reason:
+                            entity = entities.get(result.get("entity_id") or observation.get("entity_id"), {})
+                            labels = [entity[field] for field in ("reported_name", "canonical_name", "formula_ascii")
+                                      if entity.get(field)]
                             grounded, reason = _ground_prose(
                                 anchor, result, observation, run, samples, sources[ref], subjects, subject_source,
-                                entity_names=entity_names,
+                                entity_names=entity_names, entity_labels=labels,
                             )
                             if grounded:
                                 result = {**result, **grounded}
@@ -445,7 +453,7 @@ def _ground_result(result, observation, run, samples, sources, tables) -> tuple[
 
 
 def _ground_prose(
-    anchor, result, observation, run, samples, source, subjects, subject_source, *, entity_names=(),
+    anchor, result, observation, run, samples, source, subjects, subject_source, *, entity_names=(), entity_labels=(),
 ) -> tuple[dict, str]:
     """从同一出处核对引文、量名和对象，读取程序定位的报告原值。"""
     metric, subject = anchor["metric"], anchor.get("subject")
@@ -498,10 +506,21 @@ def _ground_prose(
             reason = "所选数值与量名未构成同一报告关系。"
             for label in metric_pattern.finditer(text, quote.start(), quote.end()):
                 group = _prose_value_group(text, spans, label, span, end)
+                comparison_owner = None
+                if not group and subject:
+                    comparison_owner = _prose_comparison_subject(text, spans, quote, label, span, subject_name)
+                    if comparison_owner:
+                        owner_keys = (
+                            {_name(name, case_sensitive=True) for name in entity_labels} if entity_labels else own_keys
+                        )
+                        if owner_keys and comparison_owner not in owner_keys:
+                            reason = "比较中的对象与候选样品或物质编号不一致。"
+                            continue
+                        group = [span]
                 if not group:
                     continue
                 reason = "原文中的对象与所选数值无法唯一配对。"
-                owner = _prose_subject(text, label, span, group, patterns, previous_text)
+                owner = comparison_owner or _prose_subject(text, label, span, group, patterns, previous_text)
                 statement_start = min(label.start(), span.start)
                 clause_start = max(text.rfind(mark, start, statement_start) for mark in ",;") + 1
                 clause_start = max(clause_start, start)
@@ -615,6 +634,7 @@ def _ground_prose(
                         or _quantity_numbers(explicit) != _quantity_numbers(quantity)
                         or _unit_key(explicit["unit_raw"]) != _unit_key(quantity["unit_raw"])
                         or _operator_key(explicit.get("operator", "")) != _operator_key(quantity.get("operator", ""))
+                        or "uncertainty" in explicit and explicit["uncertainty"] != quantity.get("uncertainty")
                     ):
                         continue
                     for field in ("basis", "range_semantics"):
@@ -679,20 +699,53 @@ def _prose_value_group(text, spans, label, selected, sentence_end) -> list[_Pros
             return [selected]
         return []
     values = [span for span in spans if span.sentence == selected.sentence and span.start >= label.end()]
-    if not values or not _PROSE_QUANTITY_LINK.fullmatch(text[label.end():values[0].start]):
+    if not values:
+        return []
+    prefix = text[label.end():values[0].start]
+    if not _PROSE_QUANTITY_LINK.fullmatch(prefix) or (
+        _PROSE_RANGE_LINK.search(prefix) and selected.quantity["kind"] != "range"
+    ):
         return []
     group = values[:1]
     for item in values[1:]:
         if not _PROSE_CONJUNCTION.fullmatch(text[group[-1].end:item.start]):
             break
         group.append(item)
-    prefix = text[label.end():group[0].start]
     suffix = text[group[-1].end:sentence_end]
     if _RESPECTIVE.search(prefix) or re.match(r"\s*[,、]?\s*respectively\b", suffix, re.I):
         if re.match(r"\s*[,、]?\s*(?:或|or\b)\s*(?=[+-]?\d)", suffix, re.I):
             return []
         return group if len(group) > 1 and selected in group else []
     return [selected] if selected is group[0] else []
+
+
+def _prose_comparison_subject(text, spans, quote, label, selected, subject):
+    """核对同一句中分别点明对象且单位一致的两个比较值。"""
+    values = [span for span in spans if span.sentence == selected.sentence and label.end() <= span.start < quote.end()]
+    if len(values) < 2 or selected not in values[:2]:
+        return None
+    left, right = values[:2]
+    first = re.fullmatch(r"\s*(?:of|for)\s+([^,;()]+?)\s+(?:is|are|was|were)\s*", text[label.end():left.start], re.I)
+    second = re.fullmatch(
+        r"\s*,?\s*(higher|lower)\s+than\s+that\s+of\s+([^,;()]+?)\s*\(\s*",
+        text[left.end:right.start], re.I,
+    )
+    closing = re.match(r"\s*\)", text[right.end:quote.end()])
+    if not first or not second or not closing:
+        return None
+    tail = text[right.end + closing.end():selected.sentence[1]]
+    if re.match(r"\s*(?:\[\s*\d|\\cite\w*\{|\([^)]*\b(?:19|20)\d{2}\b)", tail):
+        return None
+    lvalue, rvalue = left.quantity, right.quantity
+    if (
+        lvalue["kind"] != "scalar" or rvalue["kind"] != "scalar"
+        or not same_reported_unit(lvalue["unit_raw"], rvalue["unit_raw"])
+        or not (lvalue["value"] > rvalue["value"] if second[1].casefold() == "higher"
+                else lvalue["value"] < rvalue["value"])
+    ):
+        return None
+    owners = [_name(name, case_sensitive=True) for name in (first[1], second[2])]
+    return subject if owners[0] != owners[1] and owners[values.index(selected)] == subject else None
 
 
 def _prose_parallel_condition(text, spans, quote, label, conditions) -> tuple[str, dict, list[_ProseValue], re.Match] | None:
@@ -976,11 +1029,18 @@ def _prose_layout(source: dict) -> tuple[str, list[_ProseValue]]:
             start = operator.start() if operator else first.start()
             last = first
             separator = _PROSE_RANGE.match(text, first.end(), sentence_end)
+            parenthesized = _PAREN_UNCERTAINTY.match(text, first.end(), sentence_end)
+            quantity_end = first.end()
             if separator and (second := _NUMBER.match(text, separator.end(), sentence_end)):
                 last = second
-            unit_start = last.end() + int(text[last.end():last.end() + 1] == "$")
+                quantity_end = second.end()
+            elif parenthesized and (second := _NUMBER.match(text, parenthesized.end(), sentence_end)):
+                if closing := re.match(r"\s*\)", text[second.end():sentence_end]):
+                    last = second
+                    quantity_end = second.end() + closing.end()
+            unit_start = quantity_end + int(text[quantity_end:quantity_end + 1] == "$")
             unit = _PROSE_UNIT.match(text, unit_start, sentence_end)
-            unit_end = unit.end() if unit else last.end()
+            unit_end = unit.end() if unit else quantity_end
             trailing = _TRAILING_OPERATOR.match(text, unit_end, sentence_end)
             end = trailing.end() if trailing else unit_end
             cursor = end
@@ -1004,7 +1064,7 @@ def _prose_layout(source: dict) -> tuple[str, list[_ProseValue]]:
                     raw_unit_end += closing_unit.end()
                 unit_raw = original[offsets[unit.start()][0]:raw_unit_end].strip()
             quantity = {"raw_text": original[raw_start:raw_end], "unit_raw": unit_raw}
-            if last is first or separator["separator"] in ("±", r"\pm"):
+            if last is first or parenthesized or separator["separator"] in ("±", r"\pm"):
                 quantity.update(kind="scalar", value=int(left) if left == int(left) else float(left))
                 if last is not first:
                     if right < 0:
@@ -1519,7 +1579,7 @@ def _operator_key(operator: str) -> str:
         r"\approx": "≈", r"\sim": "≈", r"\leq": "≤", r"\geq": "≥",
         "小于": "<", "less than": "<", "less_than": "<", "below": "<",
         "大于": ">", "greater than": ">", "greater_than": ">", "above": ">",
-        "不大于": "≤", "不小于": "≥", "at most": "≤", "at least": "≥",
+        "不大于": "≤", "不小于": "≥", "at most": "≤", "at least": "≥", "up to": "≤",
         "以下": "≤", "或以下": "≤", "or less": "≤", "以上": "≥", "或以上": "≥", "or more": "≥",
     }.get(key, key)
 

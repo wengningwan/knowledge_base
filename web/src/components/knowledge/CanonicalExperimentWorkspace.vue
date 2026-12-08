@@ -359,6 +359,10 @@ function readingFields(collection, item) {
     const { pdf_page_to_printed_page, field_evidence, ...fields } = item
     return fields
   }
+  if (collection === 'sample_batches') {
+    const { sample_batch_id, ...fields } = item
+    return fields
+  }
   if (collection === 'synthesis_routes') {
     const { operations, ...fields } = item
     return fields

@@ -10,7 +10,7 @@ from collections.abc import Iterable
 
 from yuxi.knowledge.adsorption_contract import Notice
 from yuxi.knowledge.adsorption_review import Measurement
-from yuxi.knowledge.paper_grounding import same_reported_unit, source_value_spans
+from yuxi.knowledge.paper_grounding import mentions_reported_subject, same_reported_unit, source_value_spans
 from yuxi.knowledge.paper_observation_merge import grounded_observation_members
 from yuxi.knowledge.paper_sources import reported_sample_names
 
@@ -111,6 +111,7 @@ def reconcile_result_inventory(
         position = _anchor_position(entry, sources, spans)
         status, reason = "missing", "结果提取未返回可定位到该原值的候选。"
         is_cell = "row" in entry
+        span = None if is_cell else _value_span(entry["evidence_id"], entry["value_span_id"], sources, spans)
         found = bool(accepted.get(position) or submitted.get(position))
         for verified, candidates in ((True, accepted.get(position)), (False, submitted.get(position))):
             if not candidates:
@@ -119,14 +120,17 @@ def reconcile_result_inventory(
                 table_metric = projected.get((entry["run_id"], *position)) if (
                     verified and is_cell and position is not None and observation["observation_id"].startswith("obs:table:")
                 ) else None
-                disagreement = _disagreement(entry, observation, member, raw_text, sample_names, entity_names, table_metric)
+                disagreement = _disagreement(
+                    entry, observation, member, raw_text, sample_names, entity_names, table_metric,
+                    sentence=span["sentence"] if verified and span else "", rejected=bool(rejection),
+                )
                 if not disagreement:
                     status = "accepted" if verified else "rejected"
                     reason = None if verified else rejection or "已提交候选，但未进入核对后的正式结果。"
                     break
                 if status == "missing":
                     status, reason = "mismatched", disagreement
-            if verified or status == "rejected":
+            if status in {"accepted", "rejected"}:
                 break
         if is_cell and position is not None and status == "missing":
             coordinate = (entry["run_id"], *position)
@@ -138,7 +142,6 @@ def reconcile_result_inventory(
                 status, reason = "rejected", "原表结果格已定位，未通过正式结果核对。"
         elif not is_cell and status != "accepted":
             ref = entry["evidence_id"]
-            span = _value_span(ref, entry["value_span_id"], sources, spans)
             for refs, text, label in alternate_fields[entry["run_id"]]:
                 if ref not in refs or not span or not text:
                     continue
@@ -199,13 +202,22 @@ def _anchor_position(anchor, sources, spans) -> Position | None:
     return None
 
 
-def _disagreement(entry, observation, member, raw_text, sample_names, entity_names, table_metric) -> str | None:
+def _disagreement(
+    entry, observation, member, raw_text, sample_names, entity_names, table_metric, *, sentence, rejected,
+) -> str | None:
     """在同一原值位置比较实验、量名、对象及作者报告的取值限定。"""
     if observation.get("run_id") != entry["run_id"]:
         return "候选属于不同子实验。"
     anchor = member.get("source_text")
     anchor = anchor if isinstance(anchor, dict) else {}
-    if _label(entry["metric"]) not in {_label(member.get("metric_id")), _label(anchor.get("metric")), _label(table_metric)}:
+    reported_metric = anchor.get("metric")
+    corrected_label = (
+        sentence and reported_metric and mentions_reported_subject(sentence, reported_metric)
+        and not mentions_reported_subject(sentence, entry["metric"])
+    )
+    if not rejected and not corrected_label and _label(entry["metric"]) not in {
+        _label(member.get("metric_id")), _label(reported_metric), _label(table_metric),
+    }:
         return "候选量名与清单量名不一致。"
     sample = observation.get("sample_state_id")
     entity = member.get("entity_id") or observation.get("entity_id")
@@ -226,7 +238,7 @@ def _disagreement(entry, observation, member, raw_text, sample_names, entity_nam
         for name in entry.get("excluded_conditions", ())
     ):
         return "候选条件与清单不一致。"
-    if raw_text is not None and _literal(raw_text) != _literal(entry["raw_text"]):
+    if not rejected and raw_text is not None and _literal(raw_text) != _literal(entry["raw_text"]):
         return "候选原值、精度或限定词与清单不一致。"
     return None
 

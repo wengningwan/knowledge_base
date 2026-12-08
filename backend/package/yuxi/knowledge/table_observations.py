@@ -117,9 +117,8 @@ def table_inventory_entries(mappings: list[dict], sources: dict) -> list[dict]:
                     if condition in _EMPTY:
                         continue
                     heading = headers[index]
-                    quantity = read_reported_quantity(condition, heading.unit)
-                    if quantity or (heading.unit is None and not _NUMERIC_CELL.match(condition)):
-                        conditions[heading.name] = quantity or condition
+                    if value := _read_row_condition(condition, heading.unit):
+                        conditions[heading.name] = value if "kind" in value else value["raw_text"]
                 competing_conditions = {
                     headers[index].name for other, result_rows in zip(proposals, rows_by_mapping, strict=True)
                     if other is not mapping and row in result_rows
@@ -134,6 +133,17 @@ def table_inventory_entries(mappings: list[dict], sources: dict) -> list[dict]:
                     **({"excluded_conditions": sorted(competing_conditions)} if competing_conditions else {}),
                 })
     return entries
+
+
+def table_mapping_cells(mapping, source):
+    """读取映射实际拥有的原格，供提取和复核合并同表映射。"""
+    text = source["quote"]
+    grid = table_grid(text, 0, len(text))
+    if not grid or not grid.rows:
+        return set()
+    headers = _table_headers(text, grid)
+    rows = [[_cell(text[left:right]) for left, right in row] for row in grid.rows]
+    return _result_positions(mapping, rows, grid, headers, _table_result_rows(mapping, rows, grid, headers))
 
 
 def table_named_in_sources(table: dict, refs, sources: dict) -> bool:
@@ -803,11 +813,8 @@ def _project_table(
             name, unit, raw = headers[column].name, headers[column].unit, row[column]
             if origins[column][1] != column or raw in _EMPTY:
                 continue
-            if quantity := read_reported_quantity(raw, unit):
-                row_conditions[name] = quantity
-                condition_cells[name] = origins[column]
-            elif unit is None and not _NUMERIC_CELL.match(raw):
-                row_conditions[name] = {"raw_text": raw, "value": raw, "unit": None}
+            if value := _read_row_condition(raw, unit):
+                row_conditions[name] = value
                 condition_cells[name] = origins[column]
             elif origins[column] == (row_index, column):
                 gaps.append(_cell_gap(
@@ -1901,6 +1908,26 @@ def read_reported_quantity(raw, *declared_units):
     if operator:
         common["operator"] = operator
     return {"kind": "scalar", "value": numbers[0], **common}
+
+
+def _read_row_condition(raw, unit):
+    """保留同行条件原格，多个有单位量值以同一文字条件保存。"""
+    if quantity := read_reported_quantity(raw, unit):
+        return quantity
+    if unit is not None:
+        return None
+    if _NUMERIC_CELL.match(raw):
+        spans = source_value_spans({"origin": "text", "quote": raw})
+        if (
+            len(spans) < 2 or spans[0]["start"] != 0 or spans[-1]["end"] != len(raw)
+            or not all((value := read_reported_quantity(item["raw_text"])) and value["unit_raw"] for item in spans)
+            or not all(
+                re.fullmatch(r"\s*(?:[,;、]\s*(?:and\b)?|and\b|和|及|与)\s*", raw[left["end"]:right["start"]], re.I)
+                for left, right in zip(spans, spans[1:])
+            )
+        ):
+            return None
+    return {"raw_text": raw, "value": raw, "unit": None}
 
 
 def _heading(text):

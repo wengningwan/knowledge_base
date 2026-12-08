@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v10"
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v11"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -221,10 +221,16 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         },
     }
     source_text = {
-        "type": "object", "required": ["evidence_id", "metric", "quote"], "additionalProperties": False,
+        "type": "object", "required": ["evidence_id"], "additionalProperties": False,
         "properties": {"evidence_id": record_id_ref, "metric": nonempty_text, "quote": nonempty_text,
                        "subject": nonempty_text, "value_span_id": nonempty_text, "subject_evidence_id": record_id_ref},
         "dependentRequired": {"subject_evidence_id": ["subject"]},
+        "oneOf": [
+            {"required": ["metric", "quote"]},
+            {"required": ["value_span_id"], "not": {"anyOf": [
+                {"required": [field]} for field in ("metric", "quote", "subject", "subject_evidence_id")
+            ]}},
+        ],
     }
     quantity_options = [{"required": ["value"]}, {
         "required": ["source_text"], "properties": {"source_text": {"required": ["value_span_id"]}},
