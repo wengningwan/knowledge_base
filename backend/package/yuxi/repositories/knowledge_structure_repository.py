@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from yuxi.knowledge.adsorption_contract import STRUCTURE_PROMPT_VERSION, STRUCTURE_VERSION
 from yuxi.permissions import ResourcePermission, require_knowledge_base_permission
-from yuxi.repositories.knowledge_file_repository import merge_json_object
+from yuxi.repositories.knowledge_file_repository import merge_usage_envelope
 from yuxi.storage.postgres.models_business import User
 from yuxi.storage.postgres.models_knowledge import (
     KnowledgeBase,
@@ -17,6 +17,7 @@ from yuxi.storage.postgres.models_knowledge import (
     KnowledgeStructureEvidence,
     KnowledgeStructureRevision,
 )
+from yuxi.utils import logger
 from yuxi.utils.datetime_utils import utc_now
 
 
@@ -64,7 +65,11 @@ class KnowledgeStructureRepository:
             if name in data:
                 setattr(record, name, data[name])
         if usage_patch:
-            record.model_usage = merge_json_object(record.model_usage, usage_patch)
+            merged = merge_usage_envelope(record.model_usage, usage_patch)
+            if merged is None:
+                logger.error(f"[model_usage] file_id={file_id} stage=embedding stored_envelope_corrupt merge_skipped")
+            else:
+                record.model_usage = merged
         record.updated_by = uid
         record.updated_at = utc_now()
         await session.flush()

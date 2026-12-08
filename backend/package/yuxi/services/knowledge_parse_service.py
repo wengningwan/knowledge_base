@@ -27,8 +27,6 @@ class FileParseControl:
         self.file_claimed = False
         self.deadline = getattr(task_context, "deadline", None) or time.monotonic() + 1800
         self.executors: list = []
-        # 认领时读到的上一版用量，发布时只把未发布的解析尝试带到新版本。
-        self.previous_usage: dict = {}
 
     def register_executor(self, executor) -> None:
         """登记本次解析用到的模型执行器，失败路径据此取得已发生的用量。"""

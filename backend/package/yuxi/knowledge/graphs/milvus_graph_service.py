@@ -399,69 +399,17 @@ class MilvusGraphService:
                         write_completed += 1
                     write_queue.task_done()
 
-        async def index_vector_batch(record_type: str) -> int:
-            lock_token, records = await self.graph_repo.claim_vector_records(
-                kb_id=kb_id,
-                record_type=record_type,
-                limit=GRAPH_VECTOR_BATCH_SIZE,
-                lease_seconds=GRAPH_VECTOR_LEASE_SECONDS,
-                file_id=file_id,
-            )
-            if not records:
-                return 0
-            record_ids = [record["id"] for record in records]
-            try:
-                graph_vector_store = await self.get_graph_vector_store()
-                # 向量化按文档分开发请求：一次请求只含一篇文档的文本，用量才能按文档精确记入。
-                groups: dict[str, list] = {}
-                for record in records:
-                    groups.setdefault(record["file_id"], []).append(record)
-                for owner_file_id, group in groups.items():
-                    account = UsageAccount(output_applicable=False)
-                    try:
-                        await complete_storage_mutation(graph_vector_store.upsert_graph_records(
-                            kb_id=kb_id,
-                            embedding_model_spec=kb.embedding_model_spec,
-                            record_type=record_type,
-                            records=group,
-                            account=account,
-                        ))
-                    finally:
-                        # 成功与否都已占用模型；用量写不进去只记日志，不影响图谱构建。
-                        if account.calls:
-                            await self._record_vector_usage(
-                                kb_id, owner_file_id, account, kb.embedding_model_spec, len(group)
-                            )
-                await self.graph_repo.mark_vector_records_indexed(
-                    record_type=record_type,
-                    record_ids=record_ids,
-                    lock_token=lock_token,
-                )
-            except asyncio.CancelledError as exc:
-                await self.graph_repo.mark_vector_records_failed(
-                    record_type=record_type,
-                    record_ids=record_ids,
-                    lock_token=lock_token,
-                    error=str(exc) or "cancelled",
-                )
-                raise
-            except Exception as exc:
-                await self.graph_repo.mark_vector_records_failed(
-                    record_type=record_type,
-                    record_ids=record_ids,
-                    lock_token=lock_token,
-                    error=str(exc),
-                )
-                logger.error(f"图谱向量索引失败 kb_id={kb_id} type={record_type} count={len(records)}: {exc}")
-            return len(records)
-
         async def vector_worker() -> None:
             while True:
                 if context is not None:
                     await context.raise_if_cancelled()
                 async with asyncio.TaskGroup() as batch:
-                    entities = batch.create_task(index_vector_batch("entity"))
-                    triples = batch.create_task(index_vector_batch("triple"))
+                    entities = batch.create_task(
+                        self._index_vector_batch(kb.kb_id, kb.embedding_model_spec, "entity", file_id=file_id)
+                    )
+                    triples = batch.create_task(
+                        self._index_vector_batch(kb.kb_id, kb.embedding_model_spec, "triple", file_id=file_id)
+                    )
                 if entities.result() or triples.result():
                     await self.graph_repo.finalize_graph_indexed_chunks(kb_id, file_id=file_id)
                     continue
@@ -680,12 +628,165 @@ class MilvusGraphService:
         except Exception as exc:
             logger.warning(f"[model_usage] chunk_id={chunk_id} usage_write_failed error={type(exc).__name__}")
 
-    async def _record_vector_usage(
-        self, kb_id: str, file_id: str, account: UsageAccount, model_spec: str, count: int
+    async def _index_vector_batch(
+        self, kb_id: str, embedding_model_spec: str, record_type: str, *, file_id: str | None
+    ) -> int:
+        """认领一批实体或三元组并逐篇文档向量化，返回本次认领的记录数。
+
+        向量化按文档分开发请求：一次请求只含一篇文档的文本，用量才能按文档精确记入。每篇文档独立处理并立刻落定
+        自己的记录：成功的标已索引，失败的按重试规则标回待处理或失败，一篇出错不影响其余篇已经写完的结果。
+        还没发出请求的记录在流程中断时退回这次认领，不消耗尝试次数；向量库本身不可用时整批按失败处理并沿用
+        重试上限，向量库长期不可用时构建能有界结束。落定失败会让整个构建任务失败，由任务重试重新领取。
+        """
+        lock_token, records = await self.graph_repo.claim_vector_records(
+            kb_id=kb_id,
+            record_type=record_type,
+            limit=GRAPH_VECTOR_BATCH_SIZE,
+            lease_seconds=GRAPH_VECTOR_LEASE_SECONDS,
+            file_id=file_id,
+        )
+        if not records:
+            return 0
+        record_ids = [record["id"] for record in records]
+        try:
+            graph_vector_store = await self.get_graph_vector_store()
+        except asyncio.CancelledError:
+            # 还没有发出任何请求：退回这次认领，不消耗尝试次数。
+            await self._release_vector_records(record_type, record_ids, lock_token)
+            raise
+        except Exception as exc:
+            # 还没有发出任何请求，但向量库不可用：整批按失败处理并沿用重试上限，构建能有界结束。
+            await self._settle_vector_records(record_type, record_ids, lock_token, error=str(exc))
+            logger.error(
+                f"图谱向量索引失败 kb_id={kb_id} type={record_type} count={len(records)} error={type(exc).__name__}"
+            )
+            return len(records)
+        groups: dict[str, list] = {}
+        for record in records:
+            groups.setdefault(record["file_id"], []).append(record)
+        pending = list(groups.items())
+        try:
+            while pending:
+                owner_file_id, group = pending.pop(0)
+                await self._vectorize_one_file(
+                    kb_id, embedding_model_spec, record_type, graph_vector_store, owner_file_id, group, lock_token
+                )
+        except BaseException:
+            # 落定出错或任务被取消：余下的文档还没有发出请求，退回这次认领后再把原因传出去。
+            await self._release_vector_records(
+                record_type, [record["id"] for _, group in pending for record in group], lock_token
+            )
+            raise
+        return len(records)
+
+    async def _release_vector_records(self, record_type: str, record_ids: list[str], lock_token: str) -> None:
+        """把认领后还没有发出请求的记录退回待处理；退不回去的记录由租约过期后重新领取，只是多计一次尝试。"""
+        if not record_ids:
+            return
+        try:
+            await self.graph_repo.release_vector_records(
+                record_type=record_type, record_ids=record_ids, lock_token=lock_token
+            )
+        except Exception as exc:
+            logger.warning(f"[model_usage] type={record_type} vector_release_failed error={type(exc).__name__}")
+
+    async def _vectorize_one_file(
+        self, kb_id, embedding_model_spec, record_type, graph_vector_store, file_id, group, lock_token
     ) -> None:
-        """把一篇文档一批实体或关系的向量化用量累加到文件行；并发批次在文件行锁下依次相加。"""
+        """向量化一篇文档的一组记录并立刻落定；这一组进行中被取消时，按它是否已经写完来落定。"""
+        from yuxi.services.knowledge_parse_service import complete_storage_mutation
+
+        record_ids = [record["id"] for record in group]
+        account = UsageAccount(output_applicable=False)
+        outcome = {"done": False, "error": None, "error_type": None}
+
+        async def upsert() -> None:
+            try:
+                await graph_vector_store.upsert_graph_records(
+                    kb_id=kb_id,
+                    embedding_model_spec=embedding_model_spec,
+                    record_type=record_type,
+                    records=group,
+                    account=account,
+                )
+                outcome["done"] = True
+            except Exception as exc:
+                outcome["error"] = str(exc)
+                outcome["error_type"] = type(exc).__name__
+                raise
+
+        cancelled = False
+        try:
+            # 调用被取消时这里会等已经启动的外部写入结束再传播取消，所以离开这一段时本组的结局已经确定。
+            await complete_storage_mutation(upsert())
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            pass
+        if not outcome["done"]:
+            # 异常文本可能带出请求内容，这里只记类型；失败原因全文写进向量记录自己的错误列。
+            logger.error(
+                f"图谱向量索引失败 kb_id={kb_id} file_id={file_id} type={record_type} "
+                f"count={len(group)} error={outcome['error_type']}"
+            )
+        # 取消只影响还没写完的那一组：已经写完的照常标已索引，不让成功的向量化被当成失败重做。
+        # 没写完的一组是它自己的请求失败（外部写入不会被取消打断），落定写它自己的失败原因。
+        error = None if outcome["done"] else (outcome["error"] or "cancelled")
+
+        async def finish() -> None:
+            # 成功与否都已占用模型；用量写不进去只记日志，不影响图谱构建。落定失败要上抛，让整个构建任务失败。
+            try:
+                if account.calls:
+                    await self._record_vector_usage(
+                        kb_id, file_id, account, embedding_model_spec, len(group),
+                        status="completed" if outcome["done"] else "failed",
+                    )
+                await self._settle_vector_records(record_type, record_ids, lock_token, error=error)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # 外层在取消到达时会把异常转成取消，落定失败只能在这里留下痕迹。
+                logger.warning(
+                    f"[model_usage] file_id={file_id} type={record_type} vector_settle_failed "
+                    f"error={type(exc).__name__}"
+                )
+                raise
+
+        if cancelled:
+            # 再来一次取消也等这一组写完用量并落定：记录不停在处理中，这次调用的用量也不丢。
+            try:
+                await complete_storage_mutation(finish())
+            except asyncio.CancelledError:
+                pass
+            raise asyncio.CancelledError
+        # 取消落在收尾阶段时，等用量写入与落定跑完再传播取消：本组不停在处理中，这次调用的用量也不丢。
+        await complete_storage_mutation(finish())
+
+    async def _settle_vector_records(
+        self, record_type: str, record_ids: list[str], lock_token: str, *, error: str | None
+    ) -> None:
+        """落定这次认领的一组记录：error 为空标已索引，否则按重试规则标回待处理或失败。
+
+        写不进去时异常上抛，整个构建任务随之失败：不在落不了定的情况下继续消耗向量模型，记录由租约过期后重新领取。
+        """
+        if error is None:
+            await self.graph_repo.mark_vector_records_indexed(
+                record_type=record_type, record_ids=record_ids, lock_token=lock_token,
+            )
+        else:
+            await self.graph_repo.mark_vector_records_failed(
+                record_type=record_type, record_ids=record_ids, lock_token=lock_token, error=error,
+            )
+
+    async def _record_vector_usage(
+        self, kb_id, file_id, account: UsageAccount, model_spec: str, count: int, *, status: str
+    ) -> None:
+        """把一篇文档一批实体或关系的向量化用量累加到文件行；并发批次在文件行锁下依次相加。
+
+        请求成功记 completed，失败记 failed；累计记录之后是否已经追平，由读取方按向量记录的实况判断。
+        """
         record = account_record(
-            account, status="completed", model=model_spec, items_total=count, finished_at=utc_isoformat()
+            account, status=status, model=model_spec, items_total=count, finished_at=utc_isoformat()
         )
         try:
             await KnowledgeFileRepository().merge_model_usage(
@@ -862,13 +963,21 @@ class MilvusGraphService:
         self, kb_id: str, file_id: str | None, *, clear_extraction_result: bool, clear_config: bool
     ) -> dict[str, Any]:
         kb = await self._get_milvus_kb(kb_id)
+        # 图谱数据即将被清除：抽取与向量化的用量转入各文件行的历史，合计不因重置而消失。条目在任何数据被清除之前算出，
+        # 写入历史与清除在同一条事务里提交，清除失败时历史里不会多出条目。
+        from yuxi.services.model_usage_archive import commit_graph_archive, plan_graph_archive
+
+        archive = await plan_graph_archive(kb_id, file_id=file_id, archive_extraction=clear_extraction_result)
         if file_id is None:
             await asyncio.to_thread(self.delete_graph, kb_id)
             async with pg_manager.get_async_session_context() as session:
+                await commit_graph_archive(session, kb_id, archive)
                 await self.graph_repo.delete_by_kb_id(session, kb_id)
                 reset_chunks = await self.chunk_repo.reset_graph_state_in_session(session, kb_id, clear_extraction_result)
         else:
-            reset_chunks = await self._delete_file_graph(kb_id, file_id, clear_extraction_result=clear_extraction_result)
+            reset_chunks = await self._delete_file_graph(
+                kb_id, file_id, clear_extraction_result=clear_extraction_result, archive=archive
+            )
         if clear_config:
             additional_params = dict(kb.additional_params or {})
             additional_params.pop(GRAPH_CONFIG_KEY, None)
@@ -911,11 +1020,18 @@ class MilvusGraphService:
         await complete_storage_mutation(self._delete_file_graph(kb_id, file_id))
 
     async def _delete_file_graph(
-        self, kb_id: str, file_id: str, *, clear_extraction_result: bool | None = None
+        self, kb_id: str, file_id: str, *, clear_extraction_result: bool | None = None, archive: dict | None = None
     ) -> int:
-        """在文件操作锁下清理外部图谱，再提交图记录及可选的分块重置。"""
+        """在文件操作锁下清理外部图谱，再提交图记录及可选的分块重置。
+
+        archive 是重置前算出的用量归档条目，随图记录的删除在同一事务里写入；分块随后才会被删除的路径不传。
+        """
         await self.require_file_scope(kb_id, file_id)
+        from yuxi.services.model_usage_archive import commit_graph_archive
+
         async with pg_manager.get_async_session_context() as session:
+            if archive:
+                await commit_graph_archive(session, kb_id, archive)
             entity_ids, triple_ids = await self.graph_repo.delete_file_references(session, kb_id, file_id)
             reset_chunks = 0
             if clear_extraction_result is not None:

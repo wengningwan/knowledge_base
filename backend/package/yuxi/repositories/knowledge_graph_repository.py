@@ -25,6 +25,11 @@ def _graph_scope(model, kb_id: str, file_id: str | None) -> tuple:
     return model.kb_id == kb_id, model.file_id == file_id
 
 
+def _vector_count_shape() -> dict[str, int]:
+    """向量状态计数的初始形状：四种状态都从 0 起，读取方不必区分“没有这种状态”和“计数为 0”。"""
+    return {"pending": 0, "processing": 0, "indexed": 0, "failed": 0}
+
+
 class KnowledgeGraphRepository:
     VECTOR_MAX_ATTEMPTS = 3
 
@@ -41,7 +46,7 @@ class KnowledgeGraphRepository:
             return int(entity_count or 0), int(triple_count or 0)
 
     async def count_vector_statuses_by_kb_id(self, kb_id: str, *, file_id: str | None = None) -> dict[str, int]:
-        counts = {"pending": 0, "processing": 0, "indexed": 0, "failed": 0}
+        counts = _vector_count_shape()
         async with pg_manager.get_async_session_context() as session:
             for model in (KnowledgeGraphEntity, KnowledgeGraphTriple):
                 rows = (
@@ -53,6 +58,23 @@ class KnowledgeGraphRepository:
                 ).all()
                 for status, count in rows:
                     counts[str(status)] = counts.get(str(status), 0) + int(count or 0)
+        return counts
+
+    async def count_vector_statuses_by_file(self, kb_id: str) -> dict[str, dict[str, int]]:
+        """整库范围按文件分组的向量状态计数，供重置前归档各文件的用量。"""
+        counts: dict[str, dict[str, int]] = {}
+        async with pg_manager.get_async_session_context() as session:
+            for model in (KnowledgeGraphEntity, KnowledgeGraphTriple):
+                rows = (
+                    await session.execute(
+                        select(model.file_id, model.vector_status, func.count())
+                        .where(*_graph_scope(model, kb_id, None))
+                        .group_by(model.file_id, model.vector_status)
+                    )
+                ).all()
+                for file_id, status, count in rows:
+                    per_file = counts.setdefault(str(file_id), _vector_count_shape())
+                    per_file[str(status)] = per_file.get(str(status), 0) + int(count or 0)
         return counts
 
     async def claim_vector_records(
@@ -151,6 +173,35 @@ class KnowledgeGraphRepository:
                     vector_lock_token=None,
                 )
             )
+
+    async def release_vector_records(self, *, record_type: str, record_ids: list[str], lock_token: str) -> int:
+        """把认领后还没有发出请求的记录退回待处理：撤销这次计入的尝试次数，不进入重试退避。
+
+        只动仍由这次认领持有、且仍在处理中的记录；已经落定的记录不带锁令牌，不会被改回。
+        """
+        if not record_ids:
+            return 0
+        model, id_field = self._vector_model(record_type)
+        async with pg_manager.get_async_session_context() as session:
+            result = await session.execute(
+                update(model)
+                .where(
+                    id_field.in_(record_ids),
+                    model.vector_lock_token == lock_token,
+                    model.vector_status == "processing",
+                )
+                .values(
+                    vector_status="pending",
+                    vector_attempt_count=case(
+                        (model.vector_attempt_count > 0, model.vector_attempt_count - 1), else_=0
+                    ),
+                    vector_last_error=None,
+                    vector_next_retry_at=None,
+                    vector_locked_until=None,
+                    vector_lock_token=None,
+                )
+            )
+            return int(result.rowcount or 0)
 
     async def finalize_graph_indexed_chunks(self, kb_id: str, *, file_id: str | None = None) -> int:
         entity_not_indexed = exists().where(

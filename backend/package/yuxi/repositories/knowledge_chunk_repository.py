@@ -127,10 +127,11 @@ class KnowledgeChunkRepository:
 
             return records
 
-    async def delete_by_file_id(self, file_id: str) -> int:
-        async with pg_manager.get_async_session_context() as session:
-            result = await session.execute(delete(KnowledgeChunk).where(KnowledgeChunk.file_id == file_id))
-            return int(result.rowcount or 0)
+    @classmethod
+    async def delete_by_file_id_in_session(cls, session: AsyncSession, file_id: str) -> int:
+        """在调用方的事务里删除文件的分块，供需要与其它写入一起提交的路径使用。"""
+        result = await session.execute(delete(KnowledgeChunk).where(KnowledgeChunk.file_id == file_id))
+        return int(result.rowcount or 0)
 
     async def delete_by_kb_id(self, kb_id: str) -> int:
         async with pg_manager.get_async_session_context() as session:
@@ -327,6 +328,16 @@ class KnowledgeChunkRepository:
                 .order_by(KnowledgeChunk.chunk_index.asc())
             )
             return [{"chunk_id": chunk_id, "details": details or {}} for chunk_id, details in rows.all()]
+
+    async def list_graph_usage_by_kb_id(self, kb_id: str) -> list[dict[str, Any]]:
+        """整库范围只读取分块的归属与图谱状态列，不加载分块正文，供重置前归档各文件的用量。"""
+        async with pg_manager.get_async_session_context() as session:
+            rows = await session.execute(
+                select(KnowledgeChunk.file_id, KnowledgeChunk.graph_extraction_details)
+                .where(KnowledgeChunk.kb_id == kb_id)
+                .order_by(KnowledgeChunk.file_id.asc(), KnowledgeChunk.chunk_index.asc())
+            )
+            return [{"file_id": file_id, "details": details or {}} for file_id, details in rows.all()]
 
     async def mark_graph_indexed(
         self,

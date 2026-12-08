@@ -38,6 +38,32 @@ def _should_repair_file_stats(file_meta: dict) -> bool:
     return status is None or status in INDEXED_STATS_STATUSES
 
 
+async def published_usage_envelope(repo, file_id: str, kb_id: str, attempt_id: str, metadata) -> dict:
+    """解析发布时写入文件行的用量信封。
+
+    清理旧分块时归档的图谱用量已经写进文件行，认领时读到的旧值不再完整：以加锁后的最新值构造，归档的内容才不会被
+    整列替换掉。用量构造失败不能把已经解析成功的文档变成解析失败：退回只带版本号、历史与未发布尝试的信封。
+    """
+    from yuxi.services.model_usage import build_parse_usage, superseded_index_history
+
+    current = await repo.get_by_file_id(file_id, kb_id=kb_id)
+    # 用量列不是对象属于数据损坏：按空对象构造，旧的历史无从带入，不能让发布在这里抛错。
+    stored_usage = getattr(current, "model_usage", None)
+    previous_usage = dict(stored_usage) if isinstance(stored_usage, dict) else {}
+    try:
+        return build_parse_usage(metadata, previous_usage, attempt_id=attempt_id)
+    except Exception as usage_exc:
+        logger.error(f"[model_usage] file_id={file_id} stage=parse usage_build_failed error={type(usage_exc).__name__}")
+        model_usage = {"schema_version": 1, "parse_attempt_id": attempt_id}
+        history = superseded_index_history(previous_usage)
+        if history:
+            model_usage["index_history"] = history
+        for key in ("last_unpublished_parse", "graph_history"):
+            if previous_usage.get(key):
+                model_usage[key] = previous_usage[key]
+        return model_usage
+
+
 class KnowledgeBaseException(Exception):
     """知识库统一异常基类"""
 
@@ -265,7 +291,7 @@ class KnowledgeBase(ABC):
             FileParseControl, cleanup_unpublished_attempt, save_parse_bundle,
         )
         from yuxi.services.ocr_service import parse_document_result
-        from yuxi.services.model_usage import build_parse_usage, unpublished_parse
+        from yuxi.services.model_usage import unpublished_parse
         from yuxi.storage.minio import get_minio_client
 
         attempt_id = uuid.uuid4().hex
@@ -298,7 +324,6 @@ class KnowledgeBase(ABC):
             control.filename = str(file_meta.get("filename") or file_meta.get("original_filename") or file_id)
             control.file_claimed = True
             control.runtime = dict(getattr(record, "parse_runtime", None) or {})
-            control.previous_usage = dict(getattr(record, "model_usage", None) or {})
 
         try:
             file_path = file_meta.get("minio_url") or file_meta.get("path")
@@ -338,15 +363,8 @@ class KnowledgeBase(ABC):
                     if cleanup is None:
                         raise ValueError("当前知识库不支持重新解析派生数据清理")
                     await cleanup(kb_id, file_id)
-                # 用量构造失败不能把已经解析成功的文档变成解析失败：退回只带版本号与未发布尝试的信封。
-                try:
-                    model_usage = build_parse_usage(result.metadata, control.previous_usage, attempt_id=attempt_id)
-                except Exception as usage_exc:
-                    logger.error(f"[model_usage] file_id={file_id} stage=parse usage_build_failed error={type(usage_exc).__name__}")
-                    model_usage = {"schema_version": 1, "parse_attempt_id": attempt_id}
-                    carried = control.previous_usage.get("last_unpublished_parse")
-                    if carried:
-                        model_usage["last_unpublished_parse"] = carried
+                # 清理旧分块时归档的图谱用量已经写进文件行：以加锁后的最新值构造新信封，归档的内容才不会被整列替换掉。
+                model_usage = await published_usage_envelope(repo, file_id, kb_id, attempt_id, result.metadata)
                 data = {
                     "status": FileStatus.PARSED, "markdown_file": markdown_url,
                     "parse_assets_file": assets_url, "parse_runtime": None,

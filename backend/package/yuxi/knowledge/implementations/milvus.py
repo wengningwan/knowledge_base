@@ -1388,8 +1388,16 @@ class MilvusKB(KnowledgeBase):
 
         return sorted(fused.values(), key=lambda item: item.get("fusion_score", 0.0), reverse=True)
 
-    async def delete_file_chunks_only(self, kb_id: str, file_id: str) -> None:
-        """仅删除文件的chunks数据，保留元数据（用于更新操作）"""
+    async def delete_file_chunks_only(self, kb_id: str, file_id: str, *, archive_usage: bool = True) -> None:
+        """仅删除文件的chunks数据，保留元数据（用于更新操作）。
+
+        块级的图谱抽取用量随分块一起消失，图谱向量也随之删除：这部分用量转入文件行的历史，文档的累计用量
+        不因重新入库、重新解析或人工校对而减少。整篇文件马上要删除时调用方关闭归档。
+        """
+        from yuxi.services.model_usage_archive import delete_file_chunks, plan_graph_archive
+
+        # 条目要在任何数据被删除之前算出：向量状态与块级用量读的是删除前的样子。
+        entries = await plan_graph_archive(kb_id, file_id=file_id, archive_extraction=True) if archive_usage else {}
         chunk_repo = KnowledgeChunkRepository()
         if await chunk_repo.has_graph_data_by_file_id(file_id):
             from yuxi.knowledge.graphs.milvus_graph_service import MilvusGraphService
@@ -1408,8 +1416,8 @@ class MilvusKB(KnowledgeBase):
             except Exception as e:
                 logger.error(f"Error checking file existence in Milvus: {e}")
                 raise
-        # 外部删除成功后再移除 chunk 事实，失败时保留可重试的元数据。
-        await chunk_repo.delete_by_file_id(file_id)
+        # 外部删除成功后，归档与移除 chunk 事实在同一事务里提交；失败时两者都不生效，保留可重试的元数据。
+        await delete_file_chunks(kb_id, file_id, entries)
         await KnowledgeFileRepository().update_fields(
             file_id=file_id,
             kb_id=kb_id,
@@ -1425,7 +1433,7 @@ class MilvusKB(KnowledgeBase):
             meta = await self._load_file_meta(kb_id, file_id)
             if meta.get("status") in {"parsing", "indexing"}:
                 raise ValueError("文件正在处理，请取消或等待处理完成后删除")
-            await self.delete_file_chunks_only(kb_id, file_id)
+            await self.delete_file_chunks_only(kb_id, file_id, archive_usage=False)
             await complete_storage_mutation(delete_document_storage(kb_id, file_id, meta))
             await repo.delete(file_id)
 

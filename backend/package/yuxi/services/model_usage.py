@@ -1,4 +1,4 @@
-"""模型用量的归一化、逐次记账与环节记录投影；只依赖标准库、时间工具与日志，不接触数据库与网络。"""
+"""模型用量的归一化、逐次记账与环节记录投影，以及图谱用量汇总、归档条目和向量状态判定；只依赖标准库、时间工具与日志。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ from datetime import UTC, datetime
 
 from yuxi.utils import logger
 from yuxi.utils.datetime_utils import utc_isoformat, utc_now
+
+# 记录时间缺失或无法解析时的排序基准，保证取最值的比较总有定义。
+_MIN_TIME = datetime.min.replace(tzinfo=UTC)
 
 TOKEN_KEYS = ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "provider_cached_input_tokens")
 COUNT_KEYS = (
@@ -32,6 +35,8 @@ STAGE_STATUSES = frozenset(
         "pending",
         "not_requested",
         "not_applicable",
+        # 只用于历史里的占位记录：处理于用量统计上线之前，没有任何用量记录。
+        "not_recorded",
     }
 )
 # 这两类供应商的适配层不产出原始用量，只能读归一化值。
@@ -119,7 +124,7 @@ def normalize_usage(response, *, provider_type: str | None = None) -> dict:
 
 
 class UsageAccount:
-    """按请求累计用量与结局；某个 token 字段在任一响应未知时，汇总后该字段为空。"""
+    """按请求累计用量与结局；某个 token 字段只要有一次响应给出数值，就返回已知部分之和，一次都没有才为空。"""
 
     def __init__(self, *, output_applicable: bool = True):
         self.output_applicable = output_applicable
@@ -130,7 +135,8 @@ class UsageAccount:
         # 最近一次响应是否被截断，供调用方决定协议失败是否还应计为未通过校验。
         self.last_response_truncated = False
         self._sums = dict.fromkeys(TOKEN_KEYS, 0)
-        self._unknown: set[str] = set()
+        # 至少有一次响应给出数值的字段。未取得用量的请求只让合计成为下限，不抹掉已经知道的部分。
+        self._known: set[str] = set()
 
     def _start(self) -> None:
         if self.started_at is None:
@@ -158,9 +164,8 @@ class UsageAccount:
         self.total_mismatch_responses += int(bool(usage.get("total_mismatch")))
         for key in TOKEN_KEYS:
             value = usage.get(key)
-            if value is None:
-                self._unknown.add(key)
-            else:
+            if value is not None:
+                self._known.add(key)
                 self._sums[key] += value
 
     def record_failure(self, *, queue_seconds: float = 0.0) -> None:
@@ -207,12 +212,12 @@ class UsageAccount:
         )
 
     def tokens(self) -> dict:
-        """没有收到响应、或该字段在任一响应未知时为空；向量模型没有输出 token。"""
+        """已知部分之和；没有收到响应、或该字段在任何响应里都没有数值时为空。向量模型没有输出 token。"""
         if not self.responses:
             return dict.fromkeys(TOKEN_KEYS)
         return {
             key: None
-            if key in self._unknown or (key == "output_tokens" and not self.output_applicable)
+            if key not in self._known or (key == "output_tokens" and not self.output_applicable)
             else self._sums[key]
             for key in TOKEN_KEYS
         }
@@ -243,11 +248,10 @@ class UsageAccount:
         if valid["responses"]:
             for key, name in _TOKEN_FIELDS.items():
                 value = valid[name]
-                if value is None:
-                    account._unknown.add(key)
-                else:
+                if value is not None:
+                    account._known.add(key)
                     account._sums[key] = value
-            if "input_tokens" not in account._unknown and "output_tokens" not in account._unknown:
+            if {"input_tokens", "output_tokens"} <= account._known:
                 account._sums["total_tokens"] = account._sums["input_tokens"] + account._sums["output_tokens"]
         return account
 
@@ -306,6 +310,10 @@ def coerce_stage_record(value) -> dict | None:
         record[key] = value.get(key) if isinstance(value.get(key), str) and value.get(key) else None
     for key in _ITEM_COUNT_KEYS:
         record[key] = value.get(key) if is_count(value.get(key)) else None
+    # 上线前抽取、没有用量的分块数：只在按文件聚合的图谱抽取记录里出现，转入历史后仍要让合计保持下限。
+    record["unrecorded_chunks"] = (
+        value.get("unrecorded_chunks") if is_count(value.get("unrecorded_chunks")) else None
+    )
     return record
 
 
@@ -468,7 +476,11 @@ def _isolated(build, fallback: dict, stage: str, attempt_id: str):
 
 
 def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
-    """解析发布时由元数据与执行器快照得到用量信封；snapshot 只用于带出未发布的解析尝试。"""
+    """解析发布时由元数据与执行器快照得到用量信封。
+
+    snapshot 是发布前文件行上的用量，只用来带出不该随版本消失的部分：未发布的解析尝试，
+    以及旧版本的入库记录（随分块一起失效，转入历史）和图谱历史（删除分块时已经归档写入）。
+    """
     now = utc_isoformat(utc_now())
     metadata = metadata if isinstance(metadata, dict) else {}
     snapshot = snapshot if isinstance(snapshot, dict) else {}
@@ -521,12 +533,7 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
             return {}
         execution = review.get("execution") if isinstance(review.get("execution"), dict) else {}
         raw_checks = review.get("failed_checks")
-        # 失败检查的新形态是带 check 字段的对象，旧快照里是标识字符串；两种都按标识归类到环节。
-        checks = [
-            item["check"] if isinstance(item, dict) else item
-            for item in (raw_checks if isinstance(raw_checks, list) else [])
-            if (isinstance(item, dict) and isinstance(item.get("check"), str)) or isinstance(item, str)
-        ]
+        checks = [item for item in raw_checks if isinstance(item, str)] if isinstance(raw_checks, list) else []
         model = str(review.get("model") or "")
         recognition = metadata.get("model_recognition")
         total_pages = recognition.get("total_pages") if isinstance(recognition, dict) else None
@@ -596,6 +603,12 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
     usage.update({key: record for key, record in records.items() if record is not None})
     if snapshot.get("last_unpublished_parse"):
         usage["last_unpublished_parse"] = snapshot["last_unpublished_parse"]
+    history = superseded_index_history(snapshot)
+    if history:
+        usage["index_history"] = history
+    graph_history = snapshot.get("graph_history")
+    if isinstance(graph_history, list) and graph_history:
+        usage["graph_history"] = graph_history
     return usage
 
 
@@ -627,7 +640,7 @@ def summarize_totals(stages: list[dict], *, extra: Sequence[dict] = ()) -> dict:
     """对可见环节求和并给出两个下限标记；未记录、中断或无法读取的环节使合计成为下限。
 
     extra 是当前版本之外有记录的尝试（历次入库、失败的结构化、未发布的解析）：参与求和与下限判定，
-    按环节点名的说明列表仍只列当前版本。
+    按环节点名的说明列表仍只列当前版本，此前的尝试里中断或无法读取的条数单独给出。
     """
     visible = [item for item in [*stages, *extra] if item.get("status") != "not_applicable"]
     models = [item for item in visible if item.get("kind") == "model"]
@@ -650,10 +663,16 @@ def summarize_totals(stages: list[dict], *, extra: Sequence[dict] = ()) -> dict:
         "calls_is_lower_bound": unrecorded > 0 or incomplete,
         "unknown_requests": unknown,
         "unrecorded_chunks": unrecorded,
-        "unknown_stages": [item["key"] for item in models if item.get("unknown_usage_requests")],
+        "unknown_stages": [
+            item["key"] for item in stages
+            if item.get("kind") == "model" and item.get("unknown_usage_requests")
+        ],
         "interrupted_stages": [item["key"] for item in stages if item.get("status") in {"interrupted", "unreadable"}],
         "not_recorded_stages": [item["key"] for item in stages if item.get("status") == "not_recorded"],
         "not_run_stages": [item["key"] for item in stages if item.get("status") == "not_run"],
+        "previous_interrupted": sum(
+            1 for item in extra if item.get("status") in {"interrupted", "unreadable"}
+        ),
         "previous_unknown_requests": sum(
             item.get("unknown_usage_requests") or 0 for item in extra if item.get("kind") == "model"
         ),
@@ -692,7 +711,7 @@ def latest_time(values) -> str | None:
 
 def sum_records(records: list[dict]) -> dict:
     """把若干已通过校验的模型记录相加：计数、耗时与进度相加，开始取最早、结束与最近写入取最晚；
-    某个 token 字段在任一有响应的记录里未知时，相加后该字段为空。"""
+    token 字段取各记录已知部分之和，没有任何记录知道该字段时为空。"""
     summary = {key: sum(item[key] for item in records) for key in (*COUNT_KEYS, "returned")}
     for key in ("call_seconds", "queue_seconds"):
         summary[key] = round(sum(item[key] for item in records), 2)
@@ -701,8 +720,8 @@ def sum_records(records: list[dict]) -> dict:
         summary[key] = sum(values) if values else None
     summary["output_applicable"] = all(item["output_applicable"] for item in records)
     for name in _TOKEN_FIELDS.values():
-        values = [item[name] for item in records if item["responses"]]
-        summary[name] = sum(values) if values and None not in values else None
+        values = [item[name] for item in records if item[name] is not None]
+        summary[name] = sum(values) if values else None
     latest = latest_time(item["recorded_at"] for item in records)
     summary.update(
         kind="model",
@@ -717,13 +736,159 @@ def sum_records(records: list[dict]) -> dict:
 
 
 def accumulate_record(stored, batch) -> dict:
-    """把一批用量累加到已有的累计记录上；已有记录不合法时从这一批重新开始，并留下日志。模型取这一批的。"""
+    """把一批用量累加到已有的累计记录上；已有记录不合法时从这一批重新开始，并留下日志。
+
+    模型取这一批的。状态按各批的结局定：全部成功为完成，全部失败为失败，其余为未完成。
+    后来重试成功不会改写它，是否已经追平由读取方按向量记录的实况判断。
+    """
     records = [item for item in (coerce_stage_record(stored), coerce_stage_record(batch)) if item is not None]
+    if not records:
+        raise ValueError("累计用量里没有合法的环节记录")
     if stored is not None and len(records) < 2:
         logger.warning("[model_usage] stage=graph_vector stored_record_invalid error=accumulated_usage_reset")
     summary = sum_records(records)
     summary["model"] = records[-1]["model"]
+    # 已有的“未完成”里含有成功过的批次，不能再和失败的批次一起归为失败。
+    outcomes = {item["status"] for item in records}
+    summary["status"] = (
+        "completed" if outcomes == {"completed"} else "failed" if outcomes == {"failed"} else "incomplete"
+    )
     return summary
+
+
+def graph_usage_summary(chunks: list[dict]) -> dict:
+    """按文件聚合各块行的图谱抽取用量（纯计算，读取与归档共用）。
+
+    任一块的用量不合法时整环节不可读取，不聚合、不跳过。返回环节状态、汇总记录（不可读取时为空）、
+    各状态的分块数与最早的分块用量记录时间。
+    """
+    succeeded = failed = pending = unrecorded = invalid = 0
+    has_usage = False
+    usages = []
+    for item in chunks:
+        details = item.get("details") if isinstance(item.get("details"), dict) else {}
+        state = details.get("status") or "pending"
+        if state == "succeeded":
+            succeeded += 1
+        elif state == "failed":
+            failed += 1
+        else:
+            pending += 1
+        raw = details.get("usage")
+        if raw is None:
+            unrecorded += state == "succeeded"
+            continue
+        has_usage = True
+        record = coerce_stage_record(raw)
+        if record is None:
+            invalid += 1
+        else:
+            usages.append(record)
+    if not succeeded and not has_usage:
+        status = "not_run"
+    elif invalid:
+        status = "unreadable"
+    elif failed or pending or unrecorded:
+        status = "incomplete"
+    else:
+        status = "completed"
+    # 模型取各块用量里最近一次记录的模型标识：它反映实际抽取用的模型，不依赖知识库当前的配置。
+    latest = max(
+        (item for item in usages if item["model"]),
+        key=lambda item: record_time(item["recorded_at"]) or _MIN_TIME,
+        default=None,
+    )
+    record = None
+    if usages and status != "unreadable":
+        record = sum_records(usages)
+        record.update(
+            model=latest["model"] if latest else None,
+            items_unit="块",
+            # 还有分块没轮到时环节没有结束，不给结束时间。
+            finished_at=None if pending else record["recorded_at"],
+        )
+    return {
+        "status": status,
+        "record": record,
+        "items_total": len(chunks),
+        "items_done": succeeded,
+        "unrecorded_chunks": unrecorded,
+        "failed_chunks": failed,
+        "pending_chunks": pending,
+        # 累计起点是第一块落库的时间，与最近写入时间不是同一个时刻。
+        "since": earliest_time(item["recorded_at"] for item in usages) if record else None,
+    }
+
+
+def vector_stage_status(counts: dict, stored_status, *, graph_active: bool) -> tuple[str, list[tuple[int, str]]]:
+    """图谱向量化的状态取自实体与三元组的实况；一条向量记录都没有时才退回累计记录里的状态。
+
+    返回状态与 (数量, 原因) 列表，原因只有“向量化失败”和“待向量化”两种，界面文案由读取方拼。
+    """
+    failed = int(counts.get("failed") or 0)
+    waiting = int(counts.get("pending") or 0) + int(counts.get("processing") or 0)
+    if failed:
+        return "incomplete", [(failed, "向量化失败")]
+    # 构建仍在进行时这些记录还在排队；构建已经结束还留着的就是没做成。
+    if waiting:
+        return ("running" if graph_active else "incomplete"), [(waiting, "待向量化")]
+    if int(counts.get("indexed") or 0):
+        return "completed", []
+    # 记录里的失败同样是一次已经发生、没有做成的向量化，不能因为记录已清空就说成尚未执行。
+    return (stored_status if stored_status in {"completed", "incomplete", "failed"} else "not_run"), []
+
+
+def unrecorded_record(count: int, *, output_applicable: bool, items_unit: str | None = None, at=None) -> dict:
+    """处理于用量统计上线之前、没有任何记录的图谱抽取或向量化在历史里的占位：只记数量，调用与 token 全部未知。"""
+    return account_record(
+        UsageAccount(output_applicable=output_applicable),
+        status="not_recorded",
+        items_total=count,
+        items_unit=items_unit,
+        started_at=at,
+        finished_at=at,
+    )
+
+
+def graph_history_entry(summary: dict, counts: dict, stored_vector, *, archive_extraction: bool) -> dict | None:
+    """归档条目：即将被删除或重置的图谱抽取与向量化。
+
+    发出过请求的记录原样转入。处理于用量统计上线之前、没有任何记录的抽取与向量化留下“未记录”占位：
+    合计算作下限的事实不能因为换了存放位置而消失。没有可归档的内容时返回 None。
+    """
+    entry = {}
+    if archive_extraction:
+        record = summary["record"]
+        if summary["status"] == "unreadable":
+            entry["graph_extraction"] = dict(INVALID_RECORD)
+        elif record is not None and record["calls"]:
+            # 未记录的分块数随条目保留：历史进入合计后，下限标记不能因为换了存放位置而消失。
+            entry["graph_extraction"] = {
+                **record,
+                "status": summary["status"],
+                "unrecorded_chunks": summary["unrecorded_chunks"],
+            }
+        elif summary["unrecorded_chunks"]:
+            entry["graph_extraction"] = {
+                **unrecorded_record(
+                    summary["unrecorded_chunks"], output_applicable=True, items_unit="块", at=summary["since"]
+                ),
+                "unrecorded_chunks": summary["unrecorded_chunks"],
+            }
+    vector = None if stored_vector is None else coerce_stage_record(stored_vector)
+    if vector is not None and vector["calls"]:
+        # 归档后向量记录不复存在，状态在这里按实况定稿。
+        status, _ = vector_stage_status(counts, vector["status"], graph_active=False)
+        entry["graph_vector"] = {**vector, "status": status}
+    elif stored_vector is not None and vector is None:
+        entry["graph_vector"] = dict(INVALID_RECORD)
+    else:
+        # 待处理的记录还没有向量化过；已索引与失败的记录是做过的，文件行上没有记录说明做于用量统计上线之前。
+        # 合法的零调用记录与抽取分支同样对待：算有记录，不产生占位。
+        attempted = int(counts.get("indexed") or 0) + int(counts.get("failed") or 0)
+        if stored_vector is None and attempted:
+            entry["graph_vector"] = unrecorded_record(attempted, output_applicable=False)
+    return entry or None
 
 
 def superseded_index_history(usage) -> list[dict]:

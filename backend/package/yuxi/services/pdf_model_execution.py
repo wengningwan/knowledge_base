@@ -363,11 +363,12 @@ class PdfModelExecutor:
             for key in COUNT_KEYS:
                 if sum(group[key] for group in groups.values()) != getattr(self.total, key):
                     raise RuntimeError("用量分组之和与总计不一致")
-            # 没有收到响应的分组各 token 字段全为空，只比较有过响应的分组，否则会把正常情况误判为不一致。
-            responded = [group["known_tokens"] for group in groups.values() if group["responses"]]
+            # 每个分组的记账对象同时也记在总计里：某字段只要有任何一个分组知道，总计就必须知道且等于各组已知部分之和；
+            # 没有分组知道时总计为空。没有收到响应的分组各字段全为空，不需要单独排除。
             for key in TOKEN_KEYS:
-                values = [known[key] for known in responded]
-                if values and ((None in values) != (tokens[key] is None) or (None not in values and sum(values) != tokens[key])):
+                values = [group["known_tokens"][key] for group in groups.values()]
+                known = [value for value in values if value is not None]
+                if (tokens[key] is None) != (not known) or (known and sum(known) != tokens[key]):
                     raise RuntimeError("用量分组的 token 之和与总计不一致")
         return {
             "vision_calls": self.vision_calls,

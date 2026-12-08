@@ -44,6 +44,19 @@ def merge_json_object(current, patch) -> dict:
     return merged
 
 
+def merge_usage_envelope(current, patch) -> dict | None:
+    """合并文件行的用量对象，并守住信封不变量：非空的结果一定是带版本号的对象。
+
+    读取方把没有版本号的用量整份判为无法读取，所以版本号不能依赖每个调用方自带；列为空时在这里补上。
+    现有值既不是空也不是对象属于数据损坏：返回 None，调用方不写入，不让一次合并把损坏的证据换成一份看似正常的记录。
+    """
+    if current is not None and not isinstance(current, dict):
+        return None
+    merged = merge_json_object(current, patch)
+    merged.setdefault("schema_version", 1)
+    return merged
+
+
 class KnowledgeFileRepository:
     @asynccontextmanager
     async def lock_file_operation(self, kb_id: str, file_id: str, control=None) -> AsyncIterator[None]:
@@ -92,7 +105,13 @@ class KnowledgeFileRepository:
             return False
         record.parse_assets_file = assets_file
         if usage_patch:
-            record.model_usage = self._merge_json(record.model_usage, usage_patch)
+            merged = merge_usage_envelope(record.model_usage, usage_patch)
+            if merged is None:
+                logger.error(
+                    f"[model_usage] file_id={file_id} stage=figure_analysis stored_envelope_corrupt merge_skipped"
+                )
+            else:
+                record.model_usage = merged
         record.updated_at = utc_now()
         await session.flush()
         return True
@@ -957,10 +976,18 @@ class KnowledgeFileRepository:
         for key, value in data.items():
             setattr(record, key, value)
         for column, patch in (json_merge or {}).items():
-            setattr(record, column, cls._merge_json(getattr(record, column, None), patch))
-
-    # JSON 列的合并规则由模块级 merge_json_object 拥有，仓储内部各处沿用。
-    _merge_json = staticmethod(merge_json_object)
+            current = getattr(record, column, None)
+            if column == "model_usage":
+                merged = merge_usage_envelope(current, patch)
+                if merged is None:
+                    logger.error(
+                        f"[model_usage] file_id={record.file_id} stage=usage "
+                        f"stored_envelope_corrupt merge_skipped entry=fields"
+                    )
+                    continue
+            else:
+                merged = merge_json_object(current, patch)
+            setattr(record, column, merged)
 
     async def merge_model_usage(
         self, *, kb_id: str, file_id: str, patch: dict[str, Any], allowed_statuses: set[str] | None = None,
@@ -991,11 +1018,18 @@ class KnowledgeFileRepository:
         record = await session.scalar(select(KnowledgeFile).where(*filters).with_for_update())
         if record is None:
             return False
+        merged = merge_usage_envelope(record.model_usage, patch)
+        if merged is None:
+            logger.error(
+                f"[model_usage] file_id={file_id} stage=usage "
+                f"stored_envelope_corrupt merge_skipped entry=transaction"
+            )
+            return False
         # updated_at 原样写回：中间快照不应触发列级 onupdate，否则文件会在按更新时间排序的列表里跳动。
         await session.execute(
             update(KnowledgeFile)
             .where(KnowledgeFile.id == record.id)
-            .values(model_usage=self._merge_json(record.model_usage, patch), updated_at=KnowledgeFile.updated_at)
+            .values(model_usage=merged, updated_at=KnowledgeFile.updated_at)
             .execution_options(synchronize_session=False)
         )
         # Core 更新不回写身份映射；让这份实例上的旧值失效，同一事务里再读到的是刚写入的值。

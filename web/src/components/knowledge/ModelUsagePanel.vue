@@ -41,6 +41,7 @@
       </div>
       <p v-if="lowerBoundLine" class="usage-muted usage-lower-bound">合计为已知下限：{{ lowerBoundLine }}</p>
       <p v-if="previous.length" class="usage-muted usage-lower-bound">合计包含当前版本之外有记录的尝试，明细见下方。</p>
+      <p v-if="unpublishedLine" class="usage-muted usage-lower-bound">{{ unpublishedLine }}</p>
       <section v-for="group in groups" :key="group.name" class="usage-group">
         <h4 class="usage-group-title">
           {{ group.name }}<span v-if="group.stages.length > 1" class="usage-muted"> · {{ group.stages.length }} 个类别</span>
@@ -71,21 +72,23 @@
       </section>
       <details v-if="previous.length" class="usage-card usage-unpublished" open>
         <summary>
-          <span class="usage-unpublished-title">之前有记录的 {{ previous.length }} 项尝试</span>
+          <span class="usage-unpublished-title">之前有记录的 {{ previous.length }} 条用量</span>
           <span class="usage-muted">已计入合计，不属于当前版本</span>
         </summary>
         <table class="usage-table">
           <thead>
-            <tr><th>环节</th><th>状态</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>耗时</th><th>开始时间</th><th>结束时间</th></tr>
+            <tr><th>环节</th><th>尝试</th><th>状态</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>耗时</th><th>开始时间</th><th>结束时间</th></tr>
           </thead>
           <tbody>
             <tr v-for="(attempt, index) in previous" :key="`${attempt.attempt}-${index}`">
               <td>{{ attempt.label }}</td>
+              <td>{{ ATTEMPT_LABELS[attempt.attempt] || attempt.attempt }}</td>
               <td><span class="usage-tag" :class="tone(attempt.status)">{{ attempt.status === 'completed' ? '完成' : statusLabel(attempt.status) }}</span></td>
-              <td>{{ attempt.calls == null ? '—' : fmt(attempt.calls) }}</td>
+              <!-- 未记录的占位条目没有数字：调用与耗时显示为“—”，不用 0 代替。 -->
+              <td>{{ attempt.calls == null || attempt.status === 'not_recorded' ? '—' : fmt(attempt.calls) }}</td>
               <td>{{ tokenText(attempt, 'input_tokens') }}</td>
               <td>{{ attempt.output_applicable === false ? '—' : tokenText(attempt, 'output_tokens') }}</td>
-              <td>{{ duration(attempt.call_seconds) }}</td>
+              <td>{{ attempt.status === 'not_recorded' ? '—' : duration(attempt.call_seconds) }}</td>
               <td>{{ time(attempt.started_at) }}</td>
               <td>{{ time(attempt.finished_at) }}</td>
             </tr>
@@ -178,10 +181,28 @@ const groups = computed(() =>
     .filter((group) => group.stages.length)
 )
 const applicable = computed(() => categories.value.filter((stage) => stage.status !== 'not_applicable'))
-// 当前版本之外有记录的尝试（被替换的入库、更早的结构化版本）：单独列出，已计入合计。
+// 当前版本之外有记录的尝试（被替换的入库与图谱记录、更早的结构化版本、未发布的解析）：单独列出，已计入合计。
 const previous = computed(() =>
   (data.value?.previous_attempts || []).map((view) => ({ ...view, label: LABEL_OVERRIDES[view.key] || view.label }))
 )
+// 尝试类型的名称：入库与图谱记录来自文件行的历史，结构化来自更早的版本行，解析是最近一次未发布的解析尝试。
+const ATTEMPT_LABELS = { index: '入库', structure: '结构化', graph: '图谱', parse: '未发布的解析' }
+// 最近一次未发布的解析尝试：它没有发出任何请求时清单里没有它的环节，这一行仍然说明它发生过。
+const unpublishedLine = computed(() => {
+  const attempt = data.value?.last_unpublished_parse
+  if (!attempt) return ''
+  const id = attempt.attempt_id ? `（${attempt.attempt_id.slice(0, 4)}）` : ''
+  const parts = [`最近一次未发布的解析尝试${id}：${statusLabel(attempt.status)}`]
+  if (attempt.started_at) parts.push(`开始 ${time(attempt.started_at)}`)
+  if (attempt.ended_at) parts.push(`结束 ${time(attempt.ended_at)}`)
+  if (attempt.reason) parts.push(attempt.reason)
+  // 没有发出过模型请求的尝试不产生用量，不能说它“已计入合计”；记录损坏时调用量读不出来，也不能说它没发过请求。
+  const stages = Array.isArray(attempt.stages) ? attempt.stages : []
+  const called = stages.some((stage) => stage.calls > 0)
+  const unreadable = stages.some((stage) => stage.calls == null)
+  parts.push(called ? '调用已计入合计' : unreadable ? '用量记录无法读取' : '没有发出模型请求')
+  return parts.join(' · ')
+})
 // 每个类别的说明与小区块只推导一次，模板按类别键取用。
 const cards = computed(() =>
   Object.fromEntries(categories.value.map((stage) => [stage.key, { lines: describe(stage), blocks: blocks(stage) }]))
@@ -218,6 +239,8 @@ const lowerBoundLine = computed(() => {
   }
   if (totals.unrecorded_chunks > 0) parts.push(`${totals.unrecorded_chunks} 个分块未记录用量（图谱抽取）`)
   if (totals.previous_unknown_requests > 0) parts.push(`此前的尝试里有 ${totals.previous_unknown_requests} 次请求未取得用量`)
+  // 此前的尝试里中断或无法读取的记录同样让合计成为下限，按环节点名的清单只列当前版本，这里只给条数。
+  if (totals.previous_interrupted > 0) parts.push(`此前的尝试里有 ${totals.previous_interrupted} 条记录中断或无法读取，未落库的用量未记录`)
   // 同一类别的多个环节可能同时在列表里，按类别名称去重后再列出。
   for (const label of new Set((totals.interrupted_stages || []).map(labelOf))) parts.push(`${label}中断，未落库的用量未记录`)
   // 处理于统计上线之前的环节不逐个解释，图例里的“≥”已经说明含义。
@@ -285,6 +308,10 @@ function mergeStage(key, label, items) {
   view.output_tokens = sumField(members.filter((stage) => stage.output_applicable !== false), 'output_tokens')
   // 模型取第一个非空成员的：首个成员可能没有模型而后面有。
   view.model = members.map((stage) => stage.model).find(Boolean) || null
+  // 成员用了不同模型时逐个列出属于哪个环节：合计的 token 分属不同模型，只挂一个名字会把别的模型的调用算到它头上。
+  view.models = members
+    .filter((stage, index) => stage.model && members.findIndex((other) => other.model === stage.model) === index)
+    .map((stage) => ({ model: stage.model, label: stage.label }))
   // “N 次请求未取得用量”按类别合计生成（完成的成员也可能有）；其余说明取未完成成员的。
   const notes = members
     .filter((stage) => stage.status !== 'completed')
@@ -376,7 +403,9 @@ function blocks(stage) {
   if (SKIPPED.includes(stage.status)) return []
   const list = []
   if (stage.kind !== 'non_model') {
-    if (stage.model) list.push({ label: '模型', value: stage.model })
+    if (stage.models && stage.models.length > 1) {
+      list.push({ label: '模型', value: stage.models.map((item) => `${item.model}（${item.label}）`).join('、') })
+    } else if (stage.model) list.push({ label: '模型', value: stage.model })
     list.push({
       label: '调用',
       value: stage.calls == null ? '—' : `${stage.status === 'interrupted' ? '≥' : ''}${fmt(stage.calls)}`,
