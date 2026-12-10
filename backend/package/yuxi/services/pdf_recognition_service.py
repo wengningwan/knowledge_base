@@ -180,6 +180,7 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
                 "usage": _recognition_usage(None),
                 "queue_seconds": None,
                 "call_seconds": None,
+                "finished_at": None,
             }
             record["attempts"].append(outcome)
             started = time.monotonic()
@@ -202,6 +203,7 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
                     },
                     queue_seconds=round(response.queue_seconds, 3),
                     call_seconds=round(response.call_seconds, 3),
+                    finished_at=datetime.now(UTC).isoformat(),
                 )
                 if response.truncated:
                     raise InvalidRecognitionResponse("response_truncated")
@@ -234,7 +236,7 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
                 raise
             except Exception as exc:
                 reason, retryable = _recognition_failure(exc)
-                outcome.update(status="failed", reason=reason)
+                outcome.update(status="failed", reason=reason, finished_at=datetime.now(UTC).isoformat())
                 logger.warning(
                     f"{prefix} page={page} status=failed request_id={request_id} attempt={attempt}"
                     f" reason={reason} elapsed_s={time.monotonic() - started:.2f}"

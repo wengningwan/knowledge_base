@@ -132,6 +132,8 @@ class UsageAccount:
             setattr(self, key, 0)
         self.call_seconds = self.queue_seconds = 0.0
         self.started_at = None
+        # 最近一次收到响应或确认失败的时刻；解析发布时据此写环节的真实结束时间，不再用发布时刻代替。
+        self.last_activity_at = None
         # 最近一次响应是否被截断，供调用方决定协议失败是否还应计为未通过校验。
         self.last_response_truncated = False
         self._sums = dict.fromkeys(TOKEN_KEYS, 0)
@@ -150,6 +152,7 @@ class UsageAccount:
     def record_response(self, usage, *, truncated: bool = False, queue_seconds: float = 0.0) -> None:
         """记录一次收到响应的请求；usage 是 normalize_usage 的结果，没有用量对象时传 None。"""
         self._start()
+        self.last_activity_at = utc_isoformat(utc_now())
         self.responses += 1
         self.truncated_responses += int(bool(truncated))
         self.last_response_truncated = bool(truncated)
@@ -171,6 +174,7 @@ class UsageAccount:
     def record_failure(self, *, queue_seconds: float = 0.0) -> None:
         """记录一次没有取得可解析响应的请求，用量按未知计。"""
         self._start()
+        self.last_activity_at = utc_isoformat(utc_now())
         self.failed_requests += 1
         self.unknown_usage_requests += 1
         self.queue_seconds += queue_seconds
@@ -228,6 +232,7 @@ class UsageAccount:
             "call_seconds": self.call_seconds,
             "queue_seconds": self.queue_seconds,
             "started_at": self.started_at,
+            "last_activity_at": self.last_activity_at,
             **self.tokens(),
         }
 
@@ -245,6 +250,8 @@ class UsageAccount:
             valid["queue_seconds"],
             valid["started_at"],
         )
+        restored_at = record.get("last_activity_at")
+        account.last_activity_at = restored_at if isinstance(restored_at, str) and restored_at else None
         if valid["responses"]:
             for key, name in _TOKEN_FIELDS.items():
                 value = valid[name]
@@ -426,6 +433,8 @@ def recognition_record(stage, *, scope_id=None, now=None, finished_at=None) -> d
         account.add_call_seconds(item.get("call_seconds") or 0.0)
     starts = [item["started_at"] for item in attempts if isinstance(item.get("started_at"), str)]
     account.started_at = min(starts) if starts else None
+    # 结束时间取各次尝试真实收尾的最晚时刻；旧数据没有该值时退回调用方给定的时间。
+    ends = [item["finished_at"] for item in attempts if isinstance(item.get("finished_at"), str)]
     snapshot = account.snapshot()
     return stage_record(
         snapshot,
@@ -435,7 +444,7 @@ def recognition_record(stage, *, scope_id=None, now=None, finished_at=None) -> d
         model=stage.get("model"),
         now=now,
         started_at=account.started_at,
-        finished_at=finished_at,
+        finished_at=latest_time(ends) or finished_at,
         items_total=total_pages,
         retried_items=sum(len(page.get("attempts", [])) > 1 for page in stage.get("pages", [])),
     )
@@ -519,7 +528,10 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
             if technical
             else "completed"
         )
-        return stats_record(execution, status=status, scope_id=attempt_id, model=review_model, finished_at=now, now=now)
+        return stats_record(
+            execution, status=status, scope_id=attempt_id, model=review_model,
+            finished_at=execution.get("last_activity_at") or now, now=now,
+        )
 
     def model_recognition():
         recognition = metadata.get("model_recognition")
@@ -541,6 +553,7 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
         records = {}
         for group, key in REVIEW_GROUPS:
             own = any(item.startswith(f"{group}-") for item in checks)
+            stats = groups.get(group) if isinstance(groups.get(group), dict) else {}
             status = (
                 "not_requested"
                 if not model
@@ -551,11 +564,11 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
                 else "completed"
             )
             records[key] = stats_record(
-                groups.get(group) if isinstance(groups.get(group), dict) else {},
+                stats,
                 status=status,
                 scope_id=attempt_id,
                 model=model,
-                finished_at=None if status in {"pending", "not_requested", "not_applicable"} else now,
+                finished_at=None if status in {"pending", "not_requested", "not_applicable"} else (stats.get("last_activity_at") or now),
                 now=now,
                 items_total=(total_pages - 1 if is_count(total_pages) else None) if group == "seam" else total_pages,
             )
@@ -580,7 +593,7 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
             status=status,
             scope_id=attempt_id,
             model=str(figure.get("model") or ""),
-            finished_at=None if status in {"pending", "not_requested", "not_applicable"} else now,
+            finished_at=None if status in {"pending", "not_requested", "not_applicable"} else (execution.get("last_activity_at") or now),
             now=now,
             items_total=total,
             items_done=figure.get("completed"),

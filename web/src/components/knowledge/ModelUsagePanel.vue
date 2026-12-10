@@ -88,7 +88,7 @@
               <td>{{ attempt.calls == null || attempt.status === 'not_recorded' ? '—' : fmt(attempt.calls) }}</td>
               <td>{{ tokenText(attempt, 'input_tokens') }}</td>
               <td>{{ attempt.output_applicable === false ? '—' : tokenText(attempt, 'output_tokens') }}</td>
-              <td>{{ attempt.status === 'not_recorded' ? '—' : duration(attempt.call_seconds) }}</td>
+              <td>{{ attempt.status === 'not_recorded' ? '—' : duration(spanSeconds(attempt)) }}</td>
               <td>{{ time(attempt.started_at) }}</td>
               <td>{{ time(attempt.finished_at) }}</td>
             </tr>
@@ -221,10 +221,9 @@ const kpis = computed(() => {
   const tokenPrefix = totals.tokens_is_lower_bound ? '≥' : ''
   const calls = totals.calls
   return [
-    { label: '模型调用次数', value: calls == null ? '—' : `${callPrefix}${fmt(calls)}` },
-    { label: '调用耗时合计', value: calls == null ? '—' : `${callPrefix}${duration(totals.call_seconds)}` },
     { label: '输入 token', value: totals.input_tokens == null ? '—' : `${tokenPrefix}${fmt(totals.input_tokens)}` },
-    { label: '输出 token', value: totals.output_tokens == null ? '—' : `${tokenPrefix}${fmt(totals.output_tokens)}` }
+    { label: '输出 token', value: totals.output_tokens == null ? '—' : `${tokenPrefix}${fmt(totals.output_tokens)}` },
+    { label: '模型调用次数', value: calls == null ? '—' : `${callPrefix}${fmt(calls)}` }
   ]
 })
 
@@ -273,6 +272,14 @@ function duration(seconds) {
   const hours = Math.floor(total / 3600)
   if (hours) return `${hours} 小时 ${Math.floor((total % 3600) / 60)} 分`
   return `${Math.floor(total / 60)} 分 ${total % 60} 秒`
+}
+
+// 环节耗时按开始到结束的间隔展示；进行中或时间缺失时为空。
+function spanSeconds(stage) {
+  const start = dayjs(stage.started_at)
+  const end = dayjs(stage.finished_at)
+  if (!start.isValid() || !end.isValid() || end.isBefore(start)) return null
+  return end.diff(start, 'second', true)
 }
 
 // 时间按浏览器本地时区显示，不沿用项目里固定上海时区的工具。
@@ -414,13 +421,10 @@ function blocks(stage) {
     list.push({ label: '输入 token', value: tokenText(stage, 'input_tokens') })
     if (stage.output_applicable !== false) list.push({ label: '输出 token', value: tokenText(stage, 'output_tokens') })
   }
-  // 非模型环节只有耗时毫秒数；没有记录时保持为空，不能把 null 当成 0 秒。
-  const elapsed = stage.kind === 'non_model'
-    ? (Number.isFinite(stage.elapsed_ms) ? stage.elapsed_ms / 1000 : null)
-    : stage.call_seconds
-  list.push({ label: '耗时', value: duration(elapsed), note: stage.queue_seconds >= 1 ? `发出前等待 ${duration(stage.queue_seconds)}` : '' })
-  list.push({ label: '开始时间', value: time(stage.started_at) })
   const active = stage.status === 'running' || stage.status === 'pending'
+  // 耗时是开始到结束的间隔；进行中还没有结束时间，保持为空。
+  list.push({ label: '耗时', value: duration(active ? null : spanSeconds(stage)), note: stage.queue_seconds >= 1 ? `发出前等待 ${duration(stage.queue_seconds)}` : '' })
+  list.push({ label: '开始时间', value: time(stage.started_at) })
   list.push({ label: '结束时间', value: active ? '进行中' : time(stage.finished_at) })
   return list
 }
@@ -540,7 +544,12 @@ onBeforeUnmount(() => {
   background: var(--gray-0);
 }
 
-.usage-kpis,
+.usage-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
 .usage-cards {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -671,5 +680,6 @@ onBeforeUnmount(() => {
 
 @container (max-width: 680px) {
   .usage-header { flex-wrap: wrap; }
+  .usage-kpis { grid-template-columns: 1fr; }
 }
 </style>
