@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections import defaultdict
@@ -10,17 +11,25 @@ from datetime import UTC, datetime
 
 from yuxi.knowledge.parser.base import DocumentParserException
 from yuxi.knowledge.parser.pdf_final_source import check_final_page_joins, check_final_source_page
-from yuxi.knowledge.parser.pdf_native import count_pdf_pages, read_native_page_async, render_pdf_region_async
+from yuxi.knowledge.parser.pdf_native import (
+    count_pdf_pages,
+    extract_native_figures,
+    read_native_page_async,
+    render_pdf_region_async,
+)
 from yuxi.knowledge.parser.pdf_recognition import (
+    FIGURE_LOCATION_PROMPT,
     PROMPT_VERSION,
     RECOGNITION_PROMPT,
     InvalidRecognitionResponse,
     normalize_recognition_page,
+    parse_figure_locations,
 )
 from yuxi.knowledge.parser.pdf_recognition_source import check_recognition_source
 from yuxi.knowledge.parser.pdf_structure import render_document
 from yuxi.knowledge.parser.result import ParsedDocument
 from yuxi.models.chat import ModelRequestError
+from yuxi.services.model_usage import UsageAccount
 from yuxi.services.pdf_model_execution import (
     InvalidPdfModelResponse,
     PdfModelExecutor,
@@ -316,7 +325,8 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
         "status": source_status, **source_check, "failed_pages": sorted(failed_source_pages),
     }
     logger.info(f"{prefix} source_check={source_status} coverage={source_check}")
-    result = await enrich_document(result, file_path, params, control)
+    native_figures = await _resolve_figures(result, file_path, executor, stage["pages"], control)
+    result = await enrich_document(result, file_path, params, control, native_figures=native_figures)
     if not result.markdown.strip():
         raise DocumentParserException("模型未识别到可用正文", "pdf_model_recognition", "empty_recognition")
     if review_executor and control and control.context:
@@ -356,6 +366,132 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
         stage["warnings"].append("incomplete_usage")
     result.metadata["model_recognition"] = stage
     return result
+
+
+async def _resolve_figures(result, file_path, executor, pages, control) -> dict:
+    """先提取原生插图，仅对未解决的图位按页请求一次视觉定位。"""
+    from pypdfium2 import PdfiumError
+
+    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+
+    if not result.figures:
+        return {}
+    sources = await extract_native_figures(file_path, result.blocks, result.figures, result.diagnostics)
+    pending = defaultdict(dict)
+    occupied = defaultdict(dict)
+    for figure in result.figures:
+        block_id, page = figure["id"], figure["page"]
+        source = sources.get(block_id, {})
+        if source.get("data"):
+            occupied[page][block_id] = source["bbox"]
+        elif not source.get("grouped_into") and not source.get("retry_with"):
+            pending[page][block_id] = {
+                "bbox": source.get("bbox", figure["bbox"]),
+                "caption": source.get("main_caption", {}).get("content", figure.get("caption", "")),
+            }
+    if not pending:
+        return sources
+    locations = {}
+
+    async def locate(record):
+        """按页收集补定位结果，同一组子图只请求一次。"""
+        page = record["page"]
+        targets = pending[page]
+        if control:
+            await control.check_cancelled()
+        try:
+            image = await render_pdf_region_async(file_path, page, [0, 0, 1, 1])
+        except (PdfiumError, OSError, ValueError):
+            record["warnings"].append("figure_location_render_failed")
+            boxes, reason = {}, "原页渲染失败"
+        else:
+            boxes, reason = await _locate_page_figures(record, targets, image, executor, control)
+        locations.update(boxes)
+        for key in targets.keys() - boxes.keys():
+            sources.setdefault(key, {})["location_failure"] = reason or "未返回可靠的插图位置"
+
+    await run_pdf_workers([record for record in pages if record["page"] in pending], locate, executor.concurrency)
+    if control:
+        await control.check_cancelled()
+    if not locations:
+        return sources
+    try:
+        candidates = await extract_native_figures(
+            file_path, result.blocks, result.figures, result.diagnostics, locations=locations
+        )
+    except (PdfiumError, OSError, ValueError) as exc:
+        result.diagnostics.append({"kind": "figure_location_extraction_failed", "reason": type(exc).__name__})
+        for key in locations:
+            sources.setdefault(key, {})["location_failure"] = "无法读取原生绘图"
+        return sources
+
+    # 同时核对首次取得的图片和本轮候选的实际范围，避免两个图位争用同一幅图。
+    for page, targets in pending.items():
+        boxes = occupied[page]
+        boxes.update({key: candidates[key]["bbox"] for key in targets if candidates.get(key, {}).get("data")})
+        for key in targets.keys() & locations.keys():
+            if key not in boxes:
+                sources.setdefault(key, {})["location_failure"] = "原生对象未能确认完整边界"
+                continue
+            box = boxes[key]
+            if any(
+                other_id != key and max(overlap_fraction(box, other), overlap_fraction(other, box)) >= 0.1
+                for other_id, other in boxes.items()
+            ):
+                sources.setdefault(key, {})["location_failure"] = "与同页其他插图重叠"
+                continue
+            sources[key] = candidates[key]
+    for key, candidate in candidates.items():
+        owner = candidate.get("grouped_into")
+        if owner and sources.get(owner, {}).get("data"):
+            sources[key] = candidate
+    return sources
+
+
+async def _locate_page_figures(record, targets, image, executor, control) -> tuple[dict, str | None]:
+    """整页仅作为定位输入，按实际发送的请求记录用量与结局。"""
+    account = UsageAccount()
+    request_id = uuid.uuid4().hex
+    response = None
+    reason = None
+    try:
+        response = await executor.request(
+            json.dumps(targets, ensure_ascii=False),
+            image,
+            system_prompt=FIGURE_LOCATION_PROMPT,
+            batch_id=f"figure-location-{record['page']}",
+            request_id=request_id,
+            request_account=account,
+        )
+        if response.truncated:
+            raise InvalidRecognitionResponse("response_truncated")
+        boxes = parse_figure_locations(response.text, targets)
+    except Exception as exc:
+        if control:
+            await control.check_cancelled()
+        if response is not None and not response.truncated:
+            executor.reject(response)
+        reason, _ = _recognition_failure(exc)
+        record["warnings"].append("figure_location_failed")
+        boxes = {}
+
+    # 准入失败没有供应商调用。非文本响应仍保留供应商已报告的用量。
+    if account.calls:
+        record["request_ids"].append(request_id)
+        record["attempts"].append({
+            "request_id": request_id,
+            "purpose": "figure_location",
+            "status": "failed" if reason else "completed",
+            "reason": reason,
+            "started_at": account.started_at,
+            "finished_at": account.last_activity_at,
+            "response_received": bool(account.responses),
+            "truncated": account.last_response_truncated,
+            "usage": _recognition_usage(response.usage if response else account.tokens()),
+            "queue_seconds": round(account.queue_seconds, 3),
+            "call_seconds": round(account.call_seconds, 3),
+        })
+    return boxes, reason
 
 
 async def _review_final_document(result, file_path, prefix, control, executor, check_review) -> int:

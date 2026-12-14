@@ -151,6 +151,7 @@ class PdfModelExecutor:
         system_prompt=None,
         request_id=None,
         group=None,
+        request_account: UsageAccount | None = None,
     ):
         """默认日志只记安全规模和真实用量；请求结局互斥，取消时释放当前请求的共享槽。"""
         await self._check()
@@ -188,6 +189,8 @@ class PdfModelExecutor:
             # 否则排队时被取消的请求会留下一个没有任何请求的分组。
             if group:
                 buckets.append(self.groups.setdefault(group, UsageAccount()))
+            if request_account is not None:
+                buckets.append(request_account)
             for bucket in buckets:
                 bucket.queue_seconds += queue_s
                 bucket.record_call()

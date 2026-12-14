@@ -446,7 +446,10 @@ def recognition_record(stage, *, scope_id=None, now=None, finished_at=None) -> d
         started_at=account.started_at,
         finished_at=latest_time(ends) or finished_at,
         items_total=total_pages,
-        retried_items=sum(len(page.get("attempts", [])) > 1 for page in stage.get("pages", [])),
+        retried_items=sum(
+            sum(item.get("purpose") != "figure_location" for item in page.get("attempts", [])) > 1
+            for page in pages
+        ),
     )
 
 

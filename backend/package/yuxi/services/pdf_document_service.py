@@ -48,18 +48,15 @@ async def build_native_document(file_path: str):
     return result
 
 
-async def enrich_document(result, file_path: str, params: dict, control=None):
+async def enrich_document(result, file_path: str, params: dict, control=None, *, native_figures: dict | None = None):
     """先确保原图自足，再分别运行可选局部校对和插图解释。"""
-    from yuxi.knowledge.parser.pdf_native import extract_native_figures, render_pdf_region_async
+    from yuxi.knowledge.parser.pdf_native import render_pdf_region_async
     from yuxi.knowledge.parser.pdf_structure import render_document
     from yuxi.services.pdf_figure_analysis_service import analyze_document_figures
     from yuxi.services.pdf_review_service import review_pdf_document
 
     is_model_mode = params.get("pdf_parse_mode", "ocr") == "model"
-    native_figures = (
-        await extract_native_figures(file_path, result.blocks, result.figures, result.diagnostics)
-        if is_model_mode and result.figures else {}
-    )
+    native_figures = native_figures or {}
     by_figure = {figure["id"]: figure for figure in result.figures}
     base_url = (params.get("_ocr_processor_kwargs") or {}).get("server_url") or ""
     for block in result.blocks:
@@ -105,17 +102,26 @@ async def enrich_document(result, file_path: str, params: dict, control=None):
                 raise ValueError("插图缺少原图或可定位区域")
             asset_id = f"{block['id']}_source"
             native = native_figures.get(block["id"], {})
+            if native.get("grouped_into"):
+                block["grouped_into"] = native["grouped_into"]
+                continue
             data = native.get("data")
             if data:
                 block["bbox"] = native["bbox"]
                 block["image_source"] = native["image_source"]
+                if caption := native.get("main_caption"):
+                    by_figure[block["id"]].update(caption_block_id=caption["id"], caption=caption["content"])
             elif is_model_mode and kind in {"picture", "chemical_structure"}:
                 block["content"] = f"【插图见原 PDF 第 {block['page']} 页】"
+                reason = native.get("reason", "缺少可独立定位的内嵌图像或可靠的绘图范围")
+                owner = native_figures.get(native["retry_with"], {}) if native.get("retry_with") else native
+                if failure := owner.get("location_failure"):
+                    reason += f"。二次定位未通过（{failure}）"
                 result.diagnostics.append({
                     "kind": "figure_source_unresolved",
                     "page": block["page"],
                     "block_id": block["id"],
-                    "reason": native.get("reason", "缺少可独立定位的内嵌图像或可靠的绘图范围"),
+                    "reason": reason,
                 })
                 continue
             else:
