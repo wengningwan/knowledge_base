@@ -50,14 +50,14 @@ async def build_native_document(file_path: str):
 
 async def enrich_document(result, file_path: str, params: dict, control=None):
     """先确保原图自足，再分别运行可选局部校对和插图解释。"""
-    from yuxi.knowledge.parser.pdf_native import extract_native_figures, figure_crop_region, render_pdf_region_async
+    from yuxi.knowledge.parser.pdf_native import extract_native_figures, render_pdf_region_async
     from yuxi.knowledge.parser.pdf_structure import render_document
     from yuxi.services.pdf_figure_analysis_service import analyze_document_figures
     from yuxi.services.pdf_review_service import review_pdf_document
 
     is_model_mode = params.get("pdf_parse_mode", "ocr") == "model"
     native_figures = (
-        await extract_native_figures(file_path, result.blocks, result.diagnostics)
+        await extract_native_figures(file_path, result.blocks, result.figures, result.diagnostics)
         if is_model_mode and result.figures else {}
     )
     by_figure = {figure["id"]: figure for figure in result.figures}
@@ -108,14 +108,17 @@ async def enrich_document(result, file_path: str, params: dict, control=None):
             data = native.get("data")
             if data:
                 block["bbox"] = native["bbox"]
+                block["image_source"] = native["image_source"]
+            elif is_model_mode and kind in {"picture", "chemical_structure"}:
+                block["content"] = f"【插图见原 PDF 第 {block['page']} 页】"
+                result.diagnostics.append({
+                    "kind": "figure_source_unresolved",
+                    "page": block["page"],
+                    "block_id": block["id"],
+                    "reason": native.get("reason", "缺少可独立定位的内嵌图像或可靠的绘图范围"),
+                })
+                continue
             else:
-                if is_model_mode and kind in {"picture", "chemical_structure"}:
-                    block["bbox"] = figure_crop_region(block, result.blocks, native.get("bbox"))
-                    result.diagnostics.append({
-                        "kind": "figure_region_fallback",
-                        "block_id": block["id"],
-                        "reason": native.get("reason", "未匹配到可唯一归属的内嵌图像"),
-                    })
                 data = await render_pdf_region_async(file_path, block["page"], block["bbox"])
             result.assets[asset_id] = {"data": data, "mime": "image/png", "page": block["page"], "bbox": block["bbox"], "role": kind}
             original = str(block.get("content") or "").strip() if kind == "unknown" else ""
@@ -127,6 +130,8 @@ async def enrich_document(result, file_path: str, params: dict, control=None):
             figure = by_figure.get(block["id"], {"id": block["id"]})
             figure.update({key: block.get(key) for key in ("page", "bbox", "asset_id", "asset_ids", "type")})
             figure["image_url"] = f"asset://{block['asset_id']}" if block.get("asset_id") else ""
+            if block.get("image_source"):
+                figure["image_source"] = block["image_source"]
             if is_model_mode:
                 figure.setdefault("caption", "")
             else:

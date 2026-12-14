@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 import io
 import math
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
 
@@ -112,20 +113,27 @@ async def read_native_image_regions_async(file_path: str, diagnostics: list[dict
     return await _run_pdfium(_read_native_images, file_path, diagnostics)
 
 
-async def extract_native_figures(file_path: str, blocks: list[dict], diagnostics: list[dict]) -> dict:
-    """只提取与模型图块匹配的 PDF 图像，取消时等待源文件释放。"""
+async def extract_native_figures(
+    file_path: str, blocks: list[dict], figures: list[dict], diagnostics: list[dict]
+) -> dict:
+    """按原生对象还原模型识别到的插图，取消时等待源文件释放。"""
+    figure_pages = {figure["page"] for figure in figures}
     by_page = {}
     for block in blocks:
-        if block["type"] in {"picture", "chemical_structure"}:
+        if block["page"] in figure_pages:
             by_page.setdefault(block["page"], []).append(block)
-    records = await _run_pdfium(_read_native_images, file_path, diagnostics, by_page)
+    caption_ids = {figure["id"]: figure.get("caption_block_id") for figure in figures}
+    records = await _run_pdfium(_read_native_images, file_path, diagnostics, by_page, caption_ids)
     return {record["id"]: record for record in records}
 
 
 def _read_native_images(
-    file_path: str, diagnostics: list[dict] | None, figure_pages: dict[int, list[dict]] | None = None
+    file_path: str,
+    diagnostics: list[dict] | None,
+    figure_pages: dict[int, list[dict]] | None = None,
+    caption_ids: dict[str, str | None] | None = None,
 ) -> list[dict]:
-    """在页面关闭前读取图像位置及选中对象的像素。"""
+    """在页面关闭前读取位图位置或生成已定位插图的资产。"""
     import pypdfium2 as pdfium
 
     from yuxi.knowledge.utils.pdf_utils import PDFIUM_LOCK
@@ -141,7 +149,13 @@ def _read_native_images(
                 try:
                     position, device_width, device_height = _page_position(pdfium, page)
                     page_images = []
+                    image_roots = {}
+                    page_objects = []
+                    layout = []
+                    form_contents = defaultdict(Counter)
+                    root = None
                     regions_complete = True
+                    layout_complete = True
                     for index, item in enumerate(page.get_objects(max_depth=16)):
                         if index >= 100_000:
                             message = "PDF 单页对象数超过区域遍历上限"
@@ -160,18 +174,17 @@ def _read_native_images(
                                 raise ValueError(message["message"])
                             diagnostics.append(message)
                             regions_complete = False
-                        if item.type != pdfium.raw.FPDF_PAGEOBJ_IMAGE:
+                        is_image = item.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE
+                        if figure_pages is not None:
+                            if item.level == 0:
+                                root = item
+                                page_objects.append(item)
+                            else:
+                                form_contents[id(root)][item.type] += 1
+                        if not is_image and (figure_pages is None or item.level != 0):
                             continue
                         try:
-                            corners = [(0, 0), (1, 0), (1, 1), (0, 1)]
-                            current = item
-                            while current is not None:
-                                matrix = current.get_matrix()
-                                corners = [matrix.on_point(x, y) for x, y in corners]
-                                current = current.container
-                            if not all(math.isfinite(value) for point in corners for value in point):
-                                raise ValueError("图像矩阵包含非有限坐标")
-                            bbox = _visible_bbox(position, device_width, device_height, corners)
+                            bbox = _page_object_bbox(item, position, device_width, device_height, is_image=is_image)
                             if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
                                 continue
                             if figure_pages is None:
@@ -182,21 +195,42 @@ def _read_native_images(
                                     "bbox": bbox,
                                 })
                             else:
-                                page_images.append((item, bbox))
+                                if is_image:
+                                    page_images.append((item, bbox))
+                                    image_roots[id(item)] = id(root)
+                                if item.level == 0:
+                                    layout.append((item, bbox))
                         except (ValueError, pdfium.PdfiumError) as exc:
                             if diagnostics is None:
                                 raise ValueError(f"第 {page_index + 1} 页图像 {index} 位置无法读取") from exc
                             diagnostics.append(
                                 {
-                                    "kind": "native_image_region_failed",
+                                    "kind": "native_image_region_failed" if is_image else "native_object_region_failed",
                                     "page": page_index + 1,
                                     "object_index": index,
-                                    "message": "原图区域无法定位，未猜测替代位置",
+                                    "message": "原生对象无法定位，未猜测替代位置",
                                 }
                             )
-                            regions_complete = False
-                    if figure_pages is not None and regions_complete:
-                        regions.extend(_extract_page_figures(figure_pages[page_index + 1], page_images))
+                            if is_image:
+                                regions_complete = False
+                            if item.level == 0:
+                                layout_complete = False
+                    if figure_pages is not None and regions_complete and layout_complete:
+                        raw = pdfium.raw
+                        graphical_forms = {
+                            form_id for form_id, kinds in form_contents.items()
+                            if kinds[raw.FPDF_PAGEOBJ_PATH] or kinds[raw.FPDF_PAGEOBJ_SHADING]
+                            or kinds[raw.FPDF_PAGEOBJ_IMAGE] > 1
+                            or (kinds[raw.FPDF_PAGEOBJ_IMAGE] and kinds[raw.FPDF_PAGEOBJ_TEXT])
+                        }
+                        independent_images = [
+                            (item, bbox) for item, bbox in page_images
+                            if image_roots[id(item)] not in graphical_forms
+                        ]
+                        regions.extend(_extract_page_figures(
+                            page, figure_pages[page_index + 1], caption_ids or {}, independent_images,
+                            page_objects, layout, graphical_forms,
+                        ))
                 finally:
                     page.close()
         finally:
@@ -204,7 +238,221 @@ def _read_native_images(
     return regions
 
 
-def _extract_page_figures(blocks: list[dict], page_images: list) -> list[dict]:
+def _page_object_bbox(item, position, width, height, *, is_image: bool) -> list[float]:
+    """沿 Form 的坐标变换将对象范围投影到可见页面。"""
+    if is_image:
+        corners = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        current = item
+        while current is not None:
+            matrix = current.get_matrix()
+            corners = [matrix.on_point(x, y) for x, y in corners]
+            current = current.container
+    else:
+        left, bottom, right, top = item.get_bounds()
+        corners = [(left, bottom), (right, bottom), (left, top), (right, top)]
+    if not all(math.isfinite(value) for point in corners for value in point):
+        raise ValueError("原生对象包含非有限坐标")
+    return _visible_bbox(position, width, height, corners)
+
+
+def _extract_page_figures(page, blocks, caption_ids, page_images, page_objects, layout, graphical_forms) -> list[dict]:
+    """优先渲染完整 Form，其次取独立位图，再用原生版面定位分散绘图。"""
+    from pypdfium2 import PdfiumError, raw
+
+    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+
+    by_id = {block["id"]: block for block in blocks}
+    figures = [block for block in blocks if block["id"] in caption_ids]
+    forms = {}
+    for item, box in layout:
+        if id(item) not in graphical_forms or _page_background(box):
+            continue
+        matches = [
+            block for block in figures
+            if _form_matches_figure(box, block["bbox"], by_id.get(caption_ids[block["id"]]))
+        ]
+        for block in matches:
+            shared = any(other is not block and overlap_fraction(other["bbox"], box) >= 0.5 for other in figures)
+            forms.setdefault(block["id"], []).append((item, box, shared))
+
+    images = {source["id"]: source for source in _extract_page_images(figures, page_images, forms.keys())}
+    drawings = [
+        box for item, box in layout
+        if item.type in (raw.FPDF_PAGEOBJ_PATH, raw.FPDF_PAGEOBJ_SHADING)
+        or id(item) in graphical_forms
+    ]
+    image_layout = [(id(item), box) for item, box in page_images if not _page_background(box)]
+    image_boxes = [box for _, box in image_layout]
+    labels = [box for item, box in layout if item.type == raw.FPDF_PAGEOBJ_TEXT]
+    overlays = [box for box in drawings + labels if not _page_background(box)]
+    records = []
+    for block in figures:
+        block_id = block["id"]
+        candidates = forms.get(block_id, [])
+        source = {"id": block_id}
+        image = images.get(block_id, {})
+        image_ids = image.pop("object_ids", ())
+        search = _figure_search_area(block, by_id.get(caption_ids[block_id]), blocks)
+        evidence = search or block["bbox"]
+        # 图像占据大部分页面时，图框外已经识别的正文仍属于原页。
+        competing = [
+            other["bbox"] for other in blocks
+            if other is not block and other.get("bbox") and (
+                other["id"] in caption_ids or other["type"] == "caption"
+                or overlap_fraction(other["bbox"], block["bbox"]) < 0.5
+            )
+        ]
+        if (
+            not candidates and image.get("data")
+            and not any(
+                overlap_fraction(box, evidence) >= 0.5 or overlap_fraction(box, image["bbox"]) >= 0.5
+                for box in overlays
+            )
+            and not any(
+                object_id not in image_ids and overlap_fraction(box, evidence) >= 0.5
+                for object_id, box in image_layout
+            )
+            and not any(overlap_fraction(box, image["bbox"]) >= 0.5 for box in competing)
+        ):
+            records.append(image)
+            continue
+        try:
+            if len(candidates) == 1 and not candidates[0][2]:
+                item, form_box, _ = candidates[0]
+                external_graphics = any(
+                    overlap_fraction(other, evidence) >= 0.5 and overlap_fraction(other, form_box) < 0.9
+                    for other in overlays + image_boxes
+                )
+                if not external_graphics and not any(overlap_fraction(box, form_box) >= 0.5 for box in competing):
+                    data = _render_page_form(page, page_objects, item, form_box)
+                    # 同一范围内的图外覆盖层也会改变成图。
+                    if data == _render_pdf_page_region(page, form_box, scale=3):
+                        records.append({"id": block_id, "bbox": form_box, "data": data, "image_source": "pdf_form"})
+                        continue
+            box = _native_figure_region(block, search, blocks, drawings + image_boxes, labels) if search else None
+            if box:
+                data = _render_pdf_page_region(page, box, scale=3)
+                records.append({"id": block_id, "bbox": box, "data": data, "image_source": "pdf_native_region"})
+                continue
+        except (PdfiumError, OSError, ValueError) as exc:
+            source["reason"] = f"原生插图渲染失败（{type(exc).__name__}）"
+        if candidates:
+            source.setdefault("reason", "Form 的归属或外部绘制内容无法确认")
+        elif image.get("reason"):
+            source.setdefault("reason", image["reason"])
+        records.append(source)
+    return records
+
+
+def _form_matches_figure(form, figure, caption) -> bool:
+    """用模型位置匹配 Form，模型框偏小时允许对应图注提供归属证据。"""
+    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+
+    if overlap_fraction(figure, form) < 0.5:
+        return False
+    if overlap_fraction(form, figure) >= 0.5:
+        return True
+    box = caption.get("bbox") if caption else None
+    if not box or overlap_fraction(figure, form) < 0.8:
+        return False
+    width = min(form[2], box[2]) - max(form[0], box[0])
+    gap = max(box[1] - form[3], form[1] - box[3])
+    return width >= 0.5 * min(form[2] - form[0], box[2] - box[0]) and 0 <= gap <= 0.035
+
+
+def _render_page_form(page, objects, form, bbox: list[float]) -> bytes:
+    """在原页图形状态下只绘制目标 Form，渲染后恢复内存页面。"""
+    from pypdfium2 import PdfiumError, raw
+
+    disabled = []
+    try:
+        for item in objects:
+            if item is form:
+                continue
+            active = raw.FPDF_BOOL()
+            if not raw.FPDFPageObj_GetIsActive(item, ctypes.byref(active)):
+                raise PdfiumError("无法读取 PDF 绘图对象状态")
+            if active.value:
+                if not raw.FPDFPageObj_SetIsActive(item, False):
+                    raise PdfiumError("无法隔离 PDF 绘图对象")
+                disabled.append(item)
+        return _render_pdf_page_region(page, bbox, scale=3, draw_annots=False)
+    finally:
+        for item in disabled:
+            raw.FPDFPageObj_SetIsActive(item, True)
+
+
+def _figure_search_area(block: dict, caption: dict | None, blocks: list[dict]) -> list[float] | None:
+    """用图注和同栏相邻版面块约束散落子图的查找范围。"""
+    seed = block["bbox"]
+    caption_box = caption.get("bbox") if caption else None
+    if not caption_box:
+        return None
+    width = min(seed[2], caption_box[2]) - max(seed[0], caption_box[0])
+    if width < 0.5 * min(seed[2] - seed[0], caption_box[2] - caption_box[0]):
+        return None
+    corridor = [min(seed[0], caption_box[0]), seed[1], max(seed[2], caption_box[2]), seed[3]]
+    search = _crop_with_boundaries(corridor, block, blocks, 0.018)
+    top, bottom = 0.0, 1.0
+    for other in blocks:
+        box = other.get("bbox")
+        if other is block or not box or box[0] >= search[2] or box[2] <= search[0]:
+            continue
+        if box[3] <= seed[1]:
+            top = max(top, box[3])
+        if box[1] >= seed[3]:
+            bottom = min(bottom, box[1])
+    if caption_box[1] >= seed[3]:
+        search[1], search[3] = top, min(caption_box[1], bottom)
+    elif caption_box[3] <= seed[1]:
+        search[1], search[3] = max(caption_box[3], top), bottom
+    else:
+        return None
+    return search
+
+
+def _native_figure_region(
+    block: dict, search: list[float], blocks: list[dict], visuals: list, labels: list
+) -> list[float] | None:
+    """按真实图形及图内文字确定范围，多个图框争用时留待查阅原页。"""
+    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+
+    seed = block["bbox"]
+    shapes = [box for box in visuals if not _page_background(box) and overlap_fraction(box, search) >= 0.25]
+    if not shapes or overlap_fraction(seed, _bounding_box(shapes)) < 0.5:
+        return None
+    text_area = _crop_with_boundaries(_bounding_box(shapes), block, blocks, 0.018)
+    shapes.extend(box for box in labels if overlap_fraction(box, text_area) >= 0.5)
+    region = _crop_with_boundaries(_bounding_box(shapes), block, blocks, 0.004)
+    if any(
+        other["id"] != block["id"] and overlap_fraction(other.get("bbox"), region) >= 0.10
+        for other in blocks
+    ):
+        return None
+    if any(
+        0 < overlap_fraction(box, region) < 1
+        for box in visuals + labels if not _page_background(box)
+    ):
+        return None
+    return region
+
+
+def _page_background(box) -> bool:
+    """避开扫描底图和横跨整页的背景对象。"""
+    return box[2] - box[0] >= 0.9 and box[3] - box[1] >= 0.9
+
+
+def _bounding_box(boxes: list) -> list[float]:
+    """计算页面原生对象的联合范围。"""
+    return [
+        min(box[0] for box in boxes),
+        min(box[1] for box in boxes),
+        max(box[2] for box in boxes),
+        max(box[3] for box in boxes),
+    ]
+
+
+def _extract_page_images(blocks: list[dict], page_images: list, with_forms) -> list[dict]:
     """为每个内嵌图像确定唯一的同页图块，保持子图的绘制顺序。"""
     from pypdfium2 import PdfiumError
 
@@ -214,7 +462,7 @@ def _extract_page_figures(blocks: list[dict], page_images: list) -> list[dict]:
     ambiguous = set()
     unmatched = []
     for item, box in page_images:
-        if box[2] - box[0] >= 0.9 and box[3] - box[1] >= 0.9:
+        if _page_background(box):
             continue
         candidates = [block["id"] for block in blocks if overlap_fraction(box, block["bbox"]) >= 0.5]
         if len(candidates) == 1:
@@ -243,22 +491,21 @@ def _extract_page_figures(blocks: list[dict], page_images: list) -> list[dict]:
     sources = []
     for block in blocks:
         block_id = block["id"]
+        if block_id in with_forms:
+            continue
         images = images_by_block[block_id]
         neighbors = nearby.get(block_id, [])
         if not images and len(neighbors) == 1 and neighbors[0] not in shared:
             images = [unmatched[neighbors[0]]]
         if block_id in ambiguous or not images:
             continue
-        boxes = [box for _, box in images]
-        bounds = [
-            min(box[0] for box in boxes),
-            min(box[1] for box in boxes),
-            max(box[2] for box in boxes),
-            max(box[3] for box in boxes),
-        ]
+        bounds = _bounding_box([box for _, box in images])
         if overlap_fraction(block["bbox"], bounds) < 0.5 and not _near_figure_box(bounds, block["bbox"]):
             continue
-        source = {"id": block_id, "bbox": bounds}
+        source = {
+            "id": block_id, "bbox": bounds, "image_source": "pdf_embedded_image",
+            "object_ids": {id(item) for item, _ in images},
+        }
         try:
             source["data"] = _figure_png(images, bounds)
         except (PdfiumError, OSError, ValueError, ZeroDivisionError) as exc:
@@ -323,16 +570,6 @@ def _figure_png(images: list, bounds: list[float]) -> bytes:
         if len(data) > 32 * 1024 * 1024:
             raise ValueError("内嵌插图编码后超过大小上限")
         return data
-
-
-def figure_crop_region(block: dict, blocks: list[dict], native_bbox: list[float] | None = None) -> list[float]:
-    """无法直接提取时沿原图与模型框的范围渲染页面区域。"""
-    box = block["bbox"]
-    if native_bbox:
-        box = [min(box[0], native_bbox[0]), min(box[1], native_bbox[1]),
-               max(box[2], native_bbox[2]), max(box[3], native_bbox[3])]
-    margin = min(0.018, max(0.006, (box[3] - box[1]) * 0.10))
-    return _crop_with_boundaries(box, block, blocks, margin)
 
 
 def review_crop_region(block: dict, targets: list[dict], native: list[dict], blocks: list[dict]) -> list[float]:
@@ -463,26 +700,29 @@ def render_pdf_region(file_path: str, page: int, bbox: list, scale: float = 3) -
                 raise ValueError("区域页码超出文档范围")
             pdf_page = document[page - 1]
             try:
-                width, height = pdf_page.get_size()
-                factor = _bounded_scale((x1 - x0) * width, (y1 - y0) * height, scale)
-                # PDFium 的 render crop 位于旋转后的可见画布；外扩一像素避免向上取整切掉边缘。
-                crop = tuple(
-                    max(0, value - 1 / factor)
-                    for value in (x0 * width, (1 - y1) * height, (1 - x1) * width, y0 * height)
-                )
-                bitmap = pdf_page.render(scale=factor, crop=crop)
-                try:
-                    image = bitmap.to_pil()
-                    try:
-                        return _png_bytes(image)
-                    finally:
-                        image.close()
-                finally:
-                    bitmap.close()
+                return _render_pdf_page_region(pdf_page, (x0, y0, x1, y1), scale)
             finally:
                 pdf_page.close()
         finally:
             document.close()
+
+
+def _render_pdf_page_region(page, bbox, scale: float, *, draw_annots: bool = True) -> bytes:
+    """持有 PDFium 锁时渲染已打开页面的可见区域。"""
+    x0, y0, x1, y1 = bbox
+    width, height = page.get_size()
+    factor = _bounded_scale((x1 - x0) * width, (y1 - y0) * height, scale)
+    # PDFium 的 crop 位于旋转后的画布，外扩一像素避免取整切掉边缘。
+    crop = tuple(
+        max(0, value - 1 / factor)
+        for value in (x0 * width, (1 - y1) * height, (1 - x1) * width, y0 * height)
+    )
+    bitmap = page.render(scale=factor, crop=crop, draw_annots=draw_annots)
+    try:
+        with bitmap.to_pil() as image:
+            return _png_bytes(image)
+    finally:
+        bitmap.close()
 
 
 def _page_position(pdfium, page):

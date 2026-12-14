@@ -4,6 +4,8 @@
 类型：bug-fix
 Owner：backend/package/yuxi/knowledge/parser/pdf_native.py
 
+提取优先级和页面区域回退由 [PDF 原生插图对象](2026-12-14-pdf-native-figure-objects.md) 更新。
+
 ## 问题
 
 模型识别的图框有时漏掉曲线、数据点或坐标轴。按模型图框渲染页面区域也可能把相邻正文和图注截进导出的图片。
