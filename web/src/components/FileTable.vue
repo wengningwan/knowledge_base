@@ -163,7 +163,7 @@
       :loading="store.fileBrowser.loading"
       :pagination="tablePagination"
       :selection="tableSelection"
-      :scroll="{ x: 868 }"
+      :scroll="{ x: 780 }"
       :empty-text="emptyText"
       refreshable
       :refreshing="refreshing"
@@ -392,11 +392,9 @@
         </div>
       </template>
 
-      <template #cell-content_amount="{ row }">
-        <span v-if="row.is_folder" class="file-content-amount">-</span>
-        <a-tooltip v-else :title="formatChunkAmount(row)">
-          <span class="file-content-amount">{{ formatTokenAmount(row) }}</span>
-        </a-tooltip>
+      <template #cell-file_size="{ row }">
+        <span v-if="row.is_folder" class="file-size-cell">-</span>
+        <span v-else class="file-size-cell">{{ formatFileSize(row.file_size) }}</span>
       </template>
 
       <template #cell-created_by="{ row }">
@@ -1013,7 +1011,6 @@ const columnsCompact = [
     dataIndex: 'filename',
     key: 'filename',
     ellipsis: true,
-    width: 280,
     sorter: (a, b) => {
       if (a.is_folder && !b.is_folder) return -1
       if (!a.is_folder && b.is_folder) return 1
@@ -1022,24 +1019,24 @@ const columnsCompact = [
     sortDirections: ['ascend', 'descend']
   },
   {
-    title: '内容量',
-    dataIndex: 'content_amount',
-    key: 'content_amount',
-    width: 110,
-    sorter: (a, b) => Number(a.token_count || 0) - Number(b.token_count || 0),
+    title: '大小',
+    dataIndex: 'file_size',
+    key: 'file_size',
+    width: 114,
+    sorter: (a, b) => Number(a.file_size || 0) - Number(b.file_size || 0),
     sortDirections: ['ascend', 'descend']
   },
   {
     title: '创建人',
     dataIndex: 'created_by',
     key: 'created_by',
-    width: 130
+    width: 120
   },
   {
     title: '状态',
     dataIndex: 'status',
     key: 'status',
-    width: 104,
+    width: 110,
     sorter: (a, b) => {
       return getFileStatusSortWeight(a) - getFileStatusSortWeight(b)
     },
@@ -1049,7 +1046,7 @@ const columnsCompact = [
     title: '时间',
     dataIndex: 'created_at',
     key: 'created_at',
-    width: 180,
+    width: 160,
     sorter: (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0),
     sortDirections: ['ascend', 'descend']
   },
@@ -1490,22 +1487,10 @@ const formatFileTableTime = (value) => {
   return parsed.format('YYYY年MM月DD日')
 }
 
-const formatContentCount = (value) => {
-  const number = Number(value || 0)
-  const absValue = Math.abs(number)
-  if (absValue >= 1_000_000) return `${(number / 1_000_000).toFixed(1)}m`
-  if (absValue >= 1_000) return `${(number / 1_000).toFixed(1)}k`
-  return number.toLocaleString('zh-CN')
-}
-
-const formatTokenAmount = (file) => `${formatContentCount(file?.token_count)} Tokens`
-
-const formatChunkAmount = (file) => `${formatContentCount(file?.chunk_count)} Chunks`
-
 // 导入工具函数
 import { parseToShanghai } from '@/utils/time'
 import { buildChunkParamsPayload, DEFAULT_CHUNK_PRESET_ID, isPlainObject } from '@/utils/chunkUtils'
-import { parseDownloadFilename } from '@/utils/file_utils'
+import { parseDownloadFilename, formatFileSize } from '@/utils/file_utils'
 import ChunkParamsConfig from '@/components/ChunkParamsConfig.vue'
 import FileBrowserTable from '@/components/common/FileBrowserTable.vue'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
@@ -1790,7 +1775,7 @@ import { generatePixelAvatar } from '@/utils/pixelAvatar'
   white-space: nowrap;
 }
 
-.file-content-amount {
+.file-size-cell {
   color: var(--gray-600);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

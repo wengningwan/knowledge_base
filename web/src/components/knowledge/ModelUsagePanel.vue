@@ -40,7 +40,7 @@
         </div>
       </div>
       <p v-if="lowerBoundLine" class="usage-muted usage-lower-bound">合计为已知下限：{{ lowerBoundLine }}</p>
-      <p v-if="previous.length" class="usage-muted usage-lower-bound">合计包含当前版本之外有记录的尝试，明细见下方。</p>
+      <p v-if="records.length" class="usage-muted usage-lower-bound">合计包含以下全部记录，明细见下方清单。</p>
       <p v-if="unpublishedLine" class="usage-muted usage-lower-bound">{{ unpublishedLine }}</p>
       <section v-for="group in groups" :key="group.name" class="usage-group">
         <h4 class="usage-group-title">
@@ -70,27 +70,28 @@
           </article>
         </div>
       </section>
-      <details v-if="previous.length" class="usage-card usage-unpublished" open>
+      <details v-if="records.length" class="usage-card usage-unpublished">
         <summary>
-          <span class="usage-unpublished-title">之前有记录的 {{ previous.length }} 条用量</span>
-          <span class="usage-muted">已计入合计，不属于当前版本</span>
+          <span class="usage-unpublished-title">全部 {{ records.length }} 条用量记录</span>
+          <span v-if="latestLine" class="usage-muted">{{ latestLine }}</span>
+          <span v-else class="usage-muted">点击展开明细</span>
         </summary>
         <table class="usage-table">
           <thead>
-            <tr><th>环节</th><th>尝试</th><th>状态</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>耗时</th><th>开始时间</th><th>结束时间</th></tr>
+            <tr><th>环节</th><th>记录</th><th>状态</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>耗时</th><th>开始时间</th><th>结束时间</th></tr>
           </thead>
           <tbody>
-            <tr v-for="(attempt, index) in previous" :key="`${attempt.attempt}-${index}`">
+            <tr v-for="(attempt, index) in records" :key="`${attempt.attempt}-${index}`">
               <td>{{ attempt.label }}</td>
-              <td>{{ ATTEMPT_LABELS[attempt.attempt] || attempt.attempt }}</td>
-              <td><span class="usage-tag" :class="tone(attempt.status)">{{ attempt.status === 'completed' ? '完成' : statusLabel(attempt.status) }}</span></td>
+              <td><span class="usage-tag" :class="attempt.attempt === 'current' ? 'info' : 'gray'">{{ attempt.attempt === 'current' ? '当前' : '历史' }}</span></td>
+              <td><span class="usage-tag" :class="tone(attempt.status)">{{ statusText(attempt.status) }}</span></td>
               <!-- 未记录的占位条目没有数字：调用与耗时显示为“—”，不用 0 代替。 -->
               <td>{{ attempt.calls == null || attempt.status === 'not_recorded' ? '—' : fmt(attempt.calls) }}</td>
               <td>{{ tokenText(attempt, 'input_tokens') }}</td>
               <td>{{ attempt.output_applicable === false ? '—' : tokenText(attempt, 'output_tokens') }}</td>
-              <td>{{ attempt.status === 'not_recorded' ? '—' : duration(attempt.call_seconds) }}</td>
+              <td>{{ attempt.status === 'not_recorded' ? '—' : duration(spanSeconds(attempt)) }}</td>
               <td>{{ time(attempt.started_at) }}</td>
-              <td>{{ time(attempt.finished_at) }}</td>
+              <td>{{ isActive(attempt) ? '进行中' : time(attempt.finished_at) }}</td>
             </tr>
           </tbody>
         </table>
@@ -185,8 +186,27 @@ const applicable = computed(() => categories.value.filter((stage) => stage.statu
 const previous = computed(() =>
   (data.value?.previous_attempts || []).map((view) => ({ ...view, label: LABEL_OVERRIDES[view.key] || view.label }))
 )
-// 尝试类型的名称：入库与图谱记录来自文件行的历史，结构化来自更早的版本行，解析是最近一次未发布的解析尝试。
-const ATTEMPT_LABELS = { index: '入库', structure: '结构化', graph: '图谱', parse: '未发布的解析' }
+// 全部真实发生过的用量记录：当前版本各类别加上更早的尝试，按开始时间倒序；没有开始时间的排最后。
+const startKey = (record) => {
+  const moment = dayjs(record.started_at)
+  return moment.isValid() ? moment.valueOf() : Number.NEGATIVE_INFINITY
+}
+const records = computed(() => {
+  const current = applicable.value
+    .filter((stage) => stage.status !== 'not_requested' && stage.status !== 'not_run')
+    .map((stage) => ({ ...stage, attempt: 'current' }))
+  return [...current, ...previous.value].sort((left, right) => startKey(right) - startKey(left))
+})
+// 收起状态的摘要：开始时间最新的一条记录说明最近一次的结果。
+const latestLine = computed(() => {
+  const latest = records.value.find((record) => Number.isFinite(startKey(record)))
+  if (!latest) return ''
+  const started = dayjs(latest.started_at)
+  const parts = [`最近一次：${latest.label}`, statusText(latest.status)]
+  if (started.isValid()) parts.push(started.format('MM-DD HH:mm'))
+  return parts.join(' · ')
+})
+const isActive = (record) => record.status === 'running' || record.status === 'pending'
 // 最近一次未发布的解析尝试：它没有发出任何请求时清单里没有它的环节，这一行仍然说明它发生过。
 const unpublishedLine = computed(() => {
   const attempt = data.value?.last_unpublished_parse
@@ -221,10 +241,9 @@ const kpis = computed(() => {
   const tokenPrefix = totals.tokens_is_lower_bound ? '≥' : ''
   const calls = totals.calls
   return [
-    { label: '模型调用次数', value: calls == null ? '—' : `${callPrefix}${fmt(calls)}` },
-    { label: '调用耗时合计', value: calls == null ? '—' : `${callPrefix}${duration(totals.call_seconds)}` },
     { label: '输入 token', value: totals.input_tokens == null ? '—' : `${tokenPrefix}${fmt(totals.input_tokens)}` },
-    { label: '输出 token', value: totals.output_tokens == null ? '—' : `${tokenPrefix}${fmt(totals.output_tokens)}` }
+    { label: '输出 token', value: totals.output_tokens == null ? '—' : `${tokenPrefix}${fmt(totals.output_tokens)}` },
+    { label: '模型调用次数', value: calls == null ? '—' : `${callPrefix}${fmt(calls)}` }
   ]
 })
 
@@ -273,6 +292,16 @@ function duration(seconds) {
   const hours = Math.floor(total / 3600)
   if (hours) return `${hours} 小时 ${Math.floor((total % 3600) / 60)} 分`
   return `${Math.floor(total / 60)} 分 ${total % 60} 秒`
+}
+
+// 环节耗时按开始到结束的间隔展示；进行中或时间缺失时为空。
+// dayjs(undefined) 会返回当前时间，缺键的历史记录必须先用类型检查拦住。
+function spanSeconds(stage) {
+  if (typeof stage.started_at !== 'string' || typeof stage.finished_at !== 'string') return null
+  const start = dayjs(stage.started_at)
+  const end = dayjs(stage.finished_at)
+  if (!start.isValid() || !end.isValid() || end.isBefore(start)) return null
+  return end.diff(start, 'second', true)
 }
 
 // 时间按浏览器本地时区显示，不沿用项目里固定上海时区的工具。
@@ -354,6 +383,11 @@ function statusLabel(status) {
   return STATUS_META[status]?.[0] || status
 }
 
+// completed 不在 META 里（完成的卡片不挂标签），文本场景在这里统一翻译。
+function statusText(status) {
+  return status === 'completed' ? '完成' : statusLabel(status)
+}
+
 function progress(stage) {
   const total = stage.items_total
   switch (stage.key) {
@@ -414,13 +448,10 @@ function blocks(stage) {
     list.push({ label: '输入 token', value: tokenText(stage, 'input_tokens') })
     if (stage.output_applicable !== false) list.push({ label: '输出 token', value: tokenText(stage, 'output_tokens') })
   }
-  // 非模型环节只有耗时毫秒数；没有记录时保持为空，不能把 null 当成 0 秒。
-  const elapsed = stage.kind === 'non_model'
-    ? (Number.isFinite(stage.elapsed_ms) ? stage.elapsed_ms / 1000 : null)
-    : stage.call_seconds
-  list.push({ label: '耗时', value: duration(elapsed), note: stage.queue_seconds >= 1 ? `发出前等待 ${duration(stage.queue_seconds)}` : '' })
-  list.push({ label: '开始时间', value: time(stage.started_at) })
   const active = stage.status === 'running' || stage.status === 'pending'
+  // 耗时是开始到结束的间隔；进行中还没有结束时间，保持为空。
+  list.push({ label: '耗时', value: duration(active ? null : spanSeconds(stage)), note: stage.queue_seconds >= 1 ? `发出前等待 ${duration(stage.queue_seconds)}` : '' })
+  list.push({ label: '开始时间', value: time(stage.started_at) })
   list.push({ label: '结束时间', value: active ? '进行中' : time(stage.finished_at) })
   return list
 }
@@ -540,7 +571,12 @@ onBeforeUnmount(() => {
   background: var(--gray-0);
 }
 
-.usage-kpis,
+.usage-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
 .usage-cards {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -671,5 +707,6 @@ onBeforeUnmount(() => {
 
 @container (max-width: 680px) {
   .usage-header { flex-wrap: wrap; }
+  .usage-kpis { grid-template-columns: 1fr; }
 }
 </style>
