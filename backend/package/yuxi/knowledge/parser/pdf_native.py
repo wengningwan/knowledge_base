@@ -7,6 +7,7 @@ import ctypes
 import io
 import math
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
@@ -112,6 +113,47 @@ def read_native_image_regions(file_path: str, *, diagnostics: list[dict] | None 
 async def read_native_image_regions_async(file_path: str, diagnostics: list[dict]) -> list[dict]:
     """异步获取不含图像字节的全部区域，结束后再释放源文件。"""
     return await _run_pdfium(_read_native_images, file_path, diagnostics)
+
+
+def native_figure_context(blocks: list[dict], lines: list[tuple[str, list]]) -> dict:
+    """按同页原文唯一匹配编号图注，保留可核实的正文行位置供插图匹配。"""
+    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+
+    title = re.compile(r"(?:图|fig(?:ure)?\.?)s?\d+")
+    captions = {}
+    article = []
+    for block in blocks:
+        text = unicodedata.normalize("NFKC", "".join(block["content"].split())).casefold()
+        if block["type"] == "caption" and title.match(text):
+            captions[block["id"]] = text
+        elif block["type"] == "text" and block.get("bbox"):
+            left, top, right, bottom = block["bbox"]
+            article.append((text, [left, top, right, bottom + 0.04]))
+    if not captions:
+        return {}
+
+    boundaries = []
+    matches = defaultdict(list)
+    for content, box in lines:
+        text = unicodedata.normalize("NFKC", "".join(content.split())).casefold()
+        if len(text) < 5:
+            continue
+        if title.match(text):
+            keys = [key for key, caption in captions.items() if caption.startswith(text)]
+            if len(keys) == 1:
+                matches[keys[0]].append(box)
+            # 双语图注可共用一个模型块，英文行同样界定下一幅图的搜索范围。
+            if any(text in caption for caption in captions.values()):
+                boundaries.append(box)
+        # 段尾行内的公式会拆散原生文字。核对同栏行尾，避免把正文中提到的短词图例当作正文。
+        elif (len(text) >= 10 or text.endswith(("。", ".", "!", "?"))) and any(
+            paragraph.endswith(text[-10:]) and overlap_fraction(box, area) >= 0.5 for paragraph, area in article
+        ):
+            boundaries.append(box)
+    return {
+        key: {"bbox": boxes[0], "native_boundaries": boundaries}
+        for key, boxes in matches.items() if len(boxes) == 1
+    }
 
 
 async def extract_native_figures(
@@ -269,7 +311,14 @@ def _extract_page_figures(
     blocks = _group_form_panels(blocks, caption_ids, [box for _, box in form_objects])
     by_id = {block["id"]: block for block in blocks}
     figures = [block for block in blocks if block["id"] in caption_ids]
-    captions = {b["id"]: b.get("main_caption") or by_id.get(caption_ids[b["id"]]) for b in figures}
+    captions = {}
+    for index, block in enumerate(blocks):
+        if block["id"] not in caption_ids:
+            continue
+        caption = block.get("main_caption") or by_id.get(caption_ids[block["id"]])
+        if not caption and index + 1 < len(blocks) and "native_boundaries" in blocks[index + 1]:
+            caption = blocks[index + 1]
+        captions[block["id"]] = caption
     forms = {}
     for item, box in form_objects:
         matches = [
@@ -277,7 +326,9 @@ def _extract_page_figures(
             if _form_matches_figure(box, block["bbox"], captions[block["id"]])
         ]
         for block in matches:
-            shared = any(other is not block and overlap_fraction(other["bbox"], box) >= 0.5 for other in figures)
+            shared = len(matches) > 1 or any(
+                other is not block and overlap_fraction(other["bbox"], box) >= 0.5 for other in figures
+            )
             forms.setdefault(block["id"], []).append((item, box, shared))
 
     images = {}
@@ -309,7 +360,8 @@ def _extract_page_figures(
         source = {"id": block_id}
         image = images.get(block_id, {})
         image_ids = image.pop("object_ids", ())
-        search = _figure_search_area(block, captions[block_id], blocks)
+        caption = captions[block_id]
+        search = _figure_search_area(block, caption, blocks)
         evidence = search or block["bbox"].copy()
         # 图像占据大部分页面时，图框外已经识别的正文仍属于原页。
         competing = [
@@ -337,6 +389,11 @@ def _extract_page_figures(
         try:
             if len(candidates) == 1 and not candidates[0][2]:
                 item, form_box, _ = candidates[0]
+                if _form_has_native_caption(form_box, block["bbox"], caption):
+                    # 预测框可能伸进下方图注、甚至下一段正文，以实际印刷行界定图外证据。
+                    evidence = _form_evidence(form_box, caption, evidence)
+                    search = evidence
+                    source["main_caption"] = caption
                 # 页眉页脚可能没有模型块，只用完整 Form 外的通栏分隔线限制查找。
                 for rule in margin_rules:
                     if not rule[0] <= (form_box[0] + form_box[2]) / 2 <= rule[2]:
@@ -358,7 +415,7 @@ def _extract_page_figures(
                     data = _render_page_form(page, page_objects, item, form_box)
                     # 同一范围内的图外覆盖层也会改变成图。
                     if data == _render_pdf_page_region(page, form_box, scale=3):
-                        records.append({"id": block_id, "bbox": form_box, "data": data, "image_source": "pdf_form"})
+                        records.append({**source, "bbox": form_box, "data": data, "image_source": "pdf_form"})
                         continue
                     source["reason"] = "隔离 Form 与原页同一区域的图像不一致"
             elif candidates:
@@ -372,7 +429,7 @@ def _extract_page_figures(
             if box and all(overlap_fraction(other, box) == 1 for other in external_graphics):
                 data = _render_pdf_page_region(page, box, scale=3)
                 origin = "pdf_relocated_region" if locations is not None else "pdf_native_region"
-                records.append({"id": block_id, "bbox": box, "data": data, "image_source": origin})
+                records.append({**source, "bbox": box, "data": data, "image_source": origin})
                 continue
         except (PdfiumError, OSError, ValueError) as exc:
             source["reason"] = f"原生插图渲染失败（{type(exc).__name__}）"
@@ -486,10 +543,38 @@ def _panel_caption(blocks: list[dict], positions: list[int], form: list, links: 
     return next(iter(titles.values())), labels
 
 
+def _form_has_native_caption(form, figure, caption) -> bool:
+    """原生总图注须紧邻对象下方，且同栏图位与对象仍有实际交集。"""
+    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+
+    if not caption or "native_boundaries" not in caption:
+        return False
+    box = caption["bbox"]
+    if not 0 <= box[1] - form[3] <= 0.035:
+        return False
+    if not form[0] <= (box[0] + box[2]) / 2 <= form[2]:
+        return False
+    return overlap_fraction(figure, form) >= 0.25 and overlap_fraction(form, figure) >= 0.25
+
+
+def _form_evidence(form: list, caption: dict, evidence: list) -> list:
+    """按原生正文和图注收紧纵向搜索，保留图外标注与图形的核对范围。"""
+    left, top, right, _ = evidence
+    left, right = min(left, form[0]), max(right, form[2])
+    # 图框整体下移时仍要检查 Form 上方的独立图例。
+    top = min(top, max(0.0, form[1] - 0.025))
+    for box in caption["native_boundaries"]:
+        if box[0] < form[2] and box[2] > form[0] and box[3] <= form[1]:
+            top = max(top, box[3])
+    return [left, top, right, caption["bbox"][1]]
+
+
 def _form_matches_figure(form, figure, caption) -> bool:
     """用模型位置匹配 Form，模型框偏小时允许对应图注提供归属证据。"""
     from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
 
+    if _form_has_native_caption(form, figure, caption):
+        return True
     if overlap_fraction(figure, form) < 0.5:
         return False
     if overlap_fraction(form, figure) >= 0.5:
