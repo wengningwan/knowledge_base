@@ -146,10 +146,12 @@ def native_figure_context(blocks: list[dict], lines: list[tuple[str, list]]) -> 
     context, paragraph_ends = _article_figure_context(article, rows)
     # 段首只用于纠正正文位置，不据此排除 Form 上方可能独立绘制的图例。
     boundaries.extend(paragraph_ends)
-    context.update({
-        key: {"bbox": boxes[0], "native_boundaries": boundaries}
-        for key, boxes in matches.items() if len(boxes) == 1
-    })
+    for block in blocks:
+        boxes = matches.get(block["id"], ())
+        if len(boxes) == 1:
+            context[block["id"]] = {
+                "bbox": boxes[0], "predicted_bbox": block.get("bbox"), "native_boundaries": boundaries,
+            }
     return context
 
 
@@ -197,7 +199,7 @@ def _article_figure_context(article: dict, rows: list) -> tuple[dict, list]:
                 head = area
         tail = unique_row(ends.get(text[-10:], []), column) if len(text) >= 10 else None
         if not tail and text.endswith(("。", ".", "!", "?")):
-            close = [left, top, right, bottom + 0.04]
+            close = [left, head[1] if head else top, right, bottom + 0.04]
             for size in range(min(9, len(text)), 4, -1):
                 tail = unique_row(ends.get(text[-size:], []), close)
                 if tail:
@@ -371,9 +373,11 @@ def _extract_page_figures(
     from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
 
     form_objects = [(item, box) for item, box in layout if id(item) in graphical_forms and not _page_background(box)]
-    blocks = _group_form_panels(blocks, caption_ids, [box for _, box in form_objects])
+    form_boxes = [box for _, box in form_objects]
+    image_layout = [(id(item), box) for item, box in page_images if not _page_background(box)]
+    image_boxes = [box for _, box in image_layout]
+    blocks = _group_form_panels(blocks, caption_ids, form_boxes)
     by_id = {block["id"]: block for block in blocks}
-    figures = [block for block in blocks if block["id"] in caption_ids]
     captions = {}
     for index, block in enumerate(blocks):
         if block["id"] not in caption_ids:
@@ -382,6 +386,9 @@ def _extract_page_figures(
         if not caption and index + 1 < len(blocks) and "native_boundaries" in blocks[index + 1]:
             caption = blocks[index + 1]
         captions[block["id"]] = caption
+        if caption and caption.get("predicted_bbox"):
+            blocks[index] = _align_figure_to_caption(block, caption, form_boxes, image_boxes)
+    figures = [block for block in blocks if block["id"] in caption_ids]
     forms = {}
     for item, box in form_objects:
         matches = [
@@ -402,8 +409,6 @@ def _extract_page_figures(
         if item.type in (raw.FPDF_PAGEOBJ_PATH, raw.FPDF_PAGEOBJ_SHADING)
         or id(item) in graphical_forms
     ]
-    image_layout = [(id(item), box) for item, box in page_images if not _page_background(box)]
-    image_boxes = [box for _, box in image_layout]
     labels = [box for item, box in layout if item.type == raw.FPDF_PAGEOBJ_TEXT]
     overlays = [box for box in drawings + labels if not _page_background(box)]
     margin_rules = [
@@ -420,7 +425,8 @@ def _extract_page_figures(
         if locations is not None and block_id not in locations:
             continue
         candidates = forms.get(block_id, [])
-        source = {"id": block_id}
+        # 未取得资产时仍把本轮匹配位置传给补定位请求及其回执校验。
+        source = {"id": block_id, "bbox": block["bbox"]}
         image = images.get(block_id, {})
         image_ids = image.pop("object_ids", ())
         caption = captions[block_id]
@@ -519,7 +525,6 @@ def _extract_page_figures(
         if source.get("data"):
             member = {"grouped_into": owner["id"]}
         else:
-            source["bbox"] = owner["bbox"]
             member = {"retry_with": owner["id"], "reason": source.get("reason", "无法定位组合插图的完整范围")}
         grouped.extend({"id": panel_id, **member} for panel_id in owner["panel_ids"])
     records.extend(grouped)
@@ -614,6 +619,41 @@ def _panel_caption(blocks: list[dict], positions: list[int], form: list, links: 
     if not shared and len(labels) < max(2, len(panels)):
         return None, set()
     return next(iter(titles.values())), labels
+
+
+def _align_figure_to_caption(block: dict, caption: dict, form_boxes: list, image_boxes: list) -> dict:
+    """图框与图注一起上下偏移时，用印刷图注校准未匹配的图位。"""
+    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+
+    figure = block["bbox"]
+    left, top, right, bottom = figure
+    predicted = caption["predicted_bbox"]
+    printed = caption["bbox"]
+    if not 0 <= predicted[1] - bottom <= 0.035:
+        return block
+    if any(not left <= (box[0] + box[2]) / 2 <= right for box in (predicted, printed)):
+        return block
+    # 通栏图框能同时覆盖左右栏的图注，仍需核对两个图注本身属于同一栏。
+    width = min(predicted[2], printed[2]) - max(predicted[0], printed[0])
+    if width < 0.5 * min(predicted[2] - predicted[0], printed[2] - printed[0]):
+        return block
+
+    offset = printed[1] - predicted[1]
+    shifted = [left, top + offset, right, bottom + offset]
+    if abs(offset) > 0.15 or shifted[1] < 0 or shifted[3] > 1:
+        return block
+    # 原图框已有候选时保留原有归属和冲突检查。位移只能由唯一紧邻印刷图注的 Form 证实。
+    if any(_form_matches_figure(form, figure, caption) for form in form_boxes):
+        return block
+    if any(overlap_fraction(figure, box) >= 0.5 for box in image_boxes):
+        return block
+    parts = [box for box in image_boxes if overlap_fraction(box, figure) >= 0.5]
+    if parts and overlap_fraction(figure, _bounding_box(parts)) >= 0.5:
+        return block
+    matches = [form for form in form_boxes if _form_matches_figure(form, shifted, caption)]
+    if len(matches) != 1 or not _form_has_native_caption(matches[0], shifted, caption):
+        return block
+    return {**block, "bbox": shifted}
 
 
 def _form_has_native_caption(form, figure, caption) -> bool:
