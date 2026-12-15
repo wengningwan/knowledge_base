@@ -22,7 +22,7 @@ _CONTEXT_FIELDS = {"conditions", "factor_assignments", "result_details", "parame
 _SCOPED_MEMBERS = {"operations", "results"}
 _OBSERVATION_LABELS = {
     "temperature": ("temperature", "温度"), "pressure": ("pressure", "压力"),
-    "loading": ("loading", "uptake", "吸附量"), "selectivity": ("selectivity", "选择性"),
+    "loading": ("loading", "uptake", "吸附量", "负载量"), "selectivity": ("selectivity", "选择性"),
     "loading_domain": ("loading", "uptake", "吸附量"),
     "position": ("position", "binding energy", "结合能", "峰位"),
     "binding_energy_eV": ("binding energy", "结合能"), "uncertainty_eV": ("uncertainty", "±", "不确定度"),
@@ -71,6 +71,8 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
         for hint in item.pop("field_sources", []):
             hints[hint["path"]].append(hint)
         exact_rows = defaultdict(set)
+        for ref, position in links.get("/reported_name", {}).get("table_cells", {}).items():
+            exact_rows[ref].add(position[0])
         for field, (_, raw, cells, checked_refs) in zip((name for name in ("value", "result") if name in item), proofs):
             qualified = []
             anchor = item.get("source_text", {}) if field == "value" else {}

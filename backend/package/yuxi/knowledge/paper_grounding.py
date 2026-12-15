@@ -85,7 +85,7 @@ def paper_table_rows(quote: str) -> list[list[str]] | None:
     return [[_visible(quote[start:end]) for start, end in row] for row in spans]
 
 
-def source_value_spans(source: dict) -> list[dict]:
+def source_value_spans(source: dict, *, measured_only: bool = False) -> list[dict]:
     """按可见正文顺序登记原值、邻近句及原字符串内的半开区间。"""
     _, values = _prose_layout(source)
     return [
@@ -93,7 +93,7 @@ def source_value_spans(source: dict) -> list[dict]:
             "value_span_id": span.value_span_id, "start": span.raw_start, "end": span.raw_end,
             "raw_text": span.quantity["raw_text"], "sentence": span.raw_sentence,
         }
-        for span in values
+        for span in values if not measured_only or span.quantity["unit_raw"]
     ]
 
 
@@ -130,6 +130,11 @@ def reported_field_quantity_matches(value: dict, statement: str, *, headings: It
 def same_reported_unit(left: str | None, right: str | None) -> bool:
     """按报告单位的排版等价规则比较，保留大小写和数量级。"""
     return _unit_key(left) == _unit_key(right)
+
+
+def is_reported_unit(label: str) -> bool:
+    """只把可识别的完整量纲当作表头单位，保留化学价态等括注。"""
+    return _PROSE_UNIT.fullmatch(unicodedata.normalize("NFKC", label)) is not None
 
 
 def reported_temperature_unit(unit: str | None) -> str | None:
@@ -528,6 +533,11 @@ def _ground_prose(
                 reported_subject = subject
                 subject_source_valid = not invalid_subject_source
                 process = _prose_process_matches(text, spans, start, statement_start, process_durations)
+                if len(group) == 1 and _contradicts_local_condition(
+                    text, spans, start, statement_start, observation, run,
+                ):
+                    reason = "结果前明示的条件值或单位与所选条件不一致。"
+                    continue
                 if len(group) > 1:
                     conditions = observation.get("conditions", {})
                     position = group.index(span)
@@ -659,6 +669,60 @@ def _ground_prose(
         if reported_subject and not _prose_label(reported_subject).search(_number_text(metric)) else metric
     )
     return {"source_text": source_text, "metric_id": name, "value": quantity}, ""
+
+
+def _contradicts_local_condition(text, spans, start, end, observation, run):
+    """核对紧接单项结果的明示标量条件，不推断跨句或多组条件。"""
+    preceding = [span for span in spans if start <= span.start < span.end <= end]
+    if not preceding:
+        return False
+    point = preceding[-1]
+    if point.quantity["kind"] != "scalar" or {"operator", "uncertainty"} & point.quantity.keys():
+        return False
+    prefix, suffix = text[start:point.start], text[point.end:end]
+    before = r"(?:^|[,;，]|\b(?:at|with|when)\s+|在|当|于)\s*(?:a\s+|the\s+)?"
+    after = r"\s*(?:的条件下|条件下|时|下)?\s*[,，]?\s*(?:the\s+)?"
+    label_first = re.fullmatch(after, suffix, re.I)
+    value_first = re.search(before + "$", prefix, re.I)
+    if not label_first and not value_first:
+        return False
+    aliases = {"temperature": ("温度", "temperature"), "pressure": ("压力", "pressure"), "loading": ("负载量", "loading")}
+    conditions = {}
+    for owner in (run, observation):
+        for name, condition in owner.get("conditions", {}).items():
+            labels = next((labels for labels in aliases.values() if name.casefold() in labels), (name,))
+            conditions.update(dict.fromkeys(labels, condition))
+        for field, labels in aliases.items():
+            if field in owner:
+                conditions.update(dict.fromkeys(labels, owner[field]))
+    for name, condition in conditions.items():
+        if not name.strip() or condition.get("value") is None or "operator" in condition:
+            continue
+        label = _prose_label(name).pattern
+        if name not in aliases:
+            label = f"(?-i:{label})"
+        if (label_first and re.search(before + label + r"\s*(?:为|是|=|:|of\b|was\b|is\b)?\s*$", prefix, re.I)
+                or value_first and re.fullmatch(r"\s*的?\s*" + label + after, suffix, re.I)):
+            reported_unit = point.quantity["unit_raw"]
+            chosen_unit = condition.get("unit_raw", condition.get("unit"))
+            declared = condition["value"]
+            if isinstance(declared, str):
+                literal = _number_text(declared).strip()
+                number = _NUMBER.match(literal)
+                if not number:
+                    continue
+                suffix_unit = literal[number.end():].strip()
+                if suffix_unit and not is_reported_unit(suffix_unit):
+                    continue
+                chosen_unit = chosen_unit or suffix_unit
+                try:
+                    declared = _decimal(number[0])
+                except InvalidOperation:
+                    continue
+            return Decimal(str(point.quantity["value"])) != Decimal(str(declared)) or bool(
+                reported_unit and chosen_unit and not same_reported_unit(reported_unit, chosen_unit)
+            )
+    return False
 
 
 def _prose_quotes(pattern, text, start, end):

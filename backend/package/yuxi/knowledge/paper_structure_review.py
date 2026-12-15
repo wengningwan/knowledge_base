@@ -220,7 +220,14 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             **({"run_id": run_id} if isinstance(run_id, str) and run_id in runs else {}),
             **({"record_id": candidate_id} if isinstance(candidate_id, str) else {}),
         }
-        if (
+        if kind in {"unmatched_sample_labels", "ambiguous_recipe_row", "conflicting_sample_factor"} and refs:
+            issue = facts.setdefault(("sample_labels", refs[0]), {
+                "kind": "gap", "issue_type": kind, "message": message, "evidence_ids": [refs[0]],
+                "field": {"target": "sample_batches", "name": "样品标签与配方、状态的对应关系"},
+            })
+            if message not in issue["message"]:
+                issue["message"] += " " + message
+        elif (
             kind == "ambiguous_fit_parameter" and refs and candidate.get("fit_target")
             and (name := candidate.get("metric"))
         ):

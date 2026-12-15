@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v11"
+STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v12"
 REGISTRIES = {
     "evidence": "evidence_id",
     "chemical_entities": "entity_id",
@@ -102,6 +102,29 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         },
     }
     internal_items = {
+        "non_result_values": {
+            "type": "object", "required": ["evidence_ids", "value_span_id", "reason"], "additionalProperties": False,
+            "properties": {
+                "evidence_ids": {**evidence_ids_ref, "maxItems": 1}, "value_span_id": nonempty_text,
+                "reason": {"enum": ["condition", "cited_work", "repeated", "background"]},
+            },
+        },
+        "excluded_sources": {
+            "type": "object", "required": ["evidence_ids", "reason"], "additionalProperties": False,
+            "properties": {
+                "evidence_ids": evidence_ids_ref,
+                "reason": {"enum": ["cited_work", "background", "repeated", "non_experimental"]},
+            },
+        },
+        "sample_tables": {
+            "type": "object", "required": ["evidence_ids", "material_id", "sample_column", "factor_columns"],
+            "additionalProperties": False,
+            "properties": {
+                "evidence_ids": {**evidence_ids_ref, "maxItems": 1}, "material_id": record_id_ref,
+                "sample_column": table_index, "route_id": record_id_ref,
+                "factor_columns": {**table_indices, "minItems": 1, "uniqueItems": True},
+            },
+        },
         "experiment_inventory": {
             "type": "object", "required": ["name", "runs"], "additionalProperties": False,
             "properties": {
@@ -303,8 +326,10 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 include(child)
 
     include(properties)
+    optional_lists = {"sample_tables", "non_result_values", "excluded_sources"}
     return {
-        "type": "object", "properties": properties, "required": list(properties),
+        "type": "object", "properties": properties,
+        "required": [name for name in properties if name not in optional_lists],
         "additionalProperties": False, "$defs": definitions,
     }
 
@@ -333,6 +358,8 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
             result[name] = candidate
             continue
         result[name] = []
+        if name not in value and name not in schema["required"]:
+            continue
         if not isinstance(candidate, list):
             notices.append(("invalid_collection", f"{stage} 阶段的 {name} 缺失或类型错误。"))
             continue
@@ -340,8 +367,9 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
             {**shape["items"], "$defs": schema["$defs"]}, format_checker=Draft202012Validator.FORMAT_CHECKER,
         )
         entity_fields = schema["$defs"]["paper_entity"]["properties"] if name == "chemical_entities" else None
-        if name == "sample_states":
-            field_sources = schema["$defs"]["paper_state"]["properties"]["field_sources"]["items"]
+        if name in {"sample_batches", "sample_states"}:
+            definition = "paper_batch" if name == "sample_batches" else "paper_state"
+            field_sources = schema["$defs"][definition]["properties"]["field_sources"]["items"]
             sample_source_validator = Draft202012Validator({**field_sources, "$defs": schema["$defs"]})
         if name == "series_sets":
             point_schema = schema["$defs"]["paper_series_member"]["properties"]["data_points"]["items"]
@@ -352,8 +380,8 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
             if entity_fields is not None and isinstance(item, dict) and item.keys() - entity_fields.keys():
                 item = {key: field for key, field in item.items() if key in entity_fields}
                 notices.append(("invalid_entity_field", f"{location}包含模板以外的物质字段，已忽略多余字段。"))
-            if name == "sample_states" and isinstance(item, dict) and "field_sources" in item:
-                item = _filter_sample_field_sources(item, sample_source_validator, source_ids, notices, location)
+            if name in {"sample_batches", "sample_states"} and isinstance(item, dict) and "field_sources" in item:
+                item = _filter_sample_field_sources(item, name, sample_source_validator, source_ids, notices, location)
             if name == "observations" and isinstance(item, dict) and item.get("observation_type") == "reported_result":
                 anchor = item.get("source_text")
                 refs = item.get("evidence_ids")
@@ -540,13 +568,14 @@ def field_pointer(*parts: str) -> str:
     return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in parts)
 
 
-def _filter_sample_field_sources(item, validator, source_ids, notices, location):
+def _filter_sample_field_sources(item, collection, validator, source_ids, notices, location):
     """修正可唯一定位的参数路径并独立隔离错误出处。"""
-    factors = item.get("state_factors")
+    field = "state_factors" if collection == "sample_states" else "factor_assignments"
+    factors = item.get(field)
     paths = {}
     if isinstance(factors, dict):
-        paths = {f"/state_factors/{name}": field_pointer("state_factors", name) for name in factors}
-    known_paths = {field_pointer(name) for name in item.keys() - {"evidence_ids", "field_sources", "state_factors"}}
+        paths = {f"/{field}/{name}": field_pointer(field, name) for name in factors}
+    known_paths = {field_pointer(name) for name in item.keys() - {"evidence_ids", "field_sources", field}}
     known_paths.update(paths.values())
 
     raw_hints = item["field_sources"]
@@ -560,8 +589,8 @@ def _filter_sample_field_sources(item, validator, source_ids, notices, location)
             continue
         label = path[:160] if isinstance(path, str) and path else f"第 {index} 项"
         notices.append(("unverified_sample_field_source", f"{location}的字段出处 {label} 待核对。",
-                        {"collection": "sample_states", "record": {
-                            "sample_state_id": item.get("sample_state_id"),
+                        {"collection": collection, "record": {
+                            REGISTRIES[collection]: item.get(REGISTRIES[collection]),
                             "evidence_ids": item.get("evidence_ids", []),
                         }}))
     return {**item, "field_sources": accepted}
