@@ -99,7 +99,7 @@ PDF 识别方式由应用服务入口解析。`pdf_parse_mode=model` 使用显�
 
 PDFium 用原生对象定位插图。唯一匹配的 Form XObject 按完整对象渲染，独立位图按对象读取，分散绘图需要图注和原生版面支持。模型将多联图拆开时，解析器核对同一 Form 内的连续子图和总图注，确认归属后只发布一次完整插图。Markdown 和插图解析读取同一份图像资产，附属 JSON 保留已导出图片的来源。绘图边界无法确认时显示原 PDF 页码，并在附属 JSON 记录原因。 [PDF 原生插图决策](../develop-guides/decisions/implemented/2026-12-14-pdf-native-figure-objects.md) · [组合插图归属与页眉边界](../develop-guides/decisions/implemented/2026-12-14-pdf-form-panels.md)
 
-识别服务复用同页印刷文字[校准编号图注的位置](../develop-guides/decisions/implemented/2026-12-14-pdf-native-caption-alignment.md)，并核对同栏标题和正文的[实际印刷边界](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-text-boundaries.md)。图框和图注一起上下偏移时，解析器可按[图注位移校准图框](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-caption-offset.md)，仅在唯一匹配图注上方的完整 Form 时采用。校准位置只用于取图。
+识别服务复用同页印刷文字[校准编号图注的位置](../develop-guides/decisions/implemented/2026-12-14-pdf-native-caption-alignment.md)，并核对同栏标题和正文的[实际印刷边界](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-text-boundaries.md)。图框和图注一起上下偏移时，解析器可按[图注位移校准图框](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-caption-offset.md)，仅在唯一匹配图注上方的完整 Form 时采用。插图旁有[编号公式或额外文字](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-neighboring-equations.md)时，解析器核对公式对象的位置和文字对成图的影响。校准位置只用于取图。
 
 初次提取失败的图位按页合并，由文档识别模型[二次定位](../develop-guides/decisions/implemented/2026-12-14-pdf-figure-relocation.md)。每页至多一次，计入视觉识别用量。图位身份校验通过后，坐标按图位分别校验，PDFium 用原生对象确定最终边界，并检查成图是否带入已核实的正文行。无法确认时原图位保留页码，整页只作为定位输入。
 
@@ -147,7 +147,11 @@ PDF 使用 `paper` 策略完成分块和向量入库时，[结构化用例](../.
 
 程序从 Markdown 字符范围回填原文出处，从同次解析块或同版分块的确定位置回填 PDF 物理页码。印刷页范围需能从首页题录和同次解析的连续页序核对。缺少可核对的物理或印刷页码时，相应证据页码为 `null`，仍可通过 Markdown 章节、行号或数表位置回读。
 
-模型通读 Markdown 后登记主实验、子项及其出处。实验卡片可在任务运行中查看和下载 Markdown 清单。共用资料请求登记题录、材料、样品和制备，核对样品的前序状态、批次和制备关联。可选字段的错误出处单独记录，样品身份及其他有效字段继续参与提取。样品关联失效时先重试共用资料，核对通过后各主实验的做法和结果分别并发提取，沿用清单与材料目录的编号。程序从原格取数，逐项核对正文量名、对象和出处，再按表格缺口和已定位的疑点提交局部复核。大表向模型提供列角色和代表性行，程序从原表读取全部适用行。各阶段使用该知识库的「入库模型」并发送文本。已完成的同次插图解释作为图文补充，精确坐标从 Markdown 正文或同源数表读取。验收见[按主实验提取的决策](../develop-guides/decisions/proposed/2026-12-01-paper-experiment-scoped-extraction.md)。
+程序在分组前登记可读原文、带单位的正文量值、表格网格和样品列。模型根据 Markdown 原文和表格摘要登记主实验、子项及其出处。程序找出未分配的图表、公式、带单位量值段落和实验相关章节，以及只分给方法或共用资料、仍有结果线索的量值段。模型对这些原文补读，可给已有实验追加出处、补充独立实验或说明排除原因。清单保留主实验到子项编号的对应关系。实验卡片可在任务运行中查看和下载 Markdown 清单。
+
+共用资料请求登记题录、材料、样品和制备。程序把表题唯一对应的网格补入共用资料、做法和结果。大表提供代表行，带明确样品列的表另向共用资料提供完整行标签。模型确认整表为本文同一材料的独立配方后，程序按列号从规则表的原格逐行读取标量，补入缺少的批次、配方变量和状态。已登记对象沿用原编号。无法确认的映射保留诊断。本文样品表中未匹配的标签、同名配方歧义及与原格矛盾的配方值按表合并校对。
+
+程序定位原值，模型在已分配的结果范围内清点正文结果和表格列。短小的单子项可一次读取做法和结果，程序分别校验其出处。复杂组按职责分读。组装后核对原格、正文量名、对象和适用条件，把已知差额和未解释的带单位原值一起送到局部复核。各阶段使用该知识库的「入库模型」并发送文本。已完成的同次插图解释作为图文补充，精确坐标从 Markdown 正文或同源数表读取。验收见[按主实验提取的决策](../develop-guides/decisions/proposed/2026-12-01-paper-experiment-scoped-extraction.md)和[逐篇核对方案](../develop-guides/decisions/proposed/2026-12-15-paper-sample-coverage-and-cost.md#验收标准)。
 
 `quantitative_measurement` 保存原文指标、标量或范围、已报告单位、对象关联、差异条件和出处。`reported_result` 保存定性结果的连续原文。实验、样品和条件一致的多项结果可放入 `result_group`，每项保存自己的值或文字结果及证据。未知单位使用 `null`，原文小数分组保留在 `raw_text`。规则表格从指标、样品名或登记变量和数值的唯一交点核对数量及单位。样品及物种必须已在相应实验中声明。审核卡片合并实验公共条件和观测差异条件，分别保留出处。无样品关联的结果保存在规范 JSON。覆盖摘要以实际整理结果汇总各实验的覆盖情况。
 
@@ -157,7 +161,7 @@ PDF 使用 `paper` 策略完成分块和向量入库时，[结构化用例](../.
 
 Worker 日志按 `task_id`、`batch_id` 和 `request_id` 记录阶段耗时、模型输入规模、排队与调用耗时。revision coverage 保存实验清单、做法和结果的完成状态、局部复核组数、最终待办数、结构化总耗时及用量统计。并发请求的调用与排队耗时为各请求累计值，端到端耗时以结构化任务为准。可按文件[临时采集模型交互](../advanced/document-processing.md#临时采集某个文件的模型交互)。已有草稿继续可读，PDF 重新以 Paper 入库后使用当前抽取提示生成结果。
 
-[JSON Schema](../../backend/package/yuxi/knowledge/adsorption_schema.json)约束导出字段和记录变体。阶段响应无法读取时重试一次，再次不可读则任务失败。同条观测的独立结果分别核对。最终的技术诊断记录在 JSON 校验说明中，回查后仍需人工判断的事实进入该修订的待办。同一结果列有多个已核实原值且只待确认共同样品时，页面显示一个样品归属待办，保存后各结果仍按自己的原表单元格关联出处。页面按全部未解决项显示数量。已发布修订的历史待办沿用生成时的读取规则。最终 JSON 校验完整字段契约和引用关系。
+修订的 `coverage.source_check` 保存原文范围统计、补读与排除位置、剩余量值线索及未匹配标签。它只反映程序能检查的范围。真实覆盖率和正确率须用独立原文清单逐项比对。下载 JSON 保持[既有字段契约](../../backend/package/yuxi/knowledge/adsorption_schema.json)，沿用 `validation_issues` 保留诊断及需人工确认的事项。实验范围补读和结果清点的回复重试后仍无法校验时保留诊断并继续抽取，其他必需阶段无法校验时任务失败。同一结果列有多个已核实原值且只待确认共同样品时，页面显示一个样品归属待办，保存后各结果仍按自己的原表单元格关联出处。页面按全部未解决项显示数量。已发布修订的历史待办沿用生成时的读取规则。最终 JSON 校验完整字段契约和引用关系。
 
 供应商临时错误在当前小任务内重试一次。短期缓存按文件、阶段、原文输入和模型配置匹配，可在重试时复用通过阶段校验的响应。阶段最终失败、缺少可引用的 Markdown、题录无法核对或最终 JSON 未通过校验时，Task 和 revision 进入失败状态。实验卡片显示失败阶段和可确认的模型请求原因，原文索引仍可用。模型请求通过[文档模型共享额度](../advanced/document-processing.md#完整复核与模型并发)准入，记录请求阶段、等待时间、耗时和供应商用量。
 
@@ -167,7 +171,7 @@ Worker 日志按 `task_id`、`batch_id` 和 `request_id` 记录阶段耗时、�
 
 机器 JSON 与样品卡和原文证据随同一 revision 保存，Task 终态发布后才能读取。Task 执行和保存核对操作者权限、文档归属、正文版本与 lease。文件详情的「实验卡片」提供「下载结构化 JSON」。结果覆盖不完整或有候选被剔除时，机器记录保留部分完成状态，页面通过「人工校对」显示待处理数量，已发布的部分结果仍可下载。下载读取当前已发布版本的 JSON 根对象，校验请求的 revision 和正文指纹，文件名使用 `paper-structure-` 前缀。
 
-新草稿的内部 revision 版本为 `4`，外部 JSON 根对象省略 `schema_id` 和 `schema_version`。根 `record_id` 使用文件的 `file_id`，引用整份记录时使用同一编号。`extraction_metadata.created_on` 保存生成时的 UTC 日期。已发布的内部版本 `2` 和 `3` 沿用历史读取规则。跨主题内容、原文冲突、表格坐标及旧记录兼容的部署验收均为 `Not run`。 [导出契约提案](../develop-guides/decisions/proposed/2026-11-26-paper-structure-export-contract.md) · [字段验收](../develop-guides/paper-structure-export-fields.md#验收)
+新草稿的内部 revision 版本为 `5`，外部 JSON 根对象省略 `schema_id` 和 `schema_version`。根 `record_id` 使用文件的 `file_id`，引用整份记录时使用同一编号。`extraction_metadata.created_on` 保存生成时的 UTC 日期。已发布的内部版本 `2`、`3` 和 `4` 沿用历史读取规则。跨主题内容、原文冲突、表格坐标及旧记录兼容的部署验收均为 `Not run`。 [导出契约提案](../develop-guides/decisions/proposed/2026-11-26-paper-structure-export-contract.md) · [字段验收](../develop-guides/paper-structure-export-fields.md#验收)
 
 实验卡片的栏目从当前 revision 的结构化结果显示有值的内容。宽屏下，左侧栏目、中间记录和右侧原文并排显示，中间和右侧可独立滚动。「观测与结果」按实验选择一条记录显示详情。数值使用原文写法和单位，文件同时保存换算数值及其单位时可以展开查看。结构化方法和公式中的数学记号通过 KaTeX 排版，DOI 按原字符串显示。「图与曲线」点击标题后在右栏显示关联原图、图注及引用该图的关联正文，数值曲线及数值表使用文件保存的坐标。 [栏目工作台提案](../develop-guides/decisions/proposed/2026-11-30-paper-experiment-workspace.md)
 

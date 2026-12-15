@@ -116,22 +116,35 @@ async def read_native_image_regions_async(file_path: str, diagnostics: list[dict
 
 
 def native_figure_context(blocks: list[dict], lines: list[tuple[str, list]]) -> dict:
-    """用同页印刷行校准取图视图中的图注、标题和正文边界。"""
+    """用同页印刷行校准取图视图中的图注、正文和编号公式。"""
     title = re.compile(r"(?:图|fig(?:ure)?\.?)s?\d+")
     captions = {}
     article = {}
+    formulas = defaultdict(list)
+    # 只在定位文字行时忽略横线字形差异，保留正文和公式中的实际字符。
+    dashes = str.maketrans("−–‐‑", "----")
     for block in blocks:
         text = unicodedata.normalize("NFKC", "".join(block["content"].split())).casefold()
         if block["type"] == "caption" and title.match(text):
             captions[block["id"]] = text
         elif block["type"] in {"text", "title"} and block.get("bbox"):
-            article[block["id"]] = (text, block["bbox"])
+            article[block["id"]] = (text.translate(dashes), block["bbox"])
+        elif block["type"] == "formula" and block.get("bbox"):
+            number = re.search(r"\\(?:(?:quad|qquad)\((\d+)\)|tag\*?\{(\d+)\})$", text.removesuffix("$$"))
+            if number:
+                formulas[number[1] or number[2]].append(block["id"])
 
     boundaries = []
     matches = defaultdict(list)
+    labels = defaultdict(list)
     rows = []
     for content, box in lines:
         text = unicodedata.normalize("NFKC", "".join(content.split())).casefold()
+        if formulas and (label := re.search(r"\((\d+)\)$", text)):
+            # 式号可能独占一段，也可能和等式在同一印刷行。正文末尾的“参见式（4）”不作定位依据。
+            prefix = text[:label.start()]
+            if not prefix or ("=" in prefix and not re.search(r"[\u4e00-\u9fff]", prefix)):
+                labels[label[1]].append(box)
         if len(text) < 5:
             continue
         if (number := title.match(text)) and number.end() < len(text):
@@ -142,8 +155,11 @@ def native_figure_context(blocks: list[dict], lines: list[tuple[str, list]]) -> 
             if keys or any(text in caption for caption in captions.values()):
                 boundaries.append(box)
                 continue
-        rows.append((text, box))
+        rows.append((text.translate(dashes), box))
     context, paragraph_ends = _article_figure_context(article, rows)
+    for number, keys in formulas.items():
+        if len(keys) == 1 and len(labels[number]) == 1:
+            context[keys[0]] = {"native_formula_label": labels[number][0]}
     # 段首只用于纠正正文位置，不据此排除 Form 上方可能独立绘制的图例。
     boundaries.extend(paragraph_ends)
     for block in blocks:
@@ -380,6 +396,9 @@ def _extract_page_figures(
     by_id = {block["id"]: block for block in blocks}
     captions = {}
     for index, block in enumerate(blocks):
+        if "native_formula_label" in block:
+            blocks[index] = _align_formula_to_form(block, form_boxes)
+            continue
         if block["id"] not in caption_ids:
             continue
         caption = block.get("main_caption") or by_id.get(caption_ids[block["id"]])
@@ -410,6 +429,7 @@ def _extract_page_figures(
         or id(item) in graphical_forms
     ]
     labels = [box for item, box in layout if item.type == raw.FPDF_PAGEOBJ_TEXT]
+    label_ids = {id(box) for box in labels}
     overlays = [box for box in drawings + labels if not _page_background(box)]
     margin_rules = [
         box
@@ -488,14 +508,19 @@ def _extract_page_figures(
                     if overlap_fraction(other, evidence) >= 0.5 and overlap_fraction(other, form_box) < 0.9
                 ]
                 conflict = next((key for key, box in competing if overlap_fraction(box, form_box) >= 0.5), None)
-                if external_graphics:
-                    source["reason"] = "同栏范围内存在 Form 外的绘图或文字"
-                elif conflict:
+                text_only = all(id(box) in label_ids for box in external_graphics)
+                if conflict:
                     source["reason"] = f"Form 范围内还有其他正文、图注或插图（{conflict}）"
+                # 空白排版也可能有文字边框。连同图外文字一起比较，不能只看图内像素。
+                elif external_graphics and not (
+                    locations is None and text_only and "main_caption" in source
+                    and _render_verified_form(page, page_objects, item, _bounding_box([form_box, *external_graphics]))
+                ):
+                    kind = "文字" if text_only else "绘图或文字"
+                    source["reason"] = f"同栏范围内存在 Form 外的{kind}（共 {len(external_graphics)} 个对象）"
                 elif locations is None:
-                    data = _render_page_form(page, page_objects, item, form_box)
-                    # 同一范围内的图外覆盖层也会改变成图。
-                    if data == _render_pdf_page_region(page, form_box, scale=3):
+                    data = _render_verified_form(page, page_objects, item, form_box)
+                    if data:
                         records.append({**source, "bbox": form_box, "data": data, "image_source": "pdf_form"})
                         continue
                     source["reason"] = "隔离 Form 与原页同一区域的图像不一致"
@@ -621,6 +646,27 @@ def _panel_caption(blocks: list[dict], positions: list[int], form: list, links: 
     return next(iter(titles.values())), labels
 
 
+def _align_formula_to_form(block: dict, form_boxes: list) -> dict:
+    """只用同栏独立小型 Form 右端的唯一式号校准公式位置。"""
+    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+
+    label = block["native_formula_label"]
+    left, top, right, bottom = block["bbox"]
+    candidates = []
+    for form in form_boxes:
+        if overlap_fraction(label, form) < 0.9 or label[2] < form[0] + 0.8 * (form[2] - form[0]):
+            continue
+        width = min(right, form[2]) - max(left, form[0])
+        if width < 0.75 * max(right - left, form[2] - form[0]):
+            continue
+        if form[3] - form[1] <= min(0.08, 2 * (bottom - top)) and abs(form[1] - top) <= 0.1:
+            candidates.append(form)
+    if len(candidates) != 1:
+        return block
+    # 即使模型图框盖住了公式，实际公式仍须作为独立边界参与冲突检查。
+    return {**block, "bbox": candidates[0], "native_text_rows": candidates}
+
+
 def _align_figure_to_caption(block: dict, caption: dict, form_boxes: list, image_boxes: list) -> dict:
     """图框与图注一起上下偏移时，用印刷图注校准未匹配的图位。"""
     from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
@@ -707,8 +753,8 @@ def _form_matches_figure(form, figure, caption) -> bool:
     return width >= 0.5 * min(form[2] - form[0], box[2] - box[0]) and 0 <= gap <= 0.035
 
 
-def _render_page_form(page, objects, form, bbox: list[float]) -> bytes:
-    """在原页图形状态下只绘制目标 Form，渲染后恢复内存页面。"""
+def _render_verified_form(page, objects, form, bbox: list[float]) -> bytes | None:
+    """隔离渲染目标 Form，恢复原页后仅接受与同一区域完全一致的结果。"""
     from pypdfium2 import PdfiumError, raw
 
     disabled = []
@@ -723,10 +769,11 @@ def _render_page_form(page, objects, form, bbox: list[float]) -> bytes:
                 if not raw.FPDFPageObj_SetIsActive(item, False):
                     raise PdfiumError("无法隔离 PDF 绘图对象")
                 disabled.append(item)
-        return _render_pdf_page_region(page, bbox, scale=3, draw_annots=False)
+        isolated = _render_pdf_page_region(page, bbox, scale=3, draw_annots=False)
     finally:
         for item in disabled:
             raw.FPDFPageObj_SetIsActive(item, True)
+    return isolated if isolated == _render_pdf_page_region(page, bbox, scale=3) else None
 
 
 def _figure_search_area(block: dict, caption: dict | None, blocks: list[dict]) -> list[float] | None:
