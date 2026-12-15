@@ -19,7 +19,7 @@
         @select-model="configStore.setConfigValue('default_image_analysis_model', $event)"
       />
       <p class="section-description">
-        noOCR / OXR 解析 PDF 时可单独分析插图；留空保留原图，不生成图片说明。
+        各引擎解析 PDF 时可单独分析插图；留空保留原图，不生成图片说明。
       </p>
     </div>
 

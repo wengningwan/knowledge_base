@@ -48,6 +48,7 @@ def resolve_ocr_engine_id(engine_id: str | None, default_engine: str) -> str:
 async def resolve_ocr_task_params(
     params: dict[str, Any] | None = None,
     db: AsyncSession | None = None,
+    suffix: str | None = None,
 ) -> dict[str, Any]:
     resolved = dict(params or {})
     configured_engine = resolved.get("ocr_engine")
@@ -62,20 +63,23 @@ async def resolve_ocr_task_params(
     # 知识库任务有明确图片归属；API 调用方也能复用默认视觉模型。
     # 临时附件没有该归属时保留纯文字能力，不向 unknown 前缀写入图片。
     image_analysis_model = str(resolved.get("image_analysis_model") or "").strip()
-    enrich_pdf = engine_id in {"disable", "oxr_ocr"} and bool(resolved.get("image_prefix"))
-    needs_defaults = enrich_pdf and (
+    # 普通引擎仅对 PDF 放开插图参数；disable/oxr 维持原样（含图片文件）。
+    enrich_figures = bool(resolved.get("image_prefix")) and (
+        engine_id in {"disable", "oxr_ocr"} or suffix == ".pdf"
+    )
+    needs_defaults = enrich_figures and (
         "image_analysis_model" not in resolved
         or engine_id == "oxr_ocr"
         and ("document_review_model" not in resolved or "document_review_vision_final_authority" not in resolved)
     )
     defaults = await system_options.get(db) if needs_defaults else {}
-    if enrich_pdf and "image_analysis_model" not in resolved:
+    if enrich_figures and "image_analysis_model" not in resolved:
         image_analysis_model = str(defaults.get("default_image_analysis_model") or "").strip()
-    if enrich_pdf:
+    if enrich_figures:
         resolved["image_analysis_model"] = image_analysis_model
     else:
         resolved.pop("image_analysis_model", None)
-    if engine_id == "oxr_ocr" and enrich_pdf:
+    if engine_id == "oxr_ocr" and enrich_figures:
         if "document_review_model" not in resolved:
             resolved["document_review_model"] = str(defaults.get("default_document_review_model") or "").strip()
         if "document_review_vision_final_authority" not in resolved:
@@ -143,7 +147,7 @@ async def parse_document_result(
     if mode == "model":
         resolved_params = await _resolve_pdf_model_params(resolved_params, db)
     elif suffix in OCR_FILE_EXTENSIONS:
-        resolved_params = await resolve_ocr_task_params(resolved_params, db)
+        resolved_params = await resolve_ocr_task_params(resolved_params, db, suffix)
         engine_id = resolved_params["ocr_engine"]
         if engine_id != "disable" and suffix not in get_parser_capability(engine_id).supported_extensions:
             raise ValueError(f"OCR 引擎 {engine_id} 不支持文件类型 {suffix}")

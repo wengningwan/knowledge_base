@@ -112,6 +112,21 @@ def parse_image(file, params=None):
         raise DocumentProcessorException(f"图像解析失败: {str(e)}", opt_ocr, "parsing_failed")
 
 
+def _record_ocr_engine_usage(result, file_path_obj, started: float, started_at: str, engine_id: str) -> None:
+    """为 OCR 模式的 PDF 解析记录引擎、页数、耗时与起止时间，供用量视图展示。"""
+    from yuxi.knowledge.parser.pdf_native import count_pdf_pages
+    from yuxi.utils.datetime_utils import utc_isoformat, utc_now
+
+    logger.warning(f"[tmp-e2e] record_ocr_engine engine_id={engine_id!r}")
+    result.metadata["ocr_engine"] = {
+        "engine": engine_id,
+        "pages": count_pdf_pages(str(file_path_obj)),
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+        "started_at": started_at,
+        "finished_at": utc_isoformat(utc_now()),
+    }
+
+
 async def parse_pdf_async(file, params=None):
     return await asyncio.to_thread(parse_pdf, file, params=params)
 
@@ -153,6 +168,7 @@ async def parse_resolved_document_result(source: str, params: dict | None = None
     from yuxi.knowledge.parser.result import ParsedDocument
     from yuxi.knowledge.utils.kb_utils import is_minio_url, parse_minio_url
     from yuxi.storage.minio.client import get_minio_client
+    from yuxi.utils.datetime_utils import utc_isoformat, utc_now
 
     params = params or {}
     if control is not None:
@@ -208,16 +224,31 @@ async def parse_resolved_document_result(source: str, params: dict | None = None
                 from yuxi.knowledge.parser.factory import DocumentProcessorFactory
                 from yuxi.services.pdf_document_service import enrich_document
 
+                started = time.monotonic()
+                started_at = utc_isoformat(utc_now())
+                logger.warning(f"[tmp-e2e] branch=oxr params.ocr_engine={params.get('ocr_engine')!r}")
                 result = await DocumentProcessorFactory.process_file_result(
                     "oxr_ocr", str(file_path_obj), params,
                     params.get("_ocr_processor_kwargs"), control,
                 )
+                _record_ocr_engine_usage(result, file_path_obj, started, started_at, "oxr_ocr")
                 enrichment_params = params if params.get("image_prefix") else {
                     **params, "image_analysis_model": "", "document_review_model": "",
                 }
                 result = await enrich_document(result, str(file_path_obj), enrichment_params, control)
             else:
-                result = await parse_pdf_async(str(file_path_obj), params=params)
+                started = time.monotonic()
+                started_at = utc_isoformat(utc_now())
+                logger.warning(f"[tmp-e2e] branch=regular params.ocr_engine={params.get('ocr_engine')!r}")
+                markdown = await parse_pdf_async(str(file_path_obj), params=params)
+                result = ParsedDocument(markdown=markdown)
+                _record_ocr_engine_usage(
+                    result, file_path_obj, started, started_at, str(params.get("ocr_engine") or ""),
+                )
+                if params.get("image_prefix"):
+                    from yuxi.services.pdf_document_service import supplement_native_figures
+
+                    await supplement_native_figures(result, str(file_path_obj), params, control)
 
         elif file_ext in [".txt", ".md"]:
             async with aiofiles.open(file_path_obj, encoding="utf-8") as f:

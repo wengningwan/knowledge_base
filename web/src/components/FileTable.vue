@@ -60,7 +60,7 @@
             />
           </div>
         </div>
-        <div class="setting-item" v-if="showParseFigureModel">
+        <div class="setting-item">
           <div class="setting-label">插图解析模型（可选，仅用于 PDF 插图）</div>
           <div class="setting-content">
             <ModelSelectorComponent
@@ -72,23 +72,24 @@
             />
           </div>
           <p class="param-description">
-            {{ isParseModelRecognition ? '可与文档识别模型相同；' : 'noOCR / OXR PDF 的插图单独解析；' }}未选择模型时保留原图，不生成图片说明
+            {{ isParseModelRecognition ? '可与文档识别模型相同；' : '各引擎 PDF 的插图单独解析；' }}未选择模型时保留原图，不生成图片说明
           </p>
         </div>
-        <div class="setting-item" v-if="isParseModelRecognition || isParseOxrEnabled">
+        <div class="setting-item">
           <div>
-            <div class="setting-label">{{ isParseModelRecognition ? '正文校对模型（可选）' : '正文校对模型（可选，仅用于 OXR PDF）' }}</div>
+            <div class="setting-label">{{ isParseModelRecognition || isParseOxrEnabled ? '正文校对模型（可选）' : '正文校对模型（当前引擎下不可用）' }}</div>
             <div class="setting-content">
               <ModelSelectorComponent
                 :model_spec="parseParams.document_review_model"
+                :disabled="parseConfigModalLoading || (!isParseModelRecognition && !isParseOxrEnabled)"
                 placeholder="未选择：不启用模型校对"
                 display-name="short"
                 clearable
                 @select-model="(value) => (parseParams.document_review_model = value)"
               />
             </div>
-            <p class="param-description">{{ isParseModelRecognition ? '合并前逐页对照原图校对。' : 'OXR 自动比对 PDF 文字层。' }}</p>
-            <p class="param-description">免费远端服务会接收文档，服务稳定性不作保证。</p>
+            <p class="param-description">{{ isParseModelRecognition ? '合并前逐页对照原图校对。' : (isParseOxrEnabled ? 'OXR 自动比对 PDF 文字层。' : '正文校对仅 OXR 与模型识别模式支持。') }}</p>
+            <p v-if="isParseModelRecognition || isParseOxrEnabled" class="param-description">免费远端服务会接收文档，服务稳定性不作保证。</p>
           </div>
         </div>
 
@@ -964,7 +965,6 @@ const isReparseOperation = ref(false)
 const canChoosePdfRecognition = ref(true)
 const isParseModelRecognition = computed(() => parseParams.value.pdf_parse_mode === 'model')
 const isParseOxrEnabled = computed(() => !isParseModelRecognition.value && parseParams.value.ocr_engine === 'oxr_ocr')
-const showParseFigureModel = computed(() => isParseModelRecognition.value || ['disable', 'oxr_ocr'].includes(parseParams.value.ocr_engine))
 const parseParams = ref(resolveDocumentParseParams({}, configStore.config, defaultOcrEngine.value))
 
 const pendingParseTotalText = computed(() =>

@@ -33,15 +33,16 @@
         message="这份文档处理于用量统计上线之前"
         description="重新解析或重新入库后才有记录。下面不显示任何数字，也不会用 0 代替。"
       />
-      <div class="usage-kpis">
+      <!-- 合计区暂时隐藏（见脚本内 SHOW_TOTALS 注释）：KPI 与三行下限说明不再渲染，环节卡片与记录清单不受影响 -->
+      <div v-if="SHOW_TOTALS" class="usage-kpis">
         <div v-for="kpi in kpis" :key="kpi.label" class="usage-card usage-kpi">
           <span class="usage-block-label">{{ kpi.label }}</span>
           <span class="usage-kpi-value">{{ kpi.value }}</span>
         </div>
       </div>
-      <p v-if="lowerBoundLine" class="usage-muted usage-lower-bound">合计为已知下限：{{ lowerBoundLine }}</p>
-      <p v-if="records.length" class="usage-muted usage-lower-bound">合计包含以下全部记录，明细见下方清单。</p>
-      <p v-if="unpublishedLine" class="usage-muted usage-lower-bound">{{ unpublishedLine }}</p>
+      <p v-if="SHOW_TOTALS && lowerBoundLine" class="usage-muted usage-lower-bound">合计为已知下限：{{ lowerBoundLine }}</p>
+      <p v-if="SHOW_TOTALS && records.length" class="usage-muted usage-lower-bound">合计包含以下全部记录，明细见下方清单。</p>
+      <p v-if="SHOW_TOTALS && unpublishedLine" class="usage-muted usage-lower-bound">{{ unpublishedLine }}</p>
       <section v-for="group in groups" :key="group.name" class="usage-group">
         <h4 class="usage-group-title">
           {{ group.name }}<span v-if="group.stages.length > 1" class="usage-muted"> · {{ group.stages.length }} 个类别</span>
@@ -142,6 +143,9 @@ const MERGED_FIELDS = [
   'input_tokens', 'call_seconds', 'queue_seconds', 'unknown_usage_requests', 'unrecorded_chunks'
 ]
 const SKIPPED = ['not_run', 'not_requested', 'not_recorded']
+// 合计区（KPI 卡片与三行下限说明）按产品要求暂时隐藏（2026-12-15）：
+// totals 计算与下限标记保持不变、仍随接口返回，恢复展示时把 SHOW_TOTALS 改回 true 即可。
+const SHOW_TOTALS = false
 const STATUS_META = {
   incomplete: ['部分完成', 'warning'],
   interrupted: ['中断', 'warning'],
@@ -391,8 +395,11 @@ function statusText(status) {
 function progress(stage) {
   const total = stage.items_total
   switch (stage.key) {
-    case 'ocr_engine':
-      return Number.isFinite(stage.pages) ? `OXR 远端服务 · ${stage.pages} 页` : ''
+    case 'ocr_engine': {
+      const engine = stage.engine_name || stage.engine || ''
+      const pages = Number.isFinite(stage.pages) ? `共 ${stage.pages} 页` : ''
+      return [engine, pages].filter(Boolean).join(' · ')
+    }
     case 'model_recognition':
       if (!Number.isFinite(total)) return ''
       return `${total} 页${stage.retried_items > 0 ? `，其中 ${stage.retried_items} 页重试` : ''}`

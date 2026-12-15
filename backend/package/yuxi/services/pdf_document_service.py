@@ -17,7 +17,14 @@ async def build_native_document(file_path: str):
     from yuxi.knowledge.parser.result import ParsedDocument
 
     native = await asyncio.to_thread(read_native_blocks, file_path)
-    images = await asyncio.to_thread(read_native_image_regions, file_path)
+    diagnostics: list[dict] = []
+    images = []
+    for item in await asyncio.to_thread(read_native_image_regions, file_path):
+        if _is_full_page_region(item):
+            # 全页对象是扫描页或背景图，不作为插图分析，避免逐页整图送模型。
+            diagnostics.append({"kind": "native_full_page_image_skipped", "page": item["page"]})
+            continue
+        images.append(item)
     blocks = []
     repeated = Counter(str(item.get("content", "")).strip() for item in native)
     for index, item in enumerate(native):
@@ -41,7 +48,10 @@ async def build_native_document(file_path: str):
             **item, "id": f"p{item['page']}_image{index}", "idx": index,
             "type": "picture", "content": "", "format": "markdown",
         })
-    result = ParsedDocument(blocks=_native_reading_order(blocks), metadata={"engine": "disable", "review_status": "not_requested"})
+    result = ParsedDocument(
+        blocks=_native_reading_order(blocks), diagnostics=diagnostics,
+        metadata={"engine": "disable", "review_status": "not_requested"},
+    )
     if any("\ufffd" in str(block.get("content", "")) for block in blocks):
         result.diagnostics.append({"kind": "native_text_damage", "reason": "原生文字包含未恢复字符，公式保真请使用带公式能力的解析方式"})
     result.markdown = render_document(result.blocks)
@@ -52,7 +62,6 @@ async def enrich_document(result, file_path: str, params: dict, control=None, *,
     """先确保原图自足，再分别运行可选局部校对和插图解释。"""
     from yuxi.knowledge.parser.pdf_native import render_pdf_region_async
     from yuxi.knowledge.parser.pdf_structure import render_document
-    from yuxi.services.pdf_figure_analysis_service import analyze_document_figures
     from yuxi.services.pdf_review_service import review_pdf_document
 
     is_model_mode = params.get("pdf_parse_mode", "ocr") == "model"
@@ -155,16 +164,87 @@ async def enrich_document(result, file_path: str, params: dict, control=None, *,
         await review_pdf_document(result, file_path, params, control)
     else:
         result.metadata.setdefault("review_status", "not_requested")
+    await schedule_figure_analysis(result, params, control)
+    result.markdown = render_document(result.blocks)
+    return result
+
+
+def _is_full_page_region(item: dict) -> bool:
+    """宽高均占页九成以上的绘制实例视为扫描页或背景图，不作为插图分析。"""
+    box = item.get("bbox") or [0, 0, 0, 0]
+    return box[2] - box[0] >= 0.9 and box[3] - box[1] >= 0.9
+
+
+async def schedule_figure_analysis(result, params: dict, control=None) -> None:
+    """enrich 与原生补充共用的插图分析入口：延迟任务标记 pending，否则立即执行。"""
+    from yuxi.services.pdf_figure_analysis_service import analyze_document_figures
+
     model_spec = str(params.get("image_analysis_model") or "").strip()
     if params.get("_defer_figure_analysis") and model_spec and result.figures:
         for figure in result.figures:
             figure.update(analysis_status="pending", analysis="", model=model_spec)
         # 图片数随阶段落盘：等待开始和进行中时用量视图据此显示“N 张图片未完成”。
-        result.metadata["figure_analysis"] = {"status": "pending", "model": model_spec, "total": len(result.figures), "completed": 0}
-    else:
-        await analyze_document_figures(result, params, control)
-    result.markdown = render_document(result.blocks)
-    return result
+        result.metadata["figure_analysis"] = {
+            "status": "pending", "model": model_spec, "total": len(result.figures), "completed": 0,
+        }
+        return
+    await analyze_document_figures(result, params, control)
+
+
+async def supplement_native_figures(result, file_path: str, params: dict, control=None) -> None:
+    """为无版面结构的普通 OCR 引擎按原生区域补充插图；失败降级不吞正文。
+
+    渲染、图注与 defer 语义与禁用OCR 一致；提取异常显式写 failed 并回滚
+    半成品，不伪装成 not_requested，也不让已就绪的正文解析回归失败。
+    """
+    from yuxi.knowledge.parser.pdf_native import read_native_blocks, read_native_image_regions, render_pdf_region_async
+    from yuxi.utils.logging_config import logger
+
+    stage = result.metadata.setdefault("figure_analysis", {})
+    try:
+        regions = await asyncio.to_thread(read_native_image_regions, file_path, diagnostics=result.diagnostics)
+        native = await asyncio.to_thread(read_native_blocks, file_path)
+        captions = [
+            {"page": item["page"], "bbox": item["bbox"], "content": item["content"], "type": "caption"}
+            for item in native
+            if re.match(r"^Figure\s*\d+\.", str(item.get("content", "")).strip())
+        ]
+        for item in regions:
+            if control:
+                await control.check_cancelled()
+            if _is_full_page_region(item):
+                result.diagnostics.append({"kind": "native_full_page_image_skipped", "page": item["page"]})
+                continue
+            bbox = item["bbox"]
+            data = await render_pdf_region_async(file_path, item["page"], bbox)
+            data, mime = await asyncio.to_thread(normalize_document_image, data)
+            figure_id = str(item["id"])
+            asset_id = f"{figure_id}_source"
+            result.assets[asset_id] = {
+                "data": data, "mime": mime, "page": item["page"], "bbox": bbox, "role": "picture",
+            }
+            result.figures.append({
+                "id": figure_id, "page": item["page"], "bbox": bbox, "type": "picture",
+                "asset_id": asset_id, "asset_ids": [asset_id], "image_url": f"asset://{asset_id}",
+                "caption": _nearby_caption(captions, {"page": item["page"], "bbox": bbox}),
+                "analysis": "", "analysis_status": "not_requested",
+            })
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        result.figures = []
+        result.assets = {}
+        stage.update(
+            status="failed",
+            model=str(params.get("image_analysis_model") or "").strip(),
+            reason=f"native_figure_extract_failed:{type(exc).__name__}",
+            total=0,
+            completed=0,
+        )
+        result.diagnostics.append({"kind": "native_figure_extract_failed", "reason": type(exc).__name__})
+        logger.warning(f"[pdf_figures] native supplement degraded file={file_path} error={type(exc).__name__}")
+        return
+    await schedule_figure_analysis(result, params, control)
 
 
 def _native_reading_order(blocks: list[dict]) -> list[dict]:

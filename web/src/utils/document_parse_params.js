@@ -23,11 +23,8 @@ export function buildDocumentParseParams(params) {
       image_analysis_model: params.image_analysis_model || ''
     }
   }
-  const result = { pdf_parse_mode: 'ocr' }
+  const result = { pdf_parse_mode: 'ocr', image_analysis_model: params.image_analysis_model || '' }
   if (params.ocr_engine) result.ocr_engine = params.ocr_engine
-  if (['disable', 'oxr_ocr'].includes(params.ocr_engine)) {
-    result.image_analysis_model = params.image_analysis_model || ''
-  }
   if (params.ocr_engine === 'oxr_ocr') {
     result.document_review_model = params.document_review_model || ''
   }

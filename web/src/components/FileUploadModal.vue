@@ -106,7 +106,7 @@
           </div>
         </div>
 
-        <div class="setting-row" v-if="uploadMode !== 'url' && showFigureModel">
+        <div class="setting-row" v-if="uploadMode !== 'url'">
           <div class="col-item">
             <div class="setting-label">插图解析模型（可选，仅用于 PDF 插图）</div>
             <div class="setting-content">
@@ -119,25 +119,26 @@
               />
             </div>
             <p class="param-description">
-              {{ isModelRecognition ? '可与文档识别模型相同；' : 'noOCR / OXR PDF 的插图单独解析；' }}未选择模型时保留原图，不生成图片说明
+              {{ isModelRecognition ? '可与文档识别模型相同；' : '各引擎 PDF 的插图单独解析；' }}未选择模型时保留原图，不生成图片说明
             </p>
           </div>
         </div>
 
-        <div class="setting-row" v-if="uploadMode !== 'url' && (isModelRecognition || isOxrEnabled)">
+        <div class="setting-row" v-if="uploadMode !== 'url'">
           <div class="col-item">
-            <div class="setting-label">{{ isModelRecognition ? '正文校对模型（可选）' : '正文校对模型（可选，仅用于 OXR PDF）' }}</div>
+            <div class="setting-label">{{ isModelRecognition || isOxrEnabled ? '正文校对模型（可选）' : '正文校对模型（当前引擎下不可用）' }}</div>
             <div class="setting-content">
               <ModelSelectorComponent
                 :model_spec="processingParams.document_review_model"
+                :disabled="chunkLoading || (!isModelRecognition && !isOxrEnabled)"
                 placeholder="未选择：不启用模型校对"
                 display-name="short"
                 clearable
                 @select-model="(value) => selectParseModel('document_review_model', value)"
               />
             </div>
-            <p class="param-description">{{ isModelRecognition ? '合并前逐页对照原图校对。' : 'OXR 自动比对 PDF 文字层。' }}</p>
-            <p class="param-description">免费远端服务会接收文档，服务稳定性不作保证。</p>
+            <p class="param-description">{{ isModelRecognition ? '合并前逐页对照原图校对。' : (isOxrEnabled ? 'OXR 自动比对 PDF 文字层。' : '正文校对仅 OXR 与模型识别模式支持。') }}</p>
+            <p v-if="isModelRecognition || isOxrEnabled" class="param-description">免费远端服务会接收文档，服务稳定性不作保证。</p>
           </div>
         </div>
 
@@ -816,7 +817,6 @@ const applyDefaultImageAnalysisModel = () => {
 }
 const isModelRecognition = computed(() => processingParams.value.pdf_parse_mode === 'model')
 const isOxrEnabled = computed(() => !isModelRecognition.value && processingParams.value.ocr_engine === 'oxr_ocr')
-const showFigureModel = computed(() => isModelRecognition.value || ['disable', 'oxr_ocr'].includes(processingParams.value.ocr_engine))
 
 // 自动入库相关
 const autoIndex = ref(false)

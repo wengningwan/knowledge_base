@@ -235,12 +235,14 @@ def _is_pdf(record) -> bool:
     return (record.file_type or "").lower() == "pdf" or name.endswith(".pdf")
 
 
-def _parse_applicable(key: str, *, is_pdf: bool, vision: bool, ocr: bool) -> bool:
-    """插图在两条链路里都会写入初始状态，其余解析环节只属于所在链路。"""
+def _parse_applicable(key: str, *, is_pdf: bool, vision: bool, ocr: bool, ran_ocr: bool) -> bool:
+    """插图解析对所有 PDF 链路写入状态；OCR 识别仅限实际运行引擎的 PDF；复核仅 OXR，识别类仅模型模式。"""
     if not is_pdf:
         return False
     if key == "figure_analysis":
-        return vision or ocr
+        return True
+    if key == "ocr_engine":
+        return ran_ocr
     return ocr if key in OCR_STAGES else vision
 
 
@@ -271,7 +273,9 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
     preset = resolve_chunk_processing_params(kb_params, file_params, None)["chunk_preset_id"]
     is_pdf = _is_pdf(record)
     vision = is_pdf and params.get("pdf_parse_mode", "ocr") == "model"
-    ocr = is_pdf and not vision and str(params.get("ocr_engine") or "").strip() == "oxr_ocr"
+    engine = str(params.get("ocr_engine") or "").strip()
+    ocr = is_pdf and not vision and engine == "oxr_ocr"
+    ran_ocr = is_pdf and not vision and engine not in {"", "disable"}
     status = record.status
     ever_parsed = bool(record.markdown_file or record.parse_assets_file)
 
@@ -295,7 +299,7 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
 
     views = {}
     for key in PARSE_STAGES:
-        applicable = _parse_applicable(key, is_pdf=is_pdf, vision=vision, ocr=ocr)
+        applicable = _parse_applicable(key, is_pdf=is_pdf, vision=vision, ocr=ocr, ran_ocr=ran_ocr)
         if broken or (applicable and mismatch):
             views[key] = _view(key, "unreadable")
         elif not applicable:

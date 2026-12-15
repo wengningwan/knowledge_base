@@ -290,6 +290,9 @@ def coerce_stage_record(value) -> dict | None:
     if value.get("kind") == "non_model":
         for key in ("elapsed_ms", "pages"):
             record[key] = value.get(key) if is_count(value.get(key)) else None
+        # OCR 识别记录携带引擎标识与显示名；其他 non_model 记录没有这两个键，置空即可。
+        for key in ("engine", "engine_name"):
+            record[key] = _text(value.get(key))
         return record
     if value.get("kind") != "model":
         return None
@@ -487,6 +490,18 @@ def _isolated(build, fallback: dict, stage: str, attempt_id: str):
         return fallback
 
 
+def _ocr_engine_display_name(engine_id: str) -> str:
+    """OCR 引擎的界面显示名；未知或历史标识缺失时回退到标识本身。"""
+    if not engine_id:
+        return ""
+    try:
+        from yuxi.knowledge.parser.capabilities import get_parser_capability
+
+        return get_parser_capability(engine_id).display_name
+    except ValueError:
+        return engine_id
+
+
 def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
     """解析发布时由元数据与执行器快照得到用量信封。
 
@@ -498,17 +513,34 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
     snapshot = snapshot if isinstance(snapshot, dict) else {}
 
     def ocr_engine():
-        oxr = metadata.get("oxr")
-        if not isinstance(oxr, dict):
-            return None
-        return non_model_record(
-            status="completed",
-            elapsed_ms=oxr.get("processing_time_ms"),
-            pages=oxr.get("page_num"),
-            started_at=oxr.get("started_at"),
-            finished_at=oxr.get("finished_at"),
-            now=now,
-        )
+        # 各引擎解析统一写入 ocr_engine 块；旧 OXR 附属产物回退到上游 oxr 块。
+        stats = metadata.get("ocr_engine")
+        if isinstance(stats, dict):
+            record = non_model_record(
+                status="completed",
+                elapsed_ms=stats.get("elapsed_ms"),
+                pages=stats.get("pages"),
+                started_at=stats.get("started_at"),
+                finished_at=stats.get("finished_at"),
+                now=now,
+            )
+            engine_id = str(stats.get("engine") or "")
+        else:
+            oxr = metadata.get("oxr")
+            if not isinstance(oxr, dict):
+                return None
+            record = non_model_record(
+                status="completed",
+                elapsed_ms=oxr.get("processing_time_ms"),
+                pages=oxr.get("page_num"),
+                started_at=oxr.get("started_at"),
+                finished_at=oxr.get("finished_at"),
+                now=now,
+            )
+            engine_id = "oxr_ocr"
+        record["engine"] = engine_id
+        record["engine_name"] = _ocr_engine_display_name(engine_id)
+        return record
 
     def ocr_review():
         repair = metadata.get("pdf_repair")

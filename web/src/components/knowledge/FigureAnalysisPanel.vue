@@ -3,6 +3,7 @@
     <a-spin v-if="state.loading" tip="正在加载图片解析..." />
     <a-alert v-else-if="state.error && !state.loaded" type="error" :message="state.error" show-icon />
     <a-empty v-else-if="state.legacy_without_assets" description="此文件尚无独立解析产物，请重新解析生成图片解析和校对结果。" />
+    <a-alert v-else-if="['failed', 'cancelled'].includes(state.metadata?.figure_analysis?.status) && !state.figures.length" type="warning" message="图片解析任务未完成，本次未提取到可用插图；正文不受影响。" show-icon />
     <a-empty v-else-if="!state.figures.length" description="本次解析没有提取到图片。" />
     <template v-else>
       <p class="panel-description">图片解释为模型生成的独立结果，不写入论文正文。</p>
