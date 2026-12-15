@@ -99,7 +99,7 @@ PDF 识别方式由应用服务入口解析。`pdf_parse_mode=model` 使用显�
 
 PDFium 用原生对象定位插图。唯一匹配的 Form XObject 按完整对象渲染，独立位图按对象读取，分散绘图需要图注和原生版面支持。模型将多联图拆开时，解析器核对同一 Form 内的连续子图和总图注，确认归属后只发布一次完整插图。Markdown 和插图解析读取同一份图像资产，附属 JSON 保留已导出图片的来源。绘图边界无法确认时显示原 PDF 页码，并在附属 JSON 记录原因。 [PDF 原生插图决策](../develop-guides/decisions/implemented/2026-12-14-pdf-native-figure-objects.md) · [组合插图归属与页眉边界](../develop-guides/decisions/implemented/2026-12-14-pdf-form-panels.md)
 
-识别服务复用同页印刷文字[校准编号图注的位置](../develop-guides/decisions/implemented/2026-12-14-pdf-native-caption-alignment.md)。初次提取失败的图位按页合并，由文档识别模型[二次定位](../develop-guides/decisions/implemented/2026-12-14-pdf-figure-relocation.md)。每页至多一次，计入视觉识别用量。图位身份校验通过后，坐标按图位分别校验，PDFium 用原生对象确定最终边界。无法确认时原图位保留页码，整页只作为定位输入。
+识别服务复用同页印刷文字[校准编号图注的位置](../develop-guides/decisions/implemented/2026-12-14-pdf-native-caption-alignment.md)，并核对同栏标题和正文的[实际印刷边界](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-text-boundaries.md)。这些位置只用于取图。初次提取失败的图位按页合并，由文档识别模型[二次定位](../develop-guides/decisions/implemented/2026-12-14-pdf-figure-relocation.md)。每页至多一次，计入视觉识别用量。图位身份校验通过后，坐标按图位分别校验，PDFium 用原生对象确定最终边界，并检查成图是否带入已核实的正文行。无法确认时原图位保留页码，整页只作为定位输入。
 
 模型识别的单页及跨页复核在整份回执通过格式与目标校验后才应用。格式不合约定、连接失败、供应商超时或暂时不可用时，当前复核项最多重试一次。失败耗尽后保留识别正文，复核标记为 `incomplete`。插图说明遇到供应商限流时可等待后重试当前图片一次，失败后保留原图。每次实际调用单独记录，退避期间释放共享请求槽并检查任务取消与归属。 [有限重试决策](../develop-guides/decisions/implemented/2026-11-18-pdf-review-and-figure-retries.md)
 
