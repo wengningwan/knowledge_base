@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from yuxi.knowledge.adsorption_contract import STRUCTURE_PROMPT_VERSION, STRUCTURE_VERSION
 from yuxi.permissions import ResourcePermission, require_knowledge_base_permission
@@ -12,6 +12,7 @@ from yuxi.repositories.knowledge_file_repository import merge_usage_envelope
 from yuxi.storage.postgres.models_business import User
 from yuxi.storage.postgres.models_knowledge import (
     KnowledgeBase,
+    KnowledgeChunk,
     KnowledgeExperimentCard,
     KnowledgeFile,
     KnowledgeStructureEvidence,
@@ -95,6 +96,18 @@ class KnowledgeStructureRepository:
         return list((await session.scalars(select(KnowledgeStructureRevision).where(
             KnowledgeStructureRevision.kb_id == kb_id, KnowledgeStructureRevision.file_id == file_id,
         ).order_by(KnowledgeStructureRevision.created_at.asc(), KnowledgeStructureRevision.revision_id.asc()))).all())
+
+    async def has_paper_chunks(self, session, *, kb_id, file_id, source_sha256) -> bool:
+        """核对当前正文版本存在论文分块位置，结构化质量依赖该输入。"""
+        source = KnowledgeChunk.source_metadata
+        statement = select(KnowledgeChunk.id).where(
+            KnowledgeChunk.kb_id == kb_id,
+            KnowledgeChunk.file_id == file_id,
+            func.jsonb_typeof(source) == "object",
+            source.op("->>")("chunk_preset_id") == "paper",
+            source.op("->>")("source_sha256") == source_sha256,
+        ).limit(1)
+        return (await session.scalar(statement)) is not None
 
     async def create_revision(self, session, *, task_id, file, model_spec, source_sha256, operator_id):
         """与 Task 意图同事务保存冻结输入。"""

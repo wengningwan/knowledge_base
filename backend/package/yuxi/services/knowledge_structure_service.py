@@ -93,6 +93,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
             if revision is None:
                 return {
                     "status": "not_generated", "cards": [], "evidence": [],
+                    "source_sha256": await _not_generated_source_sha256(file, kb_id=kb_id, file_id=file_id),
                     "message": (
                         "Paper 分块入库成功后自动生成实验草稿；已有文档可重新入库。"
                         if _is_pdf_file(file) else "规范实验 JSON 需要可核对页码的 PDF 原件。"
@@ -438,6 +439,53 @@ async def retry_experiment_cards(kb_id, file_id, *, uid, revision_id, expected_s
     return {"status": "pending", "task_id": task.id}
 
 
+async def restructure_experiment_cards(kb_id, file_id, *, uid, model_spec, expected_source_sha256):
+    """对已入库的 paper 文档用指定模型全新生成一个实验卡片版本。"""
+    repo = KnowledgeStructureRepository()
+    model_spec = model_spec.strip()
+    if not model_spec:
+        raise ValueError("请选择用于本次结构化的模型")
+    from yuxi.models.providers.cache import model_cache
+
+    info = model_cache.get_model_info(model_spec)
+    if info is None:
+        raise ValueError("所选模型不存在或已被删除，请重新选择")
+    if info.model_type != "chat":
+        raise ValueError("实验卡片结构化只支持对话模型，请重新选择")
+    async with KnowledgeFileRepository().lock_file_operation(kb_id, file_id):
+        async with pg_manager.get_async_session_context() as session:
+            file, _kb = await repo.require_file(
+                session, kb_id=kb_id, file_id=file_id, uid=uid, permission=ResourcePermission.MANAGE, lock=True,
+            )
+            if not _is_pdf_file(file):
+                raise ValueError("规范实验 JSON 需要可核对页码的 PDF 原件")
+            if file.status not in {"indexed", "done"}:
+                raise StructureConflictError("请等待原文入库成功后再重新结构化")
+            latest = await repo.latest(session, kb_id=kb_id, file_id=file_id)
+            if latest is not None and latest.status == "pending":
+                raise StructureConflictError("已有结构化任务进行中，请等待完成或先取消")
+            if not await repo.has_paper_chunks(
+                session, kb_id=kb_id, file_id=file_id, source_sha256=expected_source_sha256,
+            ):
+                raise ValueError("当前正文没有论文分块位置，请使用论文分块重新入库后再结构化")
+            markdown = await _read_structure_markdown(file.markdown_file, kb_id=kb_id, file_id=file_id)
+            if source_sha256(markdown) != expected_source_sha256:
+                raise StructureConflictError("正文内容已变化，请刷新后重试")
+            task = await _create_structure_intent(
+                session, file=file, model_spec=model_spec, source_hash=expected_source_sha256,
+                operator_id=uid, reuse_batches=False,
+            )
+        # 前置校验已排除非 PDF 与进行中；None 属于不变量破坏。
+        if task is None:
+            raise StructureConflictError("重新结构化意图创建失败，请刷新后重试")
+        await _publish_structure_task(task)
+    logger.info(
+        "[knowledge_structure] action=restructure kb_id={} file_id={} task_id={} model_spec={} operator_id={}",
+        kb_id, file_id, task.id, model_spec, uid,
+    )
+    return {"status": "pending", "task_id": task.id}
+
+
 async def run_knowledge_structure(context):
     """从冻结正文分批抽取，只有有效 lease 可以保存草稿。"""
     from yuxi.knowledge.structure import extract_paper_record
@@ -619,6 +667,18 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
 def _is_pdf_file(file) -> bool:
     """用知识文件登记的类型判断是否可安排 PDF 结构化任务。"""
     return file.file_type == "pdf" or (not file.file_type and file.filename.lower().endswith(".pdf"))
+
+
+async def _not_generated_source_sha256(file, *, kb_id, file_id):
+    """为未生成草稿的文档补当前正文指纹；指针异常时返回空，面板展示不受影响。"""
+    if not _is_pdf_file(file) or not file.markdown_file:
+        return None
+    try:
+        markdown = await _read_structure_markdown(file.markdown_file, kb_id=kb_id, file_id=file_id)
+    except Exception as exc:
+        logger.warning(f"[knowledge_structure] not_generated_sha_failed file_id={file_id} error={type(exc).__name__}")
+        return None
+    return source_sha256(markdown)
 
 
 async def _publish_structure_task(task):

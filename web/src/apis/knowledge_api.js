@@ -270,6 +270,11 @@ export const documentApi = {
     return apiAdminPost(`/api/knowledge/databases/${kbId}/documents/${docId}/experiment-cards/retry`, snapshot)
   },
 
+  /** 用指定模型对当前正文版本发起全新结构化。 */
+  restructureExperimentCards: async (kbId, docId, body) => {
+    return apiAdminPost(`/api/knowledge/databases/${kbId}/documents/${docId}/experiment-cards/structure`, body)
+  },
+
   /** 确认人工核对结果并同步当前 Markdown。 */
   confirmDocumentReview: async (kbId, docId, changes) => {
     return apiAdminPost(`/api/knowledge/databases/${kbId}/documents/${docId}/review-confirmations`, changes)

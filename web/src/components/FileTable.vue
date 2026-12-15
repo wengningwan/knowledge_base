@@ -126,6 +126,15 @@
       </div>
     </a-modal>
 
+    <!-- 重新结构化弹窗 -->
+    <RestructureExperimentModal
+      v-model:open="restructureModalVisible"
+      :kb-id="store.kbId"
+      :file-id="restructureFileId"
+      :source-sha256="restructureSnapshot?.source_sha256 || ''"
+      :prefill-model="restructurePrefillModel"
+    />
+
     <!-- 新建文件夹模态框 -->
     <a-modal
       v-model:open="createFolderModalVisible"
@@ -530,6 +539,18 @@
                     重新入库
                   </a-button>
 
+                  <!-- Restructure Action -->
+                  <a-button
+                    v-if="!readonly && canRestructureFile(row)"
+                    type="text"
+                    block
+                    @click="handleRestructureFile(row)"
+                    :disabled="lock"
+                  >
+                    <template #icon><component :is="h(FlaskConical)" size="14" /></template>
+                    重新结构化
+                  </a-button>
+
                   <a-button
                     v-if="!readonly"
                     type="text"
@@ -559,6 +580,7 @@ import { useDatabaseStore } from '@/stores/database'
 import { useConfigStore } from '@/stores/config'
 import OCRSelector from '@/components/OCRSelector.vue'
 import ModelSelectorComponent from '@/components/ModelSelectorComponent.vue'
+import RestructureExperimentModal from '@/components/knowledge/RestructureExperimentModal.vue'
 import { resolveDocumentParseParams, buildDocumentParseParams } from '@/utils/document_parse_params'
 import { message, Modal } from 'ant-design-vue'
 import { documentApi } from '@/apis/knowledge_api'
@@ -572,6 +594,7 @@ import {
   canParseFile,
   canReindexFile,
   canReparseFile,
+  canRestructureFile,
   canSelectFile,
   getFilePrimaryAction,
   getFileStatusSortWeight,
@@ -598,6 +621,7 @@ import {
   FolderPlus,
   CheckSquare,
   FileText,
+  FlaskConical,
   Database,
   Filter,
   MoreHorizontal,
@@ -1422,6 +1446,41 @@ const handleReindexFile = async (record) => {
   resetIndexParams(processingParams)
 
   indexConfigModalVisible.value = true
+}
+
+// 重新结构化相关
+const restructureModalVisible = ref(false)
+const restructureFileId = ref(null)
+const restructureSnapshot = ref(null)
+const restructurePrefillModel = ref('')
+
+/** 两段式检查：行级便宜先判，论文预设与快照核对在点击时做，最终由后端裁决。 */
+const handleRestructureFile = async (record) => {
+  if (readonly.value || lock.value || !canRestructureFile(record)) return
+  closePopover(record.file_id)
+  const meta = await loadRecordMetadata(record)
+  const preset = meta?.processing_params?.chunk_preset_id
+  if (preset && preset !== 'paper') {
+    message.info('仅论文分块的 PDF 支持重新结构化')
+    return
+  }
+  const snapshot = await documentApi.getExperimentCards(store.kbId, record.file_id)
+  if (['pending', 'running'].includes(snapshot.status)) {
+    message.info('已有结构化任务进行中，请等待完成或先取消')
+    return
+  }
+  if (snapshot.status === 'stale') {
+    message.warning('正文已变化，请重新入库后再结构化')
+    return
+  }
+  if (!snapshot.source_sha256) {
+    message.warning('正文读取失败，请刷新后重试')
+    return
+  }
+  restructureFileId.value = record.file_id
+  restructureSnapshot.value = snapshot
+  restructurePrefillModel.value = snapshot.model_spec || store.database?.llm_model_spec || ''
+  restructureModalVisible.value = true
 }
 
 // 入库确认 (统一处理 Index 和 Reindex)

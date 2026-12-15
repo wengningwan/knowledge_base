@@ -84,6 +84,11 @@ export const canPreviewParseAssets = (record) => Boolean(record && !record.is_fo
 export const canReindexFile = (record) =>
   Boolean(record && !record.is_folder && (record.status === 'done' || record.status === 'indexed'))
 
+/** 已入库的 PDF 提供独立结构化入口；论文分块在点击时经详情接口与后端双重核对。 */
+export const canRestructureFile = (record) =>
+  Boolean(record && !record.is_folder && (record.status === 'done' || record.status === 'indexed') &&
+    (record.file_type === 'pdf' || (!record.file_type && (record.filename || '').toLowerCase().endsWith('.pdf'))))
+
 export const canDownloadFile = (record) =>
   Boolean(
     record &&

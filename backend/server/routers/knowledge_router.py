@@ -133,6 +133,13 @@ class RetryExperimentCardsRequest(BaseModel):
     source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class RestructureExperimentCardsRequest(BaseModel):
+    """重新结构化须钉住当前正文版本并显式选择模型。"""
+
+    source_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    model_spec: str = Field(min_length=1, max_length=512)
+
+
 class PendingIndexDocumentsRequest(BaseModel):
     params: dict | None = None
 
@@ -1186,6 +1193,31 @@ async def retry_document_experiment_cards(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ResourcePermissionDenied as exc:
         raise HTTPException(status_code=403, detail="无权重试该知识库的实验卡片") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@knowledge.post("/databases/{kb_id}/documents/{doc_id}/experiment-cards/structure")
+async def restructure_document_experiment_cards(
+    kb_id: str, doc_id: str, body: RestructureExperimentCardsRequest,
+    current_user: User = Depends(require_knowledge_base_manage),
+):
+    """管理者对已入库的论文文档用指定模型重新生成实验卡片。"""
+    from yuxi.repositories.knowledge_structure_repository import StructureConflictError, StructureNotFoundError
+    from yuxi.services.knowledge_structure_service import restructure_experiment_cards
+
+    await _ensure_database_supports_documents(kb_id, "实验卡片重新结构化")
+    try:
+        return await restructure_experiment_cards(
+            kb_id, doc_id, uid=str(current_user.uid),
+            model_spec=body.model_spec, expected_source_sha256=body.source_sha256,
+        )
+    except StructureNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StructureConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ResourcePermissionDenied as exc:
+        raise HTTPException(status_code=403, detail="无权重新结构化该知识库的实验卡片") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
