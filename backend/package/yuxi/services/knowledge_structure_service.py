@@ -8,6 +8,7 @@ import uuid
 
 from yuxi.knowledge.adsorption_contract import (
     READABLE_STRUCTURE_VERSIONS,
+    UNRESOLVED_TABLE_METRIC,
     output_schema,
     validate_references,
     validate_shape,
@@ -342,7 +343,17 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                     if key in previous:
                         record[key] = previous[key]
                 baseline = previous or (task["fields"] if task else {})
-                if all(record[field] == baseline.get(field) for field in ("kind", "sample", "metric", "result")):
+                # 补录空表头时，原格只证明未改动的结果值，不能用新填的指标另找同值格。
+                filling_metric = (
+                    task is not None and task.get("detail") == UNRESOLVED_TABLE_METRIC
+                    and record["kind"] == "measurement" and record["result"] == candidate.get("raw_text")
+                    and (not previous or (
+                        previous["sample"] == record["sample"] and previous["result"] == record["result"]
+                    ))
+                )
+                if filling_metric or all(
+                    record[field] == baseline.get(field) for field in ("kind", "sample", "metric", "result")
+                ):
                     cells = (previous or task or {}).get("table_cells", {})
                     if retained := {ref: position for ref, position in cells.items() if ref in record["evidence_ids"]}:
                         record["table_cells"] = retained

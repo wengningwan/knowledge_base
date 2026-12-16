@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from yuxi.knowledge.adsorption_contract import UNRESOLVED_TABLE_METRIC
+
 
 def experiment_correction_tasks(coverage: dict, evidence: list[dict], records: dict[str, dict]) -> list[dict]:
     """读取同版本事实待办，并合并用户的处理回执。"""
@@ -31,13 +33,15 @@ def _canonical_tasks(canonical, evidence):
         candidate = issue["candidate"]
         preparation = candidate["target"] == "synthesis_routes"
         raw = candidate.get("raw_text", "")
+        # 缺失指标时，候选名只标识原格，不能预填成可保存的实验指标。
+        metric = "" if issue["issue_type"] == UNRESOLVED_TABLE_METRIC else candidate["name"]
         source_ids = [refs[ref] for ref in issue["evidence_ids"]]
         task = {
             "task_id": issue["issue_id"], "kind": kind, "reason": issue["message"], "detail": issue["issue_type"],
             "fields": {
                 "kind": "preparation" if preparation else "measurement",
                 "sample": candidate.get("sample", ""), "test": candidate.get("test", ""),
-                "metric": candidate["name"], "result": "" if preparation else raw,
+                "metric": metric, "result": "" if preparation else raw,
                 "conditions": raw if preparation else "", "evidence_ids": source_ids,
             },
             "candidate": candidate,

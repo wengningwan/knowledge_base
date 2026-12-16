@@ -16,6 +16,7 @@ from yuxi.knowledge.adsorption_contract import (
     REGISTRIES,
     STRUCTURE_PROMPT_VERSION,
     STRUCTURE_VERSION,
+    UNRESOLVED_TABLE_METRIC,
     evidence_references,
     field_pointer,
     filter_record_references,
@@ -760,8 +761,11 @@ async def extract_paper_record(
             result.pop("source_cell", None)
             result.pop("fit_result", None)
     logger.info(
-        "[knowledge_structure] task_id={} covered_tables={} table_issues={} audit_groups={} manual_tasks={} numeric_results={}",
-        control.task_id, len(covered_tables), len(table_issues), len(audit_jobs), len(correction_tasks),
+        "[knowledge_structure] task_id={} covered_tables={} table_issues={} table_cell_gaps={} "
+        "unnamed_table_tasks={} audit_groups={} manual_tasks={} numeric_results={}",
+        control.task_id, len(covered_tables), len(table_issues), sum("row" in gap for gap in table_gaps),
+        sum(task["issue_type"] == UNRESOLVED_TABLE_METRIC for task in correction_tasks),
+        len(audit_jobs), len(correction_tasks),
         sum("value" in result for item in final["observations"] for result in item.get("results", [item])),
     )
     for kind, message, *_ in notices:

@@ -10,7 +10,7 @@ from decimal import Decimal
 from hashlib import sha256
 from itertools import chain
 
-from yuxi.knowledge.adsorption_contract import REGISTRIES, Notice
+from yuxi.knowledge.adsorption_contract import REGISTRIES, UNRESOLVED_TABLE_METRIC, Notice
 from yuxi.knowledge.paper_grounding import (
     audit_prose_value,
     mentions_reported_subject,
@@ -221,7 +221,7 @@ def group_table_sample_questions(facts, table_gaps):
             continue
         for row in cells:
             del facts["table", ref, row, column]
-        heading = next(iter(cells.values()))["column_label"]
+        heading = next(iter(cells.values()))["column_label"].strip() or f"原表第 {column + 1} 列"
         facts["table_sample", ref, run_id, column] = {
             "kind": "conflict", "issue_type": "unresolved_table_sample", "run_id": run_id,
             "evidence_ids": [ref], "column": column, "sample_state_ids": sorted(eligible),
@@ -381,21 +381,26 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
 
     for gap in table_gaps:
         ref, row, column = gap["evidence_id"], gap.get("row"), gap.get("column")
-        metric, raw = gap.get("metric", ""), gap.get("raw_value", "")
+        metric, raw = gap.get("metric", "").strip(), gap.get("raw_value", "")
         point = row is not None and column is not None
         message = gap["reason"]
         if point:
-            value = f"「{metric}」原值 {raw}。" if raw else ""
-            message = f"原表第 {row + 1} 行第 {column + 1} 列。{value}{message}"
+            location = f"原表第 {row + 1} 行第 {column + 1} 列"
+            label = f"「{metric}」" if metric else ""
+            value = f"{label}原值 {raw}。" if raw else ""
+            message = f"{location}。{value}{message}"
         finding = {
             "kind": "table", "issue_type": "unresolved_table_evidence", "message": message, "evidence_ids": [ref],
             **({key: gap[key] for key in ("row", "column", "run_id", "role") if key in gap}),
         }
         if point and raw and (gap.get("manual") or gap.get("role") == "unclassified"):
             identity = ("table", ref, row, column)
+            if not metric:
+                finding["issue_type"] = UNRESOLVED_TABLE_METRIC
+                finding["message"] += " 请核对并填写指标名。"
             finding.update(
                 kind="conflict",
-                field={"target": "observations", "name": metric, "raw_text": raw},
+                field={"target": "observations", "name": metric or location, "raw_text": raw},
             )
             existing = facts.setdefault(identity, finding)
             if existing is not finding and message not in existing["message"]:

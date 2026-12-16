@@ -122,7 +122,7 @@ def table_inventory_entries(mappings: list[dict], sources: dict) -> list[dict]:
                     if condition in _EMPTY:
                         continue
                     heading = headers[index]
-                    if value := _read_row_condition(condition, heading.unit):
+                    if heading.name.strip() and (value := _read_row_condition(condition, heading.unit)):
                         conditions[heading.name] = value if "kind" in value else value["raw_text"]
                 competing_conditions = {
                     headers[index].name for other, result_rows in zip(proposals, rows_by_mapping, strict=True)
@@ -585,7 +585,7 @@ def _project_condition_table(mapping, text, grid, headers, run):
         value = read_reported_quantity(raw, header.unit)
         if value is None and raw not in _EMPTY and header.unit is None and not _NUMERIC_CELL.match(raw):
             value = {"raw_text": raw, "value": raw, "unit": None}
-        if not header.name or header.unit_conflict or value is None:
+        if not header.name.strip() or header.unit_conflict or value is None:
             continue
         existing = run["conditions"].get(header.name)
         if existing is not None and not _same_parameter(existing, value, header.name):
@@ -823,6 +823,12 @@ def _project_table(
             name, unit, raw = headers[column].name, headers[column].unit, row[column]
             if origins[column][1] != column or raw in _EMPTY:
                 continue
+            if not name.strip():
+                if origins[column] == (row_index, column):
+                    gaps.append(_cell_gap(
+                        ref, run_id, row_index, column, name, raw, "原表缺少可确认的条件名。", "condition",
+                    ))
+                continue
             if value := _read_row_condition(raw, unit):
                 row_conditions[name] = value
                 condition_cells[name] = origins[column]
@@ -930,7 +936,7 @@ def _project_table(
                 and not _row_matches_state(sample_names[state_id][1], cell_conditions)
             ):
                 reason = "结果列的样品状态与同行条件冲突。"
-            if not reason and (not name or quantity is None or not _unmerged_cell(grid, row_index, column)):
+            if not reason and (not name.strip() or quantity is None or not _unmerged_cell(grid, row_index, column)):
                 reason = "该结果格的数值、单位或合并位置无法唯一确认。"
             if not reason and comparison_row and (
                 baseline is None or not _relative_change_matches(rows, grid, headers, column, row_index, *baseline)
