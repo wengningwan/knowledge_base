@@ -7,7 +7,7 @@ import unicodedata
 from collections import Counter, defaultdict
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, field_pointer
-from yuxi.knowledge.paper_grounding import is_reported_unit, reported_field_quantity_matches, same_reported_unit
+from yuxi.knowledge.paper_grounding import reported_field_quantity_matches, same_reported_unit
 from yuxi.knowledge.paper_sources import reported_sample_names
 from yuxi.knowledge.structure_tables import TableGrid
 from yuxi.knowledge.table_observations import read_reported_quantity, table_columns, table_rows
@@ -33,11 +33,6 @@ def sample_axis(text: str, grid: TableGrid) -> dict | None:
     positions = defaultdict(list)
     for number, label in labels.items():
         positions[_label(label)].append(number)
-    for col in columns:
-        if len(col["header"]) == 1 and not col["unit"]:
-            match = re.fullmatch(r".+?[（(]\s*([^()（）]+?)\s*[）)]", col["header"][0])
-            if match and is_reported_unit(match[1]):
-                col["unit"] = match[1]
     return {"column": column, "labels": labels, "positions": positions, "rows": rows, "columns": columns, "grid": grid}
 
 
@@ -167,12 +162,23 @@ def check_batch_factors(shared, axes, recipes, notices):
 def missing_sample_labels(record, axes):
     """只对本文已确认的样品表按最终批次和状态核对剩余标签。"""
     known = _sample_index(record)
+    resolved = {
+        (ref, row)
+        for observation in record["observations"]
+        if observation.get("sample_state_id") and observation["observation_id"].startswith("obs:table:")
+        for member in observation.get("results", ())
+        for ref, (row, _) in member.get("field_evidence", {}).get("/value", {}).get("table_cells", {}).items()
+    }
     own = {item["evidence_id"] for item in record["evidence"] if item["provenance_scope"] == "this_work"}
     for ref, axis in axes.items():
         if ref not in own or _horizontal(axis, known):
             continue
-        missing = list(dict.fromkeys(label for label in axis["labels"].values()
-                                     if _label(label) not in known and not _summary_label(label)))
+        missing = list(dict.fromkeys(
+            label for row, label in axis["labels"].items()
+            if _label(label) not in known and not _summary_label(label)
+            and not ((ref, row) in resolved and re.fullmatch(r".+\^[a-z]", label)
+                     and _label(label[:-2]) in known)
+        ))
         if missing:
             yield {"evidence_ids": [ref], "labels": missing}
 

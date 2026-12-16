@@ -6,11 +6,18 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
+from decimal import Decimal
 from hashlib import sha256
 from itertools import chain
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, Notice
-from yuxi.knowledge.paper_grounding import audit_prose_value, source_value_spans
+from yuxi.knowledge.paper_grounding import (
+    audit_prose_value,
+    mentions_reported_subject,
+    same_reported_unit,
+    source_value_spans,
+)
+from yuxi.knowledge.paper_sources import reported_figure_ids
 from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import table_rows
 
@@ -42,6 +49,7 @@ def paper_validation_issues(
     valid_ids = {record["record_id"], *(item[key] for name, key in REGISTRIES.items() for item in record[name])}
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
     add_reported_conflicts(facts, runs, sources, reported_conflicts)
+    add_figure_sign_questions(facts, record, sources)
     missing = {item["missing_id"]: item for item in record["missing_information"]}
     issues, tasks = [], []
     for index, (identity, finding) in enumerate(chain(facts.items(), ((None, item) for item in diagnostics)), 1):
@@ -157,6 +165,46 @@ def add_reported_conflicts(facts, runs, sources, conflicts):
             })
 
 
+def add_figure_sign_questions(facts, record, sources):
+    """只对同实验图中直接标注和正文同量纲同绝对值的异号读数提出核对。"""
+    series = {item["series_set_id"]: item for item in record["series_sets"]}
+    entities = {item["entity_id"]: item for item in record["chemical_entities"]}
+    run_refs = {item["run_id"]: item["evidence_ids"] for item in record["experiment_runs"]}
+    for observation in record["observations"]:
+        run_id = observation["run_id"]
+        curve = series.get(observation.get("series_set_id"))
+        if curve and curve["run_id"] != run_id:
+            continue
+        for member in observation.get("results", [observation]):
+            value = member.get("value", {})
+            anchor = member.get("source_text")
+            if not anchor or not value.get("value") or not value.get("unit_raw"):
+                continue
+            figures = reported_figure_ids(curve["source"].get("figure") or "") if curve else set()
+            if not figures:
+                figures = reported_figure_ids(anchor["quote"])
+            if len(figures) != 1:
+                continue
+            figure = figures.pop()
+            entity = entities.get(member.get("entity_id") or observation.get("entity_id"), {})
+            names = [anchor.get("subject"), entity.get("reported_name"), entity.get("canonical_name"),
+                     entity.get("formula_ascii")]
+            refs = curve["evidence_ids"] if curve else run_refs[run_id]
+            for ref in refs:
+                source = sources[ref]
+                if source["origin"] != "figure" or not source.get("figure_analysis"):
+                    continue
+                if raw := _opposite_figure_value(source, figure, names, value):
+                    evidence = [anchor["evidence_id"], ref]
+                    pair = f'{value["raw_text"]} / {raw}'
+                    facts.setdefault(("figure_sign", observation["observation_id"], member["metric_id"], *evidence, pair), {
+                        "kind": "conflict", "issue_type": "possible_figure_sign_conflict",
+                        "run_id": run_id, "evidence_ids": evidence,
+                        "field": {"target": "reported_conflict", "name": member["metric_id"], "raw_text": pair},
+                        "message": f'正文与{source["location"]}图像识别值符号相反（{pair}），请核对对象与符号约定。',
+                    })
+
+
 def group_table_sample_questions(facts, table_gaps):
     """把由同一列样品归属决定的已核实表值合为一次确认。"""
     columns = defaultdict(dict)
@@ -181,6 +229,32 @@ def group_table_sample_questions(facts, table_gaps):
             "table_values": [cells[row]["table_value"] for row in sorted(cells)],
             "message": f"请确认「{heading}」对应的样品状态，确认后保存下列 {len(cells)} 个已核对的原表值。",
         }
+
+
+def _opposite_figure_value(source, figure, names, value):
+    """限定同图和同一标注中的对象，分图编号必须显式出现。"""
+    ids = reported_figure_ids(source["location"])
+    panel = None
+    if figure not in ids:
+        match = re.fullmatch(r"(\d+(?:[.-]\d+)*)\(?([a-z])\)?", figure)
+        if not match or match[1] not in ids:
+            return None
+        panel = f"({match[2]})"
+    for line in source["figure_analysis"].splitlines():
+        for label in re.split("[;；]", line.partition("直接标注")[2]):
+            if not label or panel and panel not in label.casefold():
+                continue
+            if not any(name and mentions_reported_subject(label, name) for name in names):
+                continue
+            spans = source_value_spans({"origin": "text", "quote": label}, measured_only=True)
+            if len(spans) != 1:
+                continue
+            raw = spans[0]["raw_text"]
+            other = re.fullmatch(r"([+−-]?\d+(?:\.\d+)?)\s*(.+)", raw)
+            if (other and same_reported_unit(other[2], value["unit_raw"])
+                    and Decimal(other[1].replace("−", "-")) == -Decimal(str(value["value"]))):
+                return raw
+    return None
 
 
 def _review_findings(record, notices, sources, audit_facts, table_gaps, review_candidates=None):
@@ -284,6 +358,7 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             refs.append(subject_ref)
         finding = audit_owners[identity].setdefault(run_id, {
             "kind": "gap", "issue_type": "unresolved_paper_fact",
+            "location": None if visual else (start, end),
             "message": f'{subject}「{item["name"]}」{value}尚未核实到对应栏目。',
             "field": field, "evidence_ids": [], **({"run_id": run_id} if run_id else {}),
         })
@@ -348,18 +423,18 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             "message": f"「{figure}」仍缺少可核实的图轴与原文对应关系。",
         }
     for item in review_candidates or ():
-        _add_review_candidate(item, facts, sources)
+        _add_review_candidate(item, facts, sources, entries)
     _link_missing_fields(record, sources, entries, facts, diagnostic)
     return facts, list(diagnostics.values())
 
 
-def _add_review_candidate(item, facts, sources):
+def _add_review_candidate(item, facts, sources, entries):
     """保留已定位原值，并按实际原文范围及字段身份归并候选。"""
     refs = list(dict.fromkeys(ref for ref in item["evidence_ids"] if ref in sources))
     if not refs or not item["name"].strip():
         return
     target, name = item["target"], item["name"]
-    raw, subject, run_id = item.get("raw_text", ""), item.get("subject", ""), item.get("run_id")
+    raw, subject, run_id = item.get("raw_text", ""), item.get("subject") or "", item.get("run_id")
     row, column = item.get("row"), item.get("column")
     primary_ref = refs[0]
     table = row is not None and column is not None
@@ -372,18 +447,31 @@ def _add_review_candidate(item, facts, sources):
         if identity in facts:
             found.append(facts[identity])
     else:
-        if raw and not any(_literal_occurrences(raw, sources[ref]["quote"], value=True) for ref in refs):
+        positions = {
+            (sources[ref]["start_char"] + left, sources[ref]["start_char"] + right) for ref in refs
+            for left, right in _literal_occurrences(raw, sources[ref]["quote"], value=True)
+        } if raw else set()
+        if raw and not positions:
             return
         if not raw and not any(_metric_key(name) in _metric_key(sources[ref]["quote"]) for ref in refs):
             return
-        identity = ("candidate", target, _metric_key(name), _metric_key(subject), _raw_key(raw), run_id, tuple(refs))
+        location = next(iter(positions)) if len(positions) == 1 else None
+        scope = (item.get("sample_state_id"), tuple(sorted(item.get("sample_state_ids", ()))),
+                 item.get("entity_id"), json.dumps(item.get("conditions", {}), sort_keys=True))
+        identity = ("candidate", target, _metric_key(name), _metric_key(subject), _raw_key(raw), run_id,
+                    location or tuple(refs), scope)
+        if location and not any(scope[:3]) and not item.get("conditions"):
+            related = [ref for ref, source in sources.items() if source["start_char"] <= location[0]
+                       and location[1] <= source["end_char"]]
+            if _published(item, run_id, related, entries, location):
+                return
         for entry in facts.values():
             field = entry["field"]
             if (field["target"] == target and _metric_key(field["name"]) == _metric_key(name)
                     and _metric_key(field.get("subject", "")) == _metric_key(subject)
                     and _raw_key(field.get("raw_text", "")) == _raw_key(raw)
-                    and (not entry.get("run_id") or not run_id or entry["run_id"] == run_id)
-                    and set(refs).intersection(entry["evidence_ids"])):
+                    and entry.get("run_id") == run_id and entry.get("scope", (None, (), None, "{}")) == scope
+                    and (location and entry.get("location") == location or set(refs).intersection(entry["evidence_ids"]))):
                 found.append(entry)
     if found:
         for entry in found:
@@ -396,7 +484,7 @@ def _add_review_candidate(item, facts, sources):
         "run_id": run_id, "record_id": item.get("record_id"), "evidence_ids": refs,
         "field": {"target": target, "name": name, **({"subject": subject} if subject else {}),
                   **({"raw_text": raw} if raw else {})},
-        **({"row": row, "column": column} if table else {}),
+        **({"row": row, "column": column} if table else {"scope": scope, "location": location}),
     }
 
 
@@ -615,7 +703,7 @@ def _published(field, run_id, refs, entries, location):
     """在同一可定位原文上检查目标栏目和实际报告值。"""
     target = field["target"]
     name = _metric_key(field["name"])
-    subject = _metric_key(field.get("subject", ""))
+    subject = _metric_key(field.get("subject") or "")
     raw = _raw_key(field.get("raw_text", ""))
     targets = (target, "observations") if target == "result_details" and raw else (target,)
     return any(

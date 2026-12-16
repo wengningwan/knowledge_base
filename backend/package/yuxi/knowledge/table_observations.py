@@ -14,7 +14,12 @@ from uuid import uuid4
 
 from yuxi.knowledge.adsorption_contract import field_pointer
 from yuxi.knowledge.adsorption_review import Measurement
-from yuxi.knowledge.paper_grounding import audit_prose_value, mentions_reported_subject, source_value_spans
+from yuxi.knowledge.paper_grounding import (
+    audit_prose_value,
+    is_reported_unit,
+    mentions_reported_subject,
+    source_value_spans,
+)
 from yuxi.knowledge.paper_observation_merge import discard_wrong_table_scopes
 from yuxi.knowledge.paper_sources import reported_sample_names
 from yuxi.knowledge.structure_tables import TableGrid, table_grid
@@ -719,6 +724,11 @@ def _project_table(
     row_labels = _row_contexts(
         per_row, rows, grid, headers, metric, sample, conditions, ignored, states, batches, sample_names,
     )
+    row_notes = {}
+    if sample is not None and state_column is None and not (column_states or unresolved_columns):
+        row_notes = _named_sample_rows(
+            rows, sample, sample_names, selected_rows, per_row, row_labels, sources, ref,
+        )
     if row_condition and row_condition["column"] == metric:
         _add_composite_row_conditions(row_labels, rows, grid, metric, row_condition["name"])
     comparison_rows = {row for row, (_, _, label, _) in row_labels.items() if _RELATIVE_CHANGE_LABEL.search(label)}
@@ -886,6 +896,13 @@ def _project_table(
             field_pointer("conditions", name): {"evidence_ids": [ref], "table_cells": {ref: list(position)}}
             for name, position in condition_cells.items()
         }
+        if row_index in row_notes:
+            note_ref, name, value = row_notes[row_index]
+            if any(_key(existing) == _key(name) for existing in row_conditions):
+                row_error = "样品脚注和同行条件重复，需核对适用范围。"
+            else:
+                row_conditions[name] = value
+                condition_evidence[field_pointer("conditions", name)] = {"evidence_ids": [note_ref]}
         for column in active:
             header = headers[column]
             state_id = column_states.get(column, sample_id)
@@ -988,6 +1005,8 @@ def _project_table(
             }
             if cell_evidence:
                 observation["field_evidence"] = cell_evidence
+                if row_index in row_notes:
+                    observation["evidence_ids"].append(row_notes[row_index][0])
             if comparison_row and baseline:
                 baseline_label = rows[baseline[1]][row_labels[baseline[1]][1]]
                 observation["condition_context"] = f"相对{baseline_label}"
@@ -1577,30 +1596,79 @@ def _add_composite_row_conditions(labels, rows, grid, column, name):
                 break
 
 
+def _named_sample_rows(rows, column, samples, selected, bindings, labels, sources, ref):
+    """用唯一原行名称核实状态，空白续行必须有模型明示的同一标签。"""
+    table = sources[ref]
+    notes = defaultdict(list)
+    for key, source in sources.items():
+        if (source["origin"] != "text" or source["page"] != table["page"]
+                or not 0 <= source["start_char"] - table["end_char"] <= 4):
+            continue
+        for line in source["quote"].splitlines():
+            if match := re.fullmatch(r"\s*\^([a-z])\s+(.+)", line):
+                notes[match[1]].append((key, match[2]))
+
+    conditions = {}
+    previous, previous_name = None, ""
+    for row, cells in enumerate(rows):
+        raw = cells[column]
+        if row not in selected or all(cell in _EMPTY for cell in cells):
+            previous = None
+            continue
+        if not raw:
+            labels.pop(row, None)
+            declared = bindings.get(row, [])
+            if previous is None or len(declared) != 1:
+                previous = None
+                continue
+            state = labels[previous][0]
+            label = _key(declared[0]["label"])
+            if (declared[0].get("sample_state_id") not in {None, state}
+                    or label not in {_key(previous_name), _key(rows[previous][column])}):
+                previous = None
+                continue
+            labels[row] = labels[previous]
+            if previous in conditions:
+                conditions[row] = conditions[previous]
+            continue
+        previous = None
+        name = raw
+        note = None
+        if marked := re.fullmatch(r"(.+?)\s*\^([a-z])", raw):
+            if len(notes[marked[2]]) != 1:
+                continue
+            key, line = notes[marked[2]][0]
+            clause = re.fullmatch(r"At (?:the )?(.+?) of (.+?)[.。]?", line, re.I)
+            if (not clause or not (value := read_reported_quantity(clause[2]))
+                    or not value["unit_raw"] or not is_reported_unit(value["unit_raw"])):
+                continue
+            name, note = marked[1], (key, clause[1], value)
+        matches = [state for state, (names, _) in samples.items() if _key(name) in names]
+        if len(matches) != 1:
+            continue
+        if row in bindings and (
+            len(bindings[row]) != 1 or bindings[row][0].get("sample_state_id") not in {None, matches[0]}
+            or _key(bindings[row][0]["label"]) not in {_key(name), _key(raw)}
+        ):
+            continue
+        labels[row] = matches[0], column, "", None
+        previous = row
+        previous_name = name
+        if note:
+            conditions[row] = note
+    return conditions
+
+
 def _row_contexts(bindings, rows, grid, headers, metric, sample, conditions, ignored, states, batches, sample_names):
     """从原行标签分离经样品目录证实的状态和剩余量名。"""
     checked, explicit_conditions = {}, defaultdict(dict)
     label_columns = [metric] if metric is not None else [sample] if sample is not None else [*conditions, *ignored]
-    previous_samples = {}
-    if sample is not None and bindings:
-        previous = None
-        for row in range(grid.header_rows, len(rows)):
-            if rows[row][sample] not in _EMPTY:
-                if grid.origins[row][sample] == (row, sample):
-                    previous = _key(rows[row][sample])
-            elif rows[row][sample] != "" or all(cell in _EMPTY for cell in rows[row]):
-                previous = None
-            elif row in bindings and previous and grid.origins[row][sample] == (row, sample):
-                previous_samples[row] = previous
     for row, declared in bindings.items():
         if len(declared) != 1 or declared[0].get("sample_state_id") not in states:
             continue
         binding = declared[0]
         target = binding["sample_state_id"]
         label = _key(binding["label"])
-        if previous_samples.get(row) == label and [key for key, (names, _) in sample_names.items() if label in names] == [target]:
-            checked[row] = target, sample, "", None
-            continue
         candidates = []
         for column in label_columns:
             span = grid.cell_span(row, column)
@@ -1931,10 +1999,17 @@ def _read_row_condition(raw, unit):
 
 
 def _heading(text):
-    """识别表头或指标名中以斜杠分隔的单位。"""
+    """识别斜线、末尾括注及紧贴指标的百分号，保留物质名和价态。"""
     if match := _HEADING.fullmatch(text):
         name, bracket, plain = match.groups()
         return name.strip(), bracket or plain
+    if match := re.fullmatch(r"(.+?)\s*[（(]\s*([^()（）]+?)\s*[）)]", text):
+        if is_reported_unit(match[2]) and not (
+            match[2] == "V" and re.fullmatch(r"[A-Z][a-z]?\(V\)", text)
+        ):
+            return match[1].strip(), match[2]
+    if match := re.fullmatch(r"(.+?)\s*([%％‰])", text):
+        return match[1].strip(), match[2]
     return text, None
 
 

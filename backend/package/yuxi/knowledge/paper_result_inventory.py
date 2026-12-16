@@ -10,7 +10,12 @@ from collections.abc import Iterable
 
 from yuxi.knowledge.adsorption_contract import Notice
 from yuxi.knowledge.adsorption_review import Measurement
-from yuxi.knowledge.paper_grounding import mentions_reported_subject, same_reported_unit, source_value_spans
+from yuxi.knowledge.paper_grounding import (
+    is_loss_temperature,
+    mentions_reported_subject,
+    same_reported_unit,
+    source_value_spans,
+)
 from yuxi.knowledge.paper_observation_merge import grounded_observation_members
 from yuxi.knowledge.paper_sources import reported_sample_names
 
@@ -27,6 +32,8 @@ def prose_inventory_entries(items: list[dict], sources: dict, *, rejected: list[
         if not span:
             if rejected is not None:
                 rejected.append(item)
+            continue
+        if is_loss_temperature(item["metric"], span["raw_text"], span["sentence"], item.get("conditions", {})):
             continue
         scope_fields = ("subject", "sample_state_id", "entity_id", "conditions")
         entry = {

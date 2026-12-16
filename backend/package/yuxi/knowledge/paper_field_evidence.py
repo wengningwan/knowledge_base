@@ -9,7 +9,7 @@ from html import unescape
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, Notice, field_pointer
 from yuxi.knowledge.adsorption_review import Measurement
-from yuxi.knowledge.paper_grounding import reported_field_quantity_matches
+from yuxi.knowledge.paper_grounding import is_reported_unit, reported_field_quantity_matches, same_reported_unit
 from yuxi.knowledge.paper_observation_merge import grounded_observation_members
 from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import read_reported_quantity
@@ -29,9 +29,9 @@ _OBSERVATION_LABELS = {
     "signed_value_from_figure": ("binding energy", "结合能"),
     "magnitude_reported_in_prose": ("binding energy", "结合能"),
     "interaction_distance_from_figure": ("interaction distance", "相互作用距离"),
-    "isotherm_shape_class_reported": ("isotherm", "等温线"),
+    "isotherm_shape_class_reported": ("isotherm", "isotherms", "等温线"),
     "hysteresis_class_reported": ("hysteresis", "滞后"), "hysteresis_size_qualifier": ("hysteresis", "滞后"),
-    "pore_structure_interpretation": ("pore", "孔"),
+    "pore_structure_interpretation": ("pore", "pores", "micropores", "mesopores", "macropores", "孔"),
     "peak_name": (), "assignment": (),
 }
 
@@ -99,6 +99,18 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                     binding["table_cells"] = {ref: list(position) for ref, position in cells.items()}
                 links[field_pointer(field)] = binding
                 links.setdefault("/metric_id", binding)
+                if anchor and field == "value" and item["value"]["kind"] == "scalar":
+                    verified = item["value"]
+                    position = item.get("position")
+                    if (position and position.get("value") == verified["value"]
+                            and position["raw_text"] == verified["raw_text"] and same_reported_unit(
+                                position.get("unit", position.get("unit_raw")), verified["unit_raw"],
+                            )):
+                        links["/position"] = binding
+                    if verified["unit_raw"] == "eV" and "binding energy" in anchor["metric"].casefold():
+                        for key, part in (("binding_energy_eV", "value"), ("uncertainty_eV", "uncertainty")):
+                            if key in item and item[key] == verified.get(part):
+                                links[field_pointer(key)] = binding
 
         for parts, value, scoped_refs in _rows(item, (), refs):
             path = field_pointer(*parts)
@@ -160,11 +172,13 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                     links[path]["table_cells"] = cells
             elif collection == "series_sets":
                 figure_refs = [
-                    ref for ref in scoped_refs if _figure_field_support(sources[ref], parts, literals)
+                    ref for ref in scoped_refs if _figure_field_support(sources[ref], parts, literals, item)
                 ]
                 if figure_refs:
                     links[path] = {"evidence_ids": figure_refs, "source_type": "figure_analysis"}
 
+        if collection == "series_sets" and item["source"]["data_availability"] == "figure_only_not_digitized":
+            _check_figure_units(item, links, sources, notices)
         if links:
             item["field_evidence"] = links
         unmatched = {name: value for name, value in item.get("result_details", {}).items()
@@ -255,7 +269,43 @@ def _field_quantity(name, value):
     return value
 
 
-def _figure_field_support(source, parts, literals):
+def _check_figure_units(series, links, sources, notices):
+    """图像曲线只补同图各分图均明示且一致的轴单位，孤立猜测留空。"""
+    figures = [ref for ref in series["evidence_ids"] if sources[ref]["origin"] == "figure"]
+    for direction, title in (("x", "横轴"), ("y", "纵轴")):
+        axis = series[direction]
+        path = field_pointer(direction, "unit")
+        reported = []
+        if len(figures) == 1 and axis.get("quantity"):
+            analysis = sources[figures[0]].get("figure_analysis", "")
+            panels = set(re.findall(r"^子图 (\d+) ", analysis, re.M))
+            for panel, text in re.findall(rf"^子图 (\d+) {title} (.+)$", analysis, re.M):
+                unit = re.search(r"[（(]([^()（）]+)[）)]\s*$", text)
+                if (unit and is_reported_unit(unit[1].strip())
+                        and _contains(text, axis["quantity"], label=True)):
+                    reported.append((panel, unit[1].strip()))
+            if {panel for panel, _ in reported} != panels:
+                reported.clear()
+        current = axis.get("unit_raw") or axis["unit"]
+        if reported and all(same_reported_unit(unit, reported[0][1]) for _, unit in reported):
+            if not current:
+                axis["unit"] = reported[0][1]
+                links[path] = {"evidence_ids": figures, "source_type": "figure_analysis"}
+                continue
+            if same_reported_unit(current, reported[0][1]):
+                key = field_pointer(direction, "unit_raw") if axis.get("unit_raw") else path
+                links.setdefault(key, {"evidence_ids": figures, "source_type": "figure_analysis"})
+            else:
+                notices.append(("figure_unit_conflict", f"{title}单位与图像识别结果不一致，请核对原图。",
+                                {"collection": "series_sets", "record": series}))
+        if current and path not in links and field_pointer(direction, "unit_raw") not in links:
+            axis["unit"] = None
+            axis.pop("unit_raw", None)
+            notices.append(("unverified_figure_unit", f"{title}单位缺少原文或图像标注，已留空。",
+                            {"collection": "series_sets", "record": series}))
+
+
+def _figure_field_support(source, parts, literals, series):
     """只复用同图解释中能识别的轴、图例和子图字段。"""
     analysis = source.get("figure_analysis")
     if source["origin"] != "figure" or not analysis:
@@ -268,6 +318,15 @@ def _figure_field_support(source, parts, literals):
     }.get(parts[0])
     if not label or parts[-1] not in {"quantity", "unit", "unit_raw", "symbol", "label"}:
         return False
+    if parts[-1] in {"unit", "unit_raw"} and parts[0] != "series_members":
+        if parts[0] in {"x", "y"} and analysis.startswith("子图 ") and (
+            series["source"]["data_availability"] == "figure_only_not_digitized"
+        ):
+            return False
+        axis = series[parts[0]]
+        if not (quantity := axis.get("quantity") or axis.get("symbol")):
+            return False
+        literals = [quantity, *literals]
     return any(re.search(label, line, re.I) and all(_contains(line, literal, label=True) for literal in literals)
                for line in analysis.splitlines())
 

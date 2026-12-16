@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter, defaultdict
 
-from yuxi.knowledge.adsorption_contract import evidence_references
-from yuxi.knowledge.paper_grounding import source_value_spans
+from yuxi.knowledge.adsorption_contract import evidence_references, field_pointer
+from yuxi.knowledge.paper_grounding import is_loss_temperature, mentions_reported_subject, source_value_spans
 from yuxi.knowledge.paper_sample_tables import sample_axis
-from yuxi.knowledge.paper_sources import compact_source
+from yuxi.knowledge.paper_sources import compact_source, reported_figure_ids
 from yuxi.knowledge.structure_tables import table_grid
+from yuxi.knowledge.table_observations import table_columns, table_rows
 
 
 def scan_paper_sources(refs, sources):
@@ -70,7 +72,9 @@ def unplanned_sources(plan, refs, sources, quantities):
                 yield ref
         elif source["origin"] != "text":
             yield ref
-        elif not source["quote"].lstrip().startswith("#") and (
+        elif not source["quote"].lstrip().startswith("#") and not re.fullmatch(
+            r"\s*\([a-zA-Z]\)\s*", source["quote"],
+        ) and (
             ref in quantities or experimental.search(source["section"])
         ):
             yield ref
@@ -107,6 +111,109 @@ def extend_plan(plan, supplement, known_ids, reserved, notices):
                 matches[0]["runs"].extend(added)
             else:
                 groups.append({"name": group["name"], "runs": added})
+
+
+def link_split_figure_sentences(runs, refs, sources):
+    """跨段化学式以斜线断开时，仅将末句分片补给唯一同图子项。"""
+    owners = defaultdict(list)
+    for run in runs:
+        scope = run["results"]["evidence_ids"]
+        for ref in scope:
+            if sources[ref]["origin"] == "figure":
+                for figure in reported_figure_ids(sources[ref]["quote"]):
+                    owners[figure].append(scope)
+    for left, right in zip(refs, refs[1:]):
+        before, after = sources[left], sources[right]
+        if (before["origin"] != "text" or after["origin"] != "text" or not before.get("attribution_refs")
+                or not 0 <= after["start_char"] - before["end_char"] <= 4
+                or not before["quote"].rstrip().endswith("/") or not re.match(r"[A-Za-z0-9]", after["quote"])):
+            continue
+        tail = before["attribution_refs"][-1]
+        figures = reported_figure_ids(sources[tail]["quote"])
+        if len(figures) != 1:
+            continue
+        targets = owners[figures.pop()]
+        if len(targets) == 1 and right in targets[0] and tail not in targets[0]:
+            targets[0].append(tail)
+
+
+def comparison_column_owners(runs, sources, batches):
+    """按原表和图注共有的计算方法、指标、配比及组分定位独立预测列。"""
+    figures = defaultdict(set)
+    tables = defaultdict(list)
+    mixture = re.compile(r"\b(equimolar|\d+:\d+)\s+([A-Za-z0-9]+/[A-Za-z0-9]+)\b", re.I)
+    for run in runs:
+        for ref in run["results"]["evidence_ids"]:
+            source = sources[ref]
+            if source["origin"] == "table":
+                tables[source["page"], source["location"]].append(ref)
+            elif source["origin"] == "figure":
+                caption = unicodedata.normalize("NFKC", source["quote"])
+                model = re.search(r"\b([A-Z]{2,})[- ]predicted\s+selectivit(?:y|ies)\b", caption)
+                ratios = mixture.findall(caption)
+                if model and len(ratios) == 1:
+                    figures[model[1], ratios[0]].add((run["run_id"], ref))
+    owners, mixture_conditions = {}, {}
+    for refs in tables.values():
+        columns = {ref: table_columns(sources[ref]["quote"]) for ref in dict.fromkeys(refs)}
+        grids = [ref for ref, items in columns.items() if items]
+        captions = [ref for ref, items in columns.items() if not items]
+        if len(grids) != 1 or len(captions) != 1:
+            continue
+        caption = unicodedata.normalize("NFKC", sources[captions[0]]["quote"])
+        ratios = mixture.findall(caption)
+        if len(ratios) != 1:
+            continue
+        grid = grids[0]
+        components = [item["id"] for item in columns[grid]
+                      if " ".join(item["header"]).casefold() in {"gas", "component", "气体", "组分"}]
+        if len(components) > 1:
+            continue
+        rows = table_rows(sources[grid]["quote"])
+        if components:
+            gases = [unicodedata.normalize("NFKC", row["cells"][components[0]]) for row in rows]
+            expected = set(ratios[0][1].split("/"))
+            if len(expected) != 2 or len(gases) % 2 or any(
+                set(gases[index:index + 2]) != expected for index in range(0, len(gases), 2)
+            ):
+                continue
+        conditions = " ".join(
+            f'{row["cells"][column["id"]]} {column["unit"] or ""}'
+            for row in rows for column in columns[grid]
+        )
+        table_description = caption + " " + unicodedata.normalize("NFKC", conditions)
+        for column in columns[grid]:
+            header = " ".join(column["header"])
+            if not re.fullmatch(r"(?:[A-Z]+[- ])?[Ss]electivity(?:\^[a-z])?", header):
+                continue
+            if model := re.fullmatch(r"([A-Z]{2,})[- ][Ss]electivity", header):
+                targets = figures[model[1], ratios[0]]
+                if len(targets) != 1:
+                    continue
+                run_id, figure = next(iter(targets))
+                description = unicodedata.normalize("NFKC", sources[figure]["quote"])
+                if not _same_comparison_scope(table_description, description, batches):
+                    continue
+                owners[grid, column["id"]] = run_id, captions[0]
+            if components:
+                mixture_conditions[grid, column["id"]] = components[0]
+    return owners, mixture_conditions
+
+
+def _same_comparison_scope(caption, description, batches):
+    """图题限定了样品时逐一核对，拒绝图表温度压力不符的迁移。"""
+    table, figure = [
+        {name for batch in batches if mentions_reported_subject(text, name := batch["reported_name"])}
+        for text in (caption, description)
+    ]
+    if figure and (not table or not table <= figure):
+        return False
+    for units in (r"°[CF]|K", r"[kM]?Pa|bar|atm"):
+        pattern = re.compile(rf"(?<!\w)([+-]?\d+(?:\.\d+)?)\s*({units})\b")
+        left, right = (set(pattern.findall(text)) for text in (caption, description))
+        if left and right and left != right:
+            return False
+    return True
 
 
 def unchecked_result_values(groups, quantities, entries, record, sources, restatements):
@@ -146,6 +253,13 @@ def unchecked_result_values(groups, quantities, entries, record, sources, restat
                 if source["quote"].count(literal) != 1:
                     continue
                 offset = source["quote"].index(literal)
+                proof = item.get("field_evidence", {}).get(field_pointer("conditions", name), {})
+                if (ref in proof.get("evidence_ids", []) or is_loss_temperature(
+                    item.get("metric_id", ""), literal, item.get("result", ""), item["conditions"],
+                )):
+                    start = source["start_char"] + offset
+                    covered.add((start, start + len(literal)))
+                    continue
                 if not name.strip() or not re.search(
                     rf"{re.escape(name.strip())}\s*(?:为|是|=|[:：]|of|was|is)?\s*$", source["quote"][:offset], re.I,
                 ):

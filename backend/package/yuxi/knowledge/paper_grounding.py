@@ -134,7 +134,7 @@ def same_reported_unit(left: str | None, right: str | None) -> bool:
 
 def is_reported_unit(label: str) -> bool:
     """只把可识别的完整量纲当作表头单位，保留化学价态等括注。"""
-    return _PROSE_UNIT.fullmatch(unicodedata.normalize("NFKC", label)) is not None
+    return _PROSE_UNIT.fullmatch(_number_text(label)) is not None
 
 
 def reported_temperature_unit(unit: str | None) -> str | None:
@@ -193,6 +193,17 @@ def reported_conditions_at_value(source, anchor, conditions) -> bool:
                    for name, value in conditions.items()):
                 return True
     return False
+
+
+def is_loss_temperature(metric, raw, sentence, conditions):
+    """判定紧跟失重描述且已列为温度条件的阈值。"""
+    label = metric.replace("_", " ")
+    return bool(
+        re.fullmatch(r"(?:weight|mass) loss|失重(?:率)?", label, re.I)
+        and re.fullmatch(r".*\d\s*(?:°[CF]|℃|℉|K)", raw)
+        and re.search(re.escape(label) + r"\s*" + re.escape(raw), sentence, re.I)
+        and any(value["raw_text"] == raw for value in conditions.values())
+    )
 
 
 def ground_paper_results(
@@ -265,6 +276,8 @@ def ground_paper_results(
     kept = []
     for observation in record["observations"]:
         run = runs[observation["run_id"]]
+        if observation["observation_type"] == "quantitative_measurement" and observation.get("source_text"):
+            observation = _restore_qualitative_loss(observation, sources)
         grouped = "results" in observation
         results = observation["results"] if grouped else [observation]
         member_refs = {ref for result in results for ref in result["evidence_ids"]}
@@ -358,12 +371,45 @@ def ground_paper_results(
 
     record["observations"] = kept
     for observation in kept:
+        run = runs[observation["run_id"]]
+        for member in observation.get("results", [observation]):
+            anchor = member.get("source_text")
+            if not anchor or "value" not in member or not anchor.get("subject"):
+                continue
+            if not re.fullmatch(r"[A-Z][a-z]?\s*\d[spdf] binding energy", anchor["metric"]):
+                continue
+            for name, value in list(run["conditions"].items()):
+                if (value == member["value"] and _name(name).endswith("bindingenergy")
+                        and _name(anchor["subject"]) in _name(name)):
+                    del run["conditions"][name]
         if series := series_by_id.get(observation.get("series_set_id")):
             refs = series["observation_ids"]
             if observation["observation_id"] not in refs:
                 refs.append(observation["observation_id"])
     _ground_curve_points(record["series_sets"], rows_by_run, sources, tables, notices)
     return measurements, notices
+
+
+def _restore_qualitative_loss(observation, sources):
+    """失重程度只用文字描述时保留原句，温度阈值只作为条件。"""
+    anchor = observation["source_text"]
+    source = sources[anchor["evidence_id"]]
+    if not re.fullmatch(r"(?:weight|mass)[_ ]loss|失重(?:率)?", anchor["metric"], re.I):
+        return observation
+    for span in source_value_spans(source):
+        if span["value_span_id"] != anchor.get("value_span_id") or not is_loss_temperature(
+            anchor["metric"], span["raw_text"], span["sentence"], observation["conditions"],
+        ):
+            continue
+        state = observation.get("sample_state_id")
+        return {
+            **{key: observation[key] for key in (
+                "observation_id", "run_id", "series_set_id", "metric_id", "conditions", "data_origin", "evidence_ids",
+            ) if key in observation},
+            "observation_type": "reported_result", "sample_state_ids": [state] if state else [],
+            "result": span["sentence"],
+        }
+    return observation
 
 
 def _fit_condition_targets(observation, curve_ids, series_by_id):
@@ -457,6 +503,15 @@ def _ground_result(result, observation, run, samples, sources, tables) -> tuple[
     return checked, ""
 
 
+@dataclass
+class _ReportedAssignment:
+    """原句核实的量名位置、共用单位和可区分状态的后置条件。"""
+
+    label: re.Match
+    shared_unit: str | None = None
+    state_factor: str = ""
+
+
 def _ground_prose(
     anchor, result, observation, run, samples, source, subjects, subject_source, *, entity_names=(), entity_labels=(),
 ) -> tuple[dict, str]:
@@ -509,9 +564,15 @@ def _ground_prose(
             if not quote.start() <= span.start < span.end <= quote.end():
                 continue
             reason = "所选数值与量名未构成同一报告关系。"
-            for label in metric_pattern.finditer(text, quote.start(), quote.end()):
-                group = _prose_value_group(text, spans, label, span, end)
-                comparison_owner = None
+            relation = _scientific_assignment(text, spans, quote, span, anchor, observation, samples, own_names)
+            labels = [relation.label] if relation else metric_pattern.finditer(text, quote.start(), quote.end())
+            for label in labels:
+                group = [span] if relation else _prose_value_group(text, spans, label, span, end)
+                comparison_owner = subject_name if relation else None
+                if relation and entity_labels and subject_name not in {
+                    _name(name, case_sensitive=True) for name in entity_labels
+                }:
+                    continue
                 if not group and subject:
                     comparison_owner = _prose_comparison_subject(text, spans, quote, label, span, subject_name)
                     if comparison_owner:
@@ -614,7 +675,9 @@ def _ground_prose(
                         continue
                     if not (
                         mentions_reported_subject(scope, name) or any(factor.search(context) for factor in factors)
-                        or process
+                        or process or relation and relation.state_factor and any(
+                            factor.fullmatch(_compact(relation.state_factor)) for factor in factors
+                        )
                     ):
                         reason = "所引分句不能区分同批次的样品状态。"
                         continue
@@ -628,6 +691,8 @@ def _ground_prose(
                     reason = "标准限值不能登记为实测值。"
                     continue
                 quantity = dict(span.quantity)
+                if relation and relation.shared_unit:
+                    quantity["unit_raw"] = relation.shared_unit
                 if len(group) > 1 and not quantity["unit_raw"] and all(
                     item.quantity["unit_raw"] is None for item in group[:-1]
                 ):
@@ -635,6 +700,17 @@ def _ground_prose(
                         reason = "引文没有覆盖顺序列表末尾的共用单位。"
                         continue
                     quantity["unit_raw"] = group[-1].quantity["unit_raw"]
+                if reported_temperature_unit(quantity["unit_raw"]) and re.fullmatch(
+                    r"(?:weight|mass)[_ ]loss|失重(?:率)?", metric, re.I,
+                ):
+                    reason = "温度只能作为失重条件，不能作为失重量。"
+                    continue
+                if position := result.get("position"):
+                    if (position.get("value") != quantity.get("value") or not same_reported_unit(
+                        position.get("unit", position.get("unit_raw")), quantity["unit_raw"],
+                    )):
+                        reason = "峰位与原文数值或共用单位不一致。"
+                        continue
                 if explicit := result.get("value"):
                     reason = "模型填报的原值、单位或限定与原文位置不一致。"
                     raw = _literal_pattern(explicit["raw_text"])
@@ -643,7 +719,8 @@ def _ground_prose(
                         or explicit["kind"] != quantity["kind"]
                         or _quantity_numbers(explicit) != _quantity_numbers(quantity)
                         or _unit_key(explicit["unit_raw"]) != _unit_key(quantity["unit_raw"])
-                        or _operator_key(explicit.get("operator", "")) != _operator_key(quantity.get("operator", ""))
+                        or (("operator" in explicit or _compact(explicit["raw_text"]) != _compact(quantity["raw_text"]))
+                            and _operator_key(explicit.get("operator", "")) != _operator_key(quantity.get("operator", "")))
                         or "uncertainty" in explicit and explicit["uncertainty"] != quantity.get("uncertainty")
                     ):
                         continue
@@ -669,6 +746,107 @@ def _ground_prose(
         if reported_subject and not _prose_label(reported_subject).search(_number_text(metric)) else metric
     )
     return {"source_text": source_text, "metric_id": name, "value": quantity}, ""
+
+
+def _scientific_assignment(text, spans, quote, span, anchor, observation, samples, own_names):
+    """识别原句中可逐项对齐的谱峰、并列量值和整体拟合上限。"""
+    subject = anchor.get("subject")
+    if not subject:
+        return None
+    metric = _number_text(anchor["metric"])
+    start, end = quote.span()
+    before, after = text[start:span.start], text[span.end:end]
+    unit = span.quantity["unit_raw"]
+    subject_pattern = _prose_label(subject)
+    if re.fullmatch(r"correlation coefficients?\s*\(?R2\)?", metric, re.I):
+        label = _prose_label(metric).search(text, start, span.start)
+        if (label and span.quantity.get("operator") == "≤" and not unit and not own_names
+                and re.fullmatch(r"\s+(?:was|were)\s+", text[label.end():span.start])
+                and re.match(r"\s*,\s*indicating that\s+" + subject_pattern.pattern, after, re.I)):
+            return _ReportedAssignment(label)
+    if level := re.fullmatch(r"([A-Z][a-z]?)\s*(\d[spdf]) binding energy", metric):
+        levels = list(re.finditer(r"\b([A-Z][a-z]?)\s*(\d[spdf])\s+XPS spectra\b", text[:span.start]))
+        label = re.compile(r"\b(?:peaks?|components)\b", re.I).search(text, start, span.start)
+        if (label and levels and levels[-1].groups() == level.groups() and unit == "eV"
+                and len(_SENTENCE_BREAK.findall(text[levels[-1].end():span.start])) <= 1 and re.match(
+                    r"\s*(?:(?:is assigned to|belongs to|indicates the presence of)\s+" + subject_pattern.pattern
+                    + r"(?=\s*[,.(;]|$)|\(\s*" + subject_pattern.pattern + r"\s*\))", after,
+                )):
+            return _ReportedAssignment(label)
+    values = [item for item in spans if start <= item.start and item.end <= end]
+    if re.fullmatch(r"(?:Raman (?:shift )?)?peak position", metric, re.I):
+        label = re.compile(r"\btwo (?:distinct )?peaks at\s*", re.I).search(text, start, span.start)
+        peaks = [item for item in values if label and item.start >= label.end()]
+        if not label or len(peaks) < 2:
+            return None
+        left, right = peaks[:2]
+        targets = re.findall(r"\b[\w′']+-band\b", text[right.end:end])
+        if (label.end() == left.start and span in (left, right) and len(set(targets)) == len(targets) == 2
+                and targets[peaks.index(span)] == subject and _PROSE_CONJUNCTION.fullmatch(text[left.end:right.start])
+                and re.match(r",?\s*which were (?:mainly )?attributed to\b", text[right.end:end])
+                and _RESPECTIVE.search(text[right.end:end]) and same_reported_unit(right.quantity["unit_raw"], "cm⁻¹")
+                and (not unit or same_reported_unit(unit, "cm⁻¹"))):
+            return _ReportedAssignment(label, right.quantity["unit_raw"])
+    if re.fullmatch(r"isosteric heats? of adsorption", metric, re.I):
+        label = re.compile(
+            r"\bisosteric heats? of ([\w-]+) and ([\w-]+) adsorption on ([\w-]+) (?:were|are) in the range(?: of)?\s+",
+            re.I,
+        ).search(text, start, span.start)
+        ranges = [item for item in values if item.quantity["kind"] == "range"]
+        if (label and len(ranges) == 2 and span in ranges and label.end() == ranges[0].start
+                and label[1] != label[2] and label[1 + ranges.index(span)] == subject and label[3] in own_names
+                and unit and same_reported_unit(unit, ranges[1 - ranges.index(span)].quantity["unit_raw"])
+                and _PROSE_CONJUNCTION.fullmatch(text[ranges[0].end:ranges[1].start])
+                and re.match(r"\s*,?\s*(?:separately|respectively)\b", text[ranges[-1].end:end])):
+            return _ReportedAssignment(label)
+    if "correspondingly" in before and subject_pattern.search(before):
+        return _paired_series(text, values, start, end, span, metric, observation, samples)
+    return None
+
+
+def _paired_series(text, values, start, end, span, metric, observation, samples):
+    """同时核对前置共用比例、后置温度序列和批次登记的同名条件。"""
+    parts = re.fullmatch(r"(.+? ratio)(?:\s*\(([\w/]+)\))?", metric, re.I)
+    if not parts:
+        return None
+    symbol = rf"\s+\(?{re.escape(parts[2])}\)?" if parts[2] else ""
+    label = re.compile(rf"\b{re.escape(parts[1])}s?{symbol} were correspondingly\s+").search(text, start, span.start)
+    separator = re.compile(r"\s+when ([\w ]+) temperatures were\s+").search(text, span.end, end)
+    if not label or not separator or not (sample := samples.get(observation.get("sample_state_id"))):
+        return None
+    group = [item for item in values if label.end() <= item.start < separator.start()]
+    temperatures = [item for item in values if item.start >= separator.end()]
+    if (len(group) != len(temperatures) or span not in group or len(group) < 2 or group[0].start != label.end()
+            or group[-1].end != separator.start() or temperatures[0].start != separator.end()
+            or not re.match(r"\s*,?\s*(?:separately|respectively)\b", text[temperatures[-1].end:end])
+            or any(item.quantity["unit_raw"] for item in group)
+            or any(not _PROSE_CONJUNCTION.fullmatch(text[left.end:right.start])
+                   for items in (group, temperatures) for left, right in zip(items, items[1:]))):
+        return None
+    name = separator[1] + " temperature"
+    factors = sample[1]["factor_assignments"]
+    shared = re.findall(r"([\w/-]+)\s*=\s*([+-]?\d+(?:\.\d+)?)\b", text[start:label.start()])
+    if len(shared) != len(observation["conditions"]) - 1:
+        return None
+    temperature = None
+    for key, value in observation["conditions"].items():
+        if key not in factors or value.get("value") is None or factors[key].get("value") != value["value"]:
+            return None
+        if not same_reported_unit(factors[key].get("unit", factors[key].get("unit_raw")),
+                                  value.get("unit", value.get("unit_raw"))):
+            return None
+        if _name(key.replace("_", " ")) == _name(name):
+            if not _scalar_condition_matches(key, value, temperatures, group.index(span)):
+                return None
+            temperature = factors[key]["raw_text"]
+            continue
+        variable = re.sub(r"(?:[_ ](?:weight|mass))?[_ ]ratio$", "", key, flags=re.I)
+        pairs = [(label, raw) for label, raw in shared if _name(label.replace("/", "_")) == _name(variable)
+                 and raw == value["raw_text"] and Decimal(raw) == Decimal(str(value["value"]))]
+        if len(pairs) != 1:
+            return None
+        shared.remove(pairs[0])
+    return _ReportedAssignment(label, state_factor=temperature) if temperature and not shared else None
 
 
 def _contradicts_local_condition(text, spans, start, end, observation, run):

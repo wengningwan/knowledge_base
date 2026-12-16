@@ -261,6 +261,8 @@ OCR 正文校对使用 `[pdf_review]` 日志，模型识别及其复核使用 `[
 
 PDF 解析批次包括初次识别、整页复核、跨页复核、成稿终审和插图。整页复核 `review-page-N` 的 `targets` 是这页随请求发给模型的原文疑点。成稿终审 `review-final-N` 的 `draft` 是这次使用的成稿上下文，`targets` 列出剩余文字候选。
 
-实验 JSON 结构化的 `stage` 为 `paper_structure`。`inventory` 登记实验，`scope-*` 按需补读原文，`shared` 提取题录、材料、样品及制备。`count-*` 清点结果，`methods-*` 和 `results-*` 分读做法与结果，短实验可能改用 `joint-*` 合读。`audit-*` 复核具体缺口，可在请求的 `catalog` 下查看 `result_gaps`、`table_coverage` 和 `unclassified_values`。对照时使用同一个 `task_id` 的采集记录、下载 JSON 和最终人工待办。
+实验 JSON 结构化的 `stage` 为 `paper_structure`。`inventory` 登记实验，`scope-*` 按需补读原文，`shared` 提取题录、材料、样品及制备。需要读取内嵌图且模型支持图片时，`figure-*` 发送图注和对应图片。可从请求的图片数量、回复中的轴名和单位，核对程序是否真正读取了原图。复用已有图像分析或命中缓存时没有新请求。
+
+`count-*` 清点结果，`methods-*` 和 `results-*` 分读做法与结果，短实验可能改用 `joint-*` 合读。`audit-*` 复核具体缺口，可在请求的 `catalog` 下查看 `result_gaps`、`table_coverage` 和 `unclassified_values`。对照时使用同一个 `task_id` 的采集记录、下载 JSON 和最终人工待办。
 
 采集在模型调用结束后落盘。等待写入超时后文件仍可能稍后出现，强制结束容器也可能没有采集文件。复制前核对 `request.json`、`response.json` 和清单中的图片是否齐全。采集包含文档原文及随请求发送的图片，放在 worker 的私有运行目录中，容器替换前先复制。[采集决定](../develop-guides/decisions/implemented/2026-11-19-pdf-model-exchange-capture.md)
