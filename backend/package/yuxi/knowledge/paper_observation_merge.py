@@ -9,7 +9,7 @@ from collections import defaultdict
 
 from yuxi.knowledge.adsorption_contract import output_schema
 from yuxi.knowledge.adsorption_review import Measurement
-from yuxi.knowledge.paper_grounding import source_value_spans
+from yuxi.knowledge.paper_grounding import same_reported_unit, source_value_spans
 from yuxi.knowledge.structure_tables import CellPosition
 
 _ESTIMATE = re.compile(r"推算|估算|估计|可求出|\bestimat(?:e|ed|ion)\b|\bderived\b", re.I)
@@ -59,7 +59,7 @@ def discard_wrong_table_scopes(
                     item.get("sample_state_id") != sample_id
                     or (member.get("entity_id") or item.get("entity_id")) != entity_id
                     or _parameter_name(member["metric_id"]) != _parameter_name(metric)
-                    or _conditions_key(item["conditions"]) != _conditions_key(conditions)
+                    or reported_conditions_key(item["conditions"]) != reported_conditions_key(conditions)
                     or _parameter_key(member["value"]) != _parameter_key(primary["value"])
                 ):
                     continue
@@ -147,7 +147,7 @@ def deduplicate_paper_observations(
             seen[signature] = observation_id
             observations[observation_id] = item
 
-    table_aliases = _merge_table_restatements(observations, measurements, sources, record["series_sets"], table_restatements)
+    table_aliases = _merge_table_restatements(observations, measurements, sources, record, table_restatements)
     prose_aliases = _merge_anchored_prose(observations, measurements, sources)
     estimate_aliases = _merge_prose_estimates(record, observations, measurements, sources)
     record["observations"] = list(observations.values())
@@ -189,7 +189,7 @@ def compatible_reported_scope(left, right):
     """同一原文值的补充条件可并存，冲突的样品或条件仍需分别核对。"""
     if all(item.get("sample_state_id") for item in (left, right)) and left["sample_state_id"] != right["sample_state_id"]:
         return False
-    a, b = (_conditions_key(item["conditions"]) for item in (left, right))
+    a, b = (reported_conditions_key(item["conditions"]) for item in (left, right))
     return all(a[key] == b[key] for key in a.keys() & b.keys())
 
 
@@ -205,11 +205,12 @@ def _redirect_observation_refs(record, aliases):
         ))
 
 
-def _merge_table_restatements(observations, measurements, sources, series_sets, restatements):
+def _merge_table_restatements(observations, measurements, sources, record, restatements):
     """合并正文明确引用同表、同一实验条件和同一数据格的重复结果。"""
     table_label = re.compile(r"(?:表|\btable)\s*([a-z]?\d+[a-z]?)(?!\w)", re.I | re.ASCII)
+    runs = {run["run_id"]: run for run in record["experiment_runs"]}
     axis_names = {series["series_set_id"]: _parameter_name(series["y"]["quantity"] or "").casefold()
-                  for series in series_sets if series["source"]["data_availability"] == "reported_points"}
+                  for series in record["series_sets"] if series["source"]["data_availability"] == "reported_points"}
     grounded, tables = {}, defaultdict(list)
     for key, observation in observations.items():
         members = grounded[key] = grounded_observation_members(observation, measurements[key])
@@ -242,16 +243,29 @@ def _merge_table_restatements(observations, measurements, sources, series_sets, 
             metric = _parameter_name(anchor["metric"]).casefold()
             subject = _parameter_name(anchor.get("subject") or "").casefold()
             names = {metric, subject + metric}
-            conditions = _conditions_key(observation["conditions"])
+            if metric == "相对分离时间":
+                names.add("relativeseparationtime")
+            conditions = reported_conditions_key(observation["conditions"])
             value = _parameter_key(member["value"])
             matches = []
             for destination, other, checks in tables[observation["run_id"], next(iter(labels))]:
                 table_row = observations[destination]
                 actual = _parameter_name(other["metric_id"]).casefold()
                 axis = axis_names.get(table_row.get("series_set_id"))
+                if (member.get("entity_id") or observation.get("entity_id")) != (
+                    other.get("entity_id") or table_row.get("entity_id")
+                ):
+                    continue
+                if observation.get("sample_state_id") != table_row.get("sample_state_id"):
+                    continue
+                table_value = _parameter_key(other["value"])
+                if same_reported_unit(table_value.get("unit"), value.get("unit")) and value.get("unit"):
+                    table_value["unit"] = value["unit"]
+                scope = {**runs[observation["run_id"]]["conditions"], **table_row["conditions"]}
+                actual_conditions = reported_conditions_key(scope)
                 if (
-                    value == _parameter_key(other["value"]) and (actual in names or axis in names)
-                    and conditions.keys() <= _conditions_key(table_row["conditions"]).keys()
+                    value == table_value and (actual in names or axis in names)
+                    and all(actual_conditions.get(k) == v for k, v in conditions.items())
                     and compatible_reported_scope(observation, table_row)
                 ):
                     matches.append((destination, other, checks))
@@ -276,7 +290,7 @@ def _merge_anchored_prose(observations, measurements, sources):
     grounded, locations = {}, {}
     for ref, observation in observations.items():
         members = grounded[ref] = grounded_observation_members(observation, measurements[ref])
-        conditions = _conditions_key(observation["conditions"])
+        conditions = reported_conditions_key(observation["conditions"])
         scope = [observation.get(name) for name in (
             "run_id", "sample_state_id", "ordered_species_pair", "composition_basis", "series_set_id",
             "temperature", "pressure", "loading", "selectivity", "loading_domain",
@@ -312,7 +326,7 @@ def _merge_anchored_prose(observations, measurements, sources):
                 statement = (ref_id, sentences[0], sentences[0].index(quote) + within_quote)
             origin = observation.get("data_origin", "")
             key = json.dumps((
-                scope[1:] if shared_statement else scope, {} if shared_statement else conditions,
+                scope, {} if shared_statement else conditions,
                 member.get("entity_id") or observation.get("entity_id"),
                 member.get("sign_convention"), _compact(observation.get("condition_context", "")),
                 tuple(bool(pattern.search(origin)) for pattern in (_ESTIMATE, _MEASURED, _FIT, _CITED)),
@@ -517,7 +531,7 @@ def _estimate_subject(subject: str) -> str:
 def _condition_conflicts(observations: list[dict]) -> bool:
     """保留同名条件的不同取值。"""
     seen = {}
-    scopes = [_conditions_key(observation["conditions"]).keys() for observation in observations]
+    scopes = [reported_conditions_key(observation["conditions"]).keys() for observation in observations]
     if any(not (left <= right or right <= left) for left in scopes for right in scopes):
         return True
     for observation in observations:
@@ -535,14 +549,14 @@ def _condition_conflicts(observations: list[dict]) -> bool:
     return False
 
 
-def _conditions_key(conditions: dict) -> dict:
+def reported_conditions_key(conditions: dict) -> dict:
     """比较条件真实取值及限定，忽略原值的排版与引用方式。"""
     return {_parameter_name(name).casefold(): _parameter_key(condition) for name, condition in conditions.items()}
 
 
 def _parameter_key(parameter: dict) -> dict:
     """保存数量的值、单位和语义限定以比较原文归属。"""
-    fields = ("value", "minimum", "maximum", "uncertainty", "operator", "basis", "range_semantics")
+    fields = ("value", "minimum", "maximum", "uncertainty", "operator", "basis", "range_semantics", "pressure_type")
     values = {name: parameter[name] for name in fields if name in parameter}
     if "value" not in values and "minimum" not in values:
         values["value"] = _compact(parameter["raw_text"])

@@ -16,18 +16,33 @@ from yuxi.knowledge.table_observations import table_columns, table_rows
 
 def scan_paper_sources(refs, sources):
     """在模型分组前登记原文量值位置、表格网格和所有可识别的样品列。"""
-    quantities, axes = {}, {}
+    quantities, axes, index = {}, {}, {}
     origins = Counter()
     grids = defaultdict(list)
-    rows = cells = 0
+    rows = cells = measured = 0
     unreadable = []
-    for ref in refs:
+    primary = set(refs)
+    fragments = {key for ref in refs for key in sources[ref].get("attribution_refs", ())}
+    for ref in [*refs, *sorted(fragments - primary)]:
         source = sources[ref]
         origin, text = source["origin"], source["quote"]
-        origins[origin] += 1
+        if ref in primary:
+            origins[origin] += 1
+        page = index[ref] = {
+            "origin": origin, "start": source["start_char"], "end": source["end_char"],
+            "location": source["location"], "page": source["page"],
+        }
         if origin == "text":
-            if values := source_value_spans(source, measured_only=True):
+            spans = source_value_spans(source, include_units=True)
+            page["spans"] = {s["value_span_id"]: [s["start"], s["end"]] for s in spans}
+            if ref in primary:
+                measured += sum(bool(s["unit"]) for s in spans)
+            else:
+                page["fragment"] = True
+            values = [s for s in spans if s["unit"] or _result_number(s, text)]
+            if values:
                 quantities[ref] = values
+                page["candidates"] = [s["value_span_id"] for s in values]
         elif origin == "table":
             grid = table_grid(text, 0, len(text))
             if grid is None:
@@ -36,18 +51,156 @@ def scan_paper_sources(refs, sources):
                 unreadable.append(ref)
                 continue
             grids[compact_source(source["location"])].append(ref)
+            page["header_rows"] = grid.header_rows
+            page["cells"] = [
+                [row, col, *grid.rows[row][col]] for row in range(grid.header_rows, len(grid.rows))
+                for col, pos in enumerate(grid.origins[row]) if (row, col) == pos
+            ]
             rows += len(grid.rows) - grid.header_rows
-            cells += sum((row, col) == pos for row in range(grid.header_rows, len(grid.rows))
-                         for col, pos in enumerate(grid.origins[row]))
+            cells += len(page["cells"])
             if axis := sample_axis(text, grid):
                 axes[ref] = axis
     report = {
         "sources": dict(origins), "table_grids": sum(map(len, grids.values())),
         "table_rows": rows, "table_cells": cells,
-        "unreadable_tables": unreadable, "measured_spans": sum(map(len, quantities.values())),
+        "unreadable_tables": unreadable, "measured_spans": measured,
+        "unitless_candidates": sum(len(quantities.get(ref, ())) for ref in refs) - measured,
         "sample_labels": sum(len(axis["labels"]) for axis in axes.values()),
     }
-    return quantities, axes, grids, report
+    return quantities, axes, grids, report, index
+
+
+def reconcile_source_positions(index, groups, facts, comparisons, report, table_gaps, record, sources, mappings):
+    """记录来源用途及未决位置，同一格或同一句可支持多项结果。"""
+    for group in groups:
+        for run in group["runs"]:
+            for role in ("methods", "results"):
+                for ref in run[role]["evidence_ids"]:
+                    if ref in index:
+                        index[ref].setdefault(role, []).append(run["run_id"])
+    for ref, reason in report["excluded_sources"].items():
+        index[ref]["excluded"] = reason
+    for ref in report["unresolved_sources"]:
+        index[ref]["unresolved"] = True
+    for ref, keys in report["unclassified_values"].items():
+        index[ref]["pending_spans"] = keys
+    for item in report["excluded_values"]:
+        index[item["evidence_id"]].setdefault("excluded_spans", {})[item["value_span_id"]] = item["reason"]
+    for gap in table_gaps:
+        if "row" in gap and gap["evidence_id"] in index:
+            index[gap["evidence_id"]].setdefault("pending_cells", []).append(
+                [gap["row"], gap["column"], gap["reason"]],
+            )
+    locations = set()
+    for number, fact in enumerate(facts):
+        for anchor in fact["anchors"]:
+            ref = anchor["evidence_id"]
+            if ref not in index:
+                continue
+            source = index[ref]
+            if "row" in anchor:
+                locations.add((ref, anchor["row"], anchor["column"]))
+            elif offsets := source.get("spans", {}).get(anchor["value_span_id"]):
+                locations.add(("", *(source["start"] + offset for offset in offsets)))
+            source.setdefault("facts", []).append(number)
+    for number, entry in enumerate(comparisons):
+        if entry["evidence_id"] in index:
+            index[entry["evidence_id"]].setdefault("inventory", []).append(number)
+    report["published_positions"] = len(locations)
+    report["unanchored_numeric_results"] = sum(not fact["anchors"] for fact in facts)
+    roles = _field_positions(record, sources)
+    for mapping in mappings:
+        ref = mapping["evidence_ids"][0]
+        for row, column, *_ in index.get(ref, {}).get("cells", ()):
+            if column == mapping.get("sample_column"):
+                roles.setdefault((ref, row, column), "sample_label")
+            elif column == mapping.get("metric_column"):
+                roles.setdefault((ref, row, column), "metric_label")
+            elif column in mapping["condition_columns"] and column not in mapping["result_columns"]:
+                roles.setdefault((ref, row, column), "condition_column")
+    pending = set()
+    for ref, page in index.items():
+        for key in page.get("pending_spans", ()):
+            if offsets := page.get("spans", {}).get(key):
+                pending.add(("", *(page["start"] + n for n in offsets)))
+        for row, col, _ in page.get("pending_cells", ()):
+            pending.add((ref, row, col))
+    for item in comparisons:
+        if item["status"] == "accepted":
+            continue
+        ref = item["evidence_id"]
+        if "row" in item:
+            pending.add((ref, item["row"], item["column"]))
+        elif offsets := index.get(ref, {}).get("spans", {}).get(item["value_span_id"]):
+            pending.add(("", *(index[ref]["start"] + n for n in offsets)))
+    counts = Counter()
+    for ref, page in index.items():
+        if page.get("fragment"):
+            continue
+        candidates = set(page.get("candidates", ()))
+        positions = [(key, ("", page["start"] + left, page["start"] + right),
+                      "unassigned" if key in candidates else "other_number")
+                     for key, (left, right) in page.get("spans", {}).items()]
+        for row, col, left, right in page.get("cells", ()):
+            raw = sources[ref]["quote"][left:right].strip()
+            status = "unassigned" if re.match(r"^[<>≤≥≈+−~.-]?\s*\d", raw) else "other_cell"
+            positions.append((f"{row},{col}", (ref, row, col), status))
+        for key, position, default in positions:
+            status = roles.get(position, default)
+            if page.get("excluded") or key in page.get("excluded_spans", {}):
+                status = "excluded"
+            if position in locations:
+                status = "published"
+            if position in pending:
+                status = "partial" if position in locations else "pending"
+            page.setdefault("status", {})[key] = status
+            counts[status] += 1
+    report["position_status"] = dict(counts)
+
+
+def _field_positions(record, sources):
+    """仅由字段的已核对单元格或唯一字面值确定非结果用途，禁止用整个段落代替。"""
+    positions = {}
+    for collection, role in (("sample_batches", "preparation"), ("sample_states", "sample"),
+                             ("synthesis_routes", "preparation"), ("experiment_runs", "condition"),
+                             ("observations", "condition"), ("series_sets", "series")):
+        for parent in record[collection]:
+            for item in (parent, *parent.get("operations", ())):
+                for path, proof in item.get("field_evidence", {}).items():
+                    if collection == "observations" and not path.startswith("/conditions/"):
+                        continue
+                    for ref, cell in proof.get("table_cells", {}).items():
+                        positions[ref, *cell] = role
+                    value = item
+                    for token in path[1:].split("/"):
+                        token = token.replace("~1", "/").replace("~0", "~")
+                        if isinstance(value, dict):
+                            value = value.get(token)
+                        elif isinstance(value, list) and token.isdecimal() and int(token) < len(value):
+                            value = value[int(token)]
+                        else:
+                            value = None
+                            break
+                    if not isinstance(value, dict) or not isinstance(literal := value.get("raw_text"), str) or not literal:
+                        continue
+                    for ref in proof["evidence_ids"]:
+                        source = sources[ref]
+                        if source["origin"] != "text" or source["quote"].count(literal) != 1:
+                            continue
+                        start = source["start_char"] + source["quote"].index(literal)
+                        positions["", start, start + len(literal)] = role
+    return positions
+
+
+def _result_number(span, text):
+    """独立登记带结果谓词、比较限定或等号的无量纲原值，跳过图号和引用号。"""
+    prefix = text[max(0, span["start"] - 64):span["start"]]
+    if re.search(r"(?:图|表|\b(?:fig(?:ure)?|table)\.?|\[)\s*$", prefix, re.I):
+        return False
+    return bool(re.search(
+        r"(?:[=＝]|为|达到|达到了|降至|升至|分别|系数|选择性|倍数|比值|\b(?:was|were|reached|of|is|are))"
+        r"\s*[:：]?\s*$", prefix, re.I,
+    ) or re.match(r"[<>≤≥≈]|小于|大于|低于|高于", span["raw_text"]))
 
 
 def unplanned_sources(plan, refs, sources, quantities):
@@ -97,6 +250,7 @@ def extend_plan(plan, supplement, known_ids, reserved, notices):
                 if identity != (compact_source(owner), compact_source(current["name"])):
                     notices.append(("ambiguous_experiment_scope", "补读的实验名称与原编号不符，未合并。", {"record": run}))
                     continue
+                current["design"].extend(term for term in run["design"] if term not in current["design"])
                 for side in ("methods", "results"):
                     refs = current[side]["evidence_ids"]
                     refs.extend(ref for ref in run[side]["evidence_ids"] if ref not in refs)
@@ -217,8 +371,9 @@ def _same_comparison_scope(caption, description, batches):
 
 
 def unchecked_result_values(groups, quantities, entries, record, sources, restatements):
-    """按正文绝对位置找出清单和正式结果都没解释的带单位原值，只作补读线索。"""
+    """按绝对位置找出尚未解释的量值及无量纲结果候选。"""
     targets = {ref for group in groups for run in group["runs"] for ref in run["results"]["evidence_ids"]}
+    targets.difference_update({fragment for ref in targets for fragment in sources[ref].get("attribution_refs", ())})
     candidates = {ref: quantities[ref] for ref in quantities if ref in targets}
     if not candidates:
         return {}
@@ -266,6 +421,7 @@ def unchecked_result_values(groups, quantities, entries, record, sources, restat
                     continue
                 start = source["start_char"] + offset
                 covered.add((start, start + len(literal)))
+    covered.update((left, right) for ref, left, right in _field_positions(record, sources) if not ref)
     pending = {}
     for ref, spans in candidates.items():
         start = sources[ref]["start_char"]

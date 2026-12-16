@@ -122,7 +122,7 @@ def reported_figure_ids(text: str) -> set[str]:
 def reported_sample_names(state: dict) -> set[str]:
     """取登记名称和可在正文中独立识别样品的名称括注。"""
     reported = unicodedata.normalize("NFKC", state["reported_name"])
-    names = {label for label in (state["reported_name"], state.get("state")) if label}
+    names = {label for label in (state["reported_name"], state.get("state"), *state.get("source_aliases", ())) if label}
     base = re.sub(r"\([^()]+\)", "", reported).strip()
     if base != reported and base:
         names.add(base)

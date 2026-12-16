@@ -14,7 +14,10 @@ from yuxi.knowledge.paper_observation_merge import grounded_observation_members
 from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import read_reported_quantity
 
-_INTERNAL = {"evidence_ids", "field_evidence", "field_sources", "source_cell", "source_text", "fit_result", "data_points"}
+_INTERNAL = {
+    "evidence_ids", "field_evidence", "field_sources", "source_cell", "source_text", "source_aliases",
+    "fit_result", "data_points",
+}
 _QUANTITY_KEYS = {"raw_text", "kind", "value", "unit_raw", "unit", "minimum", "maximum", "operator", "normalized_value",
                   "unit_canonical"}
 _CONTEXT_FIELDS = {"conditions", "factor_assignments", "result_details", "parameter_definitions",
@@ -181,6 +184,25 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
             _check_figure_units(item, links, sources, notices)
         if links:
             item["field_evidence"] = links
+        if collection in {"sample_batches", "experiment_runs"}:
+            fields = ("factor_assignments",) if collection == "sample_batches" else (
+                "conditions", "calculation_settings", "model_parameters", "fit_quality_summary",
+            )
+            for field in fields:
+                for name, value in (item.get(field) or {}).items():
+                    if not isinstance(value, dict) or field_pointer(field, name) in links:
+                        continue
+                    number = value.get("value")
+                    if not isinstance(number, (float, int)):
+                        continue
+                    literal = value.get("raw_text", str(number))
+                    if any(_contains(sources[ref]["quote"], literal) or _contains(sources[ref]["quote"], str(number))
+                           for ref in refs):
+                        continue
+                    notices.append((
+                        "unverified_shared_quantity", f"请核对「{name}」的取值 {literal}，登记的出处未定位到该数值。",
+                        {"collection": collection, "record": item},
+                    ))
         unmatched = {name: value for name, value in item.get("result_details", {}).items()
                      if field_pointer("result_details", name) not in links}
         if collection == "observations":

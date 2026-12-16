@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 import uuid
 
 from yuxi.knowledge.adsorption_contract import (
     READABLE_STRUCTURE_VERSIONS,
+    REGISTRIES,
     UNRESOLVED_TABLE_METRIC,
     output_schema,
     validate_references,
@@ -109,7 +112,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                     key: value for key, value in coverage.items()
                     if key not in {
                         "manual_review", "review_candidates", "canonical", "correction_tasks", "numeric_issue_candidates",
-                        "experiment_inventory", "parameter_edits",
+                        "experiment_inventory", "parameter_edits", "stage_results", "fact_index",
                     }
                 },
                 "message": revision.error_message or "", "cards": [], "evidence": [],
@@ -419,6 +422,34 @@ def _parameter_export(paper, edits):
     return canonical
 
 
+def _check_initial_export(paper):
+    """按首次下载路径核对记录身份、结果归属和成员数量。"""
+    exported = _parameter_export(paper, {})
+    for name, key in REGISTRIES.items():
+        if [row[key] for row in exported[name]] != [row[key] for row in paper[name]]:
+            raise ValueError(f"下载转换改变了 {name} 记录或顺序")
+    for original, row in zip(paper["observations"], exported["observations"], strict=True):
+        if row is original:
+            continue
+        if any(row.get(key) != original.get(key) for key in (
+            "run_id", "sample_state_id", "sample_state_ids", "entity_id", "conditions", "evidence_ids",
+        )) or len(row["results"]) < len(original["results"]):
+            raise ValueError("下载转换改变了结果归属或遗漏结果成员")
+    # 浏览器保存时将 1.0、-0.0 分别写成 1、0。与独立验收脚本按同一数值语义计算指纹。
+    normalized = json.loads(json.dumps(exported, ensure_ascii=False), parse_float=_download_number)
+    formatted = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return {
+        "sha256": hashlib.sha256(formatted.encode("utf-8")).hexdigest(),
+        "counts": {name: len(exported[name]) for name in REGISTRIES},
+    }
+
+
+def _download_number(raw):
+    """消除浏览器下载对整数值浮点的格式差异。"""
+    value = float(raw)
+    return int(value) if value.is_integer() else value
+
+
 async def retry_experiment_cards(kb_id, file_id, *, uid, revision_id, expected_source_sha256):
     """只对当前失败或取消版本重试，拒绝并发页面覆盖新任务。"""
     repo = KnowledgeStructureRepository()
@@ -531,10 +562,15 @@ async def run_knowledge_structure(context):
                 ):
                     chunks.append({"chunk_index": chunk.chunk_index, "source_spans": source.get("source_spans")})
         await control.check_cancelled()
+        if context.payload.get("reuse_batches"):
+            control.stage_results = (revision.coverage or {}).get("stage_results", {})
         result = await extract_paper_record(
             markdown, file_id=revision.file_id, source_hash=revision.source_sha256, model_spec=revision.model_spec,
             parse_assets=parse_assets, chunks=chunks, reuse_batches=context.payload.get("reuse_batches", False),
             control=control,
+        )
+        result["coverage"]["source_check"]["initial_export"] = await asyncio.to_thread(
+            _check_initial_export, result["canonical"],
         )
         await control.check_cancelled()
         # 使用现有文件操作锁与 Task lease 事务，排除正文发布与迟到写入。
@@ -612,6 +648,7 @@ class StructureTaskControl:
         self.kb_id = context.payload["kb_id"]
         self.file_id = context.payload["file_id"]
         self.executors: list = []
+        self.stage_results: dict = {}
 
     def register_executor(self, executor) -> None:
         """由模型执行器在创建时调用，成功、失败与取消路径都据此取得用量快照。"""
@@ -634,15 +671,16 @@ class StructureTaskControl:
         await self.context.set_progress(progress, message)
         logger.info("[knowledge_structure] task_id={} progress={}% {}", self.task_id, progress, message)
 
-    async def publish_inventory(self, inventory):
-        """发布仍由当前任务拥有的实验清单及分组进度。"""
+    async def publish_inventory(self, inventory=None, *, checkpoint=None):
+        """以同一任务、文件和权限边界提交阶段成果。"""
         async with KnowledgeFileRepository().lock_file_operation(self.kb_id, self.file_id, self):
             async def save(session, task):
                 """在写入清单前核对 lease 行上的取消标记。"""
                 if task.cancel_requested:
                     raise asyncio.CancelledError("实验抽取已取消")
-                await KnowledgeStructureRepository().save_experiment_inventory(
+                await KnowledgeStructureRepository().save_extraction_progress(
                     session, task_id=self.task_id, uid=self.context.payload["operator_id"], inventory=inventory,
+                    checkpoint=checkpoint,
                 )
 
             await self.context.run_owned_transaction(save)
@@ -668,10 +706,17 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
         session, name=f"实验卡片：{file.filename}", task_type=TASK_TYPE,
         payload={"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": reuse_batches},
     )
-    await repo.create_revision(
+    revision = await repo.create_revision(
         session, task_id=task.id, file=file, model_spec=model_spec,
         source_sha256=source_hash, operator_id=operator_id,
     )
+    if (
+        reuse_batches and previous is not None and previous.status in {"failed", "cancelled"}
+        and previous.source_sha256 == source_hash and previous.model_spec == model_spec
+        and previous.markdown_file == file.markdown_file and previous.parse_assets_file == file.parse_assets_file
+        and previous.prompt_version == revision.prompt_version
+    ):
+        revision.coverage = {"stage_results": (previous.coverage or {}).get("stage_results", {})}
     return task
 
 

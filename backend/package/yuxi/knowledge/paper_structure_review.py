@@ -17,7 +17,8 @@ from yuxi.knowledge.paper_grounding import (
     same_reported_unit,
     source_value_spans,
 )
-from yuxi.knowledge.paper_sources import reported_figure_ids
+from yuxi.knowledge.paper_observation_merge import reported_conditions_key
+from yuxi.knowledge.paper_sources import reported_figure_ids, reported_sample_names
 from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import table_rows
 
@@ -49,7 +50,9 @@ def paper_validation_issues(
     valid_ids = {record["record_id"], *(item[key] for name, key in REGISTRIES.items() for item in record[name])}
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
     add_reported_conflicts(facts, runs, sources, reported_conflicts)
+    add_result_disagreements(facts, record)
     add_figure_sign_questions(facts, record, sources)
+    add_table_label_questions(facts, record, sources, runs)
     missing = {item["missing_id"]: item for item in record["missing_information"]}
     issues, tasks = [], []
     for index, (identity, finding) in enumerate(chain(facts.items(), ((None, item) for item in diagnostics)), 1):
@@ -163,6 +166,142 @@ def add_reported_conflicts(facts, runs, sources, conflicts):
                           "raw_text": " / ".join(anchors.values())},
                 **cell,
             })
+
+
+def add_result_disagreements(facts, record):
+    """把同一实验对象、条件和指标下来自不同位置的矛盾标量归为一次来源复核。"""
+    groups = defaultdict(list)
+    aliases = {s["sample_state_id"]: {_raw_key(label) for label in reported_sample_names(s)}
+               for s in record["sample_states"]}
+    aliases.update({
+        item["entity_id"]: {_raw_key(item[k]) for k in ("canonical_name", "reported_name", "formula_ascii")
+                            if item.get(k)} for item in record["chemical_entities"]
+    })
+    for obs in record["observations"]:
+        scope = {k: obs[k] for k in (
+            "sample_state_id", "sample_state_ids", "ordered_species_pair", "condition_context",
+            "data_origin", "composition_basis", "loading_domain", "selectivity",
+        ) if k in obs}
+        direct = {key: obs[key] for key in ("temperature", "pressure", "loading") if key in obs}
+        scope["conditions"] = reported_conditions_key({**obs["conditions"], **direct})
+        for member in obs.get("results", [obs]):
+            value = member.get("value", {})
+            metric = (member.get("source_text") or {}).get("metric") or member.get("metric_id")
+            if (not metric or not metric.strip() or value.get("kind") != "scalar"
+                    or "operator" in value or "uncertainty" in value):
+                continue
+            subject = (member.get("source_text") or {}).get("subject")
+            entity = member.get("entity_id") or obs.get("entity_id")
+            if subject and any(_raw_key(subject) in aliases.get(key, ())
+                               for key in (scope.get("sample_state_id"), entity)):
+                subject = None
+            if not (entity or subject or scope.get("sample_state_id") or scope.get("sample_state_ids")):
+                continue
+            if not _raw_key(metric):
+                continue
+            key = (obs["run_id"], json.dumps(scope, sort_keys=True), entity, subject, _raw_key(metric), value.get("basis"))
+            groups[key].append((member, value))
+    for key, values in groups.items():
+        if len(values) < 2:
+            continue
+        _, base = values[0]
+        if all(q["value"] == base["value"] and same_reported_unit(q["unit_raw"], base["unit_raw"])
+               for _, q in values[1:]):
+            continue
+        refs = list(dict.fromkeys(ref for member, _ in values for ref in member["evidence_ids"]))
+        if not refs or any(
+            issue["field"]["target"] == "reported_conflict" and issue.get("run_id") == key[0]
+            and _metric_key(issue["field"]["name"]) == _metric_key(key[4])
+            and set(issue["evidence_ids"]).issubset(refs) for issue in facts.values()
+        ):
+            continue
+        raw = " / ".join(dict.fromkeys(f"{q['value']} {q['unit_raw'] or ''}".strip() for _, q in values))
+        facts["result_disagreement", *key] = {
+            "kind": "conflict", "issue_type": "possible_result_disagreement", "run_id": key[0],
+            "evidence_ids": refs, "message": f"同一登记范围的 {key[4]} 有不同报告值或单位（{raw}），请核对重复测量或条件。",
+            "field": {"target": "reported_conflict", "name": key[4], "raw_text": raw},
+        }
+
+
+def add_table_label_questions(facts, record, sources, runs):
+    """用同一实验的样品和压力定位图中直接标注，仅提示超出显示精度的差异。"""
+    states = {state["sample_state_id"]: state["reported_name"] for state in record["sample_states"]}
+    for obs in record["observations"]:
+        if not obs["observation_id"].startswith("obs:table:"):
+            continue
+        run_id = obs["run_id"]
+        run = runs[run_id]
+        pressures = [q for k, q in obs["conditions"].items() if _metric_key(k) in {"pressure", "压力"}]
+        if (len(pressures) != 1 or pressures[0].get("kind") != "scalar" or not pressures[0].get("unit_raw")
+                or "operator" in pressures[0] or "uncertainty" in pressures[0]):
+            continue
+        pressure = pressures[0]
+        state = obs.get("sample_state_id")
+        if not state and len(run["sample_state_ids"]) == 1:
+            state = run["sample_state_ids"][0]
+        sample = states.get(state)
+        if not sample:
+            continue
+        for member in obs["results"]:
+            metric, quantity = member["metric_id"], member["value"]
+            symbol = re.search(r"[（(]([A-Za-zμ])[\)）]$", metric)
+            if not symbol or quantity["kind"] != "scalar" or quantity.get("unit_raw") or "operator" in quantity:
+                continue
+            cells = member.get("field_evidence", {}).get("/value", {}).get("table_cells", {})
+            if len(cells) != 1:
+                continue
+            table, (row, col) = next(iter(cells.items()))
+            for ref in run["evidence_ids"]:
+                source = sources[ref]
+                if source["origin"] != "figure" or not source.get("figure_analysis"):
+                    continue
+                labels = source["quote"] + "\n" + source["figure_analysis"]
+                if {key for key, name in states.items() if mentions_reported_subject(labels, name)} != {state}:
+                    continue
+                if not _figure_temperature_matches(labels, obs, run):
+                    continue
+                for line in source.get("figure_analysis", "").splitlines():
+                    if "直接标注" not in line:
+                        continue
+                    statement = unicodedata.normalize("NFKC", line)
+                    values = re.findall(rf"(?<![\w.]){symbol[1]}\s*[:=]\s*([+-]?\d+(?:\.\d+)?)(?![\w.])", statement)
+                    points = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*((?:[kMGm]?Pa|bar|atm))\b", statement, re.ASCII)
+                    if (len(points) != 1 or len(values) != 1 or points[0][1] != pressure["unit_raw"]
+                            or re.search(r"[<>≤≥≈~]\s*\d", statement)
+                            or Decimal(points[0][0]) != Decimal(str(pressure["value"]))):
+                        continue
+                    direct = Decimal(values[0])
+                    if abs(direct - Decimal(str(quantity["value"]))) <= Decimal("0.5").scaleb(direct.as_tuple().exponent):
+                        continue
+                    pair = f'{quantity["raw_text"]} / {values[0]}'
+                    facts.setdefault(("figure_table", run_id, ref, table, row, col), {
+                        "kind": "conflict", "issue_type": "possible_figure_table_conflict",
+                        "run_id": run_id, "evidence_ids": [table, ref], "row": row, "column": col,
+                        "field": {"target": "reported_conflict", "name": metric, "subject": sample, "raw_text": pair},
+                        "message": f'{sample} 在 {pressure["value"]} {pressure["unit_raw"]} 下表值与图中直接标注可能不一致'
+                                   f'（{pair}），请核对原图。已保留原表值。',
+                    })
+
+
+def _figure_temperature_matches(labels, obs, run):
+    """明确分温度报告时，图表两端必须能辨认同一温度。"""
+    shown = {(Decimal(value), unit) for value, unit in re.findall(
+        r"(?<![\d.])([+-]?\d+(?:\.\d+)?)\s*(°C|K)(?![a-zA-Z])",
+        unicodedata.normalize("NFKC", labels).replace("−", "-"),
+    )}
+    for item in (obs, run):
+        temperatures = [q for k, q in item["conditions"].items() if _metric_key(k) in {"temperature", "温度", "t"}]
+        if not temperatures:
+            continue
+        if not shown:
+            return item is run
+        if len(temperatures) != 1 or len(shown) != 1:
+            return False
+        q = temperatures[0]
+        value, unit = next(iter(shown))
+        return (isinstance(q.get("value"), (float, int)) and "operator" not in q
+                and value == Decimal(str(q["value"])) and same_reported_unit(unit, q.get("unit_raw", q.get("unit"))))
+    return not shown
 
 
 def add_figure_sign_questions(facts, record, sources):
@@ -294,13 +433,28 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             **({"run_id": run_id} if isinstance(run_id, str) and run_id in runs else {}),
             **({"record_id": candidate_id} if isinstance(candidate_id, str) else {}),
         }
-        if kind in {"unmatched_sample_labels", "ambiguous_recipe_row", "conflicting_sample_factor"} and refs:
+        if kind in {"unmatched_sample_labels", "ambiguous_recipe_row", "conflicting_sample_factor",
+                    "unverified_sample_matrix", "ambiguous_sample_alias"} and refs:
             issue = facts.setdefault(("sample_labels", refs[0]), {
                 "kind": "gap", "issue_type": kind, "message": message, "evidence_ids": [refs[0]],
                 "field": {"target": "sample_batches", "name": "样品标签与配方、状态的对应关系"},
             })
             if message not in issue["message"]:
                 issue["message"] += " " + message
+        elif kind == "unverified_shared_quantity" and refs:
+            facts.setdefault((kind, candidate_id, message), {
+                **finding, "kind": "gap", "field": {"target": "evidence", "name": "配方与实验参数的原值"},
+            })
+        elif kind in {"unassigned_source_positions", "unclassified_source_values", "unassigned_experimental_sources",
+                      "unresolved_experiment_results", "unread_figure_image", "incomplete_local_review",
+                      "unverified_table_axis", "ambiguous_result_scope", "discarded_audit_regression"} and refs:
+            facts.setdefault((kind, run_id, tuple(refs)), {
+                **finding, "kind": "gap", "field": {"target": "evidence", "name": "原文归属与覆盖"},
+            })
+        elif kind == "unverified_method_species" and refs:
+            facts.setdefault(("method_species", run_id), {
+                **finding, "kind": "conflict", "field": {"target": "experiment_runs", "name": "测试气体"},
+            })
         elif (
             kind == "ambiguous_fit_parameter" and refs and candidate.get("fit_target")
             and (name := candidate.get("metric"))
@@ -446,9 +600,23 @@ def _add_review_candidate(item, facts, sources, entries):
     found = []
     if table:
         cells = next((item["cells"] for item in table_rows(sources[primary_ref]["quote"]) if item["id"] == row), [])
-        if not raw or not 0 <= column < len(cells) or _raw_key(raw) != _raw_key(cells[column]):
+        if not raw or not 0 <= column < len(cells):
             return
         identity = ("table", primary_ref, row, column)
+        if _raw_key(raw) != _raw_key(cells[column]):
+            parts = re.split(r"[/;；、|]", cells[column])
+            if _raw_key(raw) not in {_raw_key(part) for part in parts}:
+                return
+            finding = facts.setdefault(identity, {
+                "kind": "gap", "issue_type": "unresolved_table_component", "run_id": run_id,
+                "evidence_ids": refs, "row": row, "column": column,
+                "message": f"原表第 {row + 1} 行第 {column + 1} 列，原格 {cells[column]}。",
+                "field": {"target": "evidence", "name": "同格分量与条件的对应关系"},
+            })
+            message = f"{name} 分量 {raw}。{item['reason']}"
+            if message not in finding["message"]:
+                finding["message"] += message
+            return
         if identity in facts:
             found.append(facts[identity])
     else:
@@ -470,14 +638,24 @@ def _add_review_candidate(item, facts, sources, entries):
                        and location[1] <= source["end_char"]]
             if _published(item, run_id, related, entries, location):
                 return
+        compatible = []
         for entry in facts.values():
             field = entry["field"]
             if (field["target"] == target and _metric_key(field["name"]) == _metric_key(name)
                     and _metric_key(field.get("subject", "")) == _metric_key(subject)
                     and _raw_key(field.get("raw_text", "")) == _raw_key(raw)
-                    and entry.get("run_id") == run_id and entry.get("scope", (None, (), None, "{}")) == scope
-                    and (location and entry.get("location") == location or set(refs).intersection(entry["evidence_ids"]))):
-                found.append(entry)
+                    and entry.get("run_id") == run_id):
+                other = entry.get("scope", (None, (), None, "{}"))
+                if other == scope and (location and entry.get("location") == location
+                                       or set(refs).intersection(entry["evidence_ids"])):
+                    found.append(entry)
+                elif (location and location == entry.get("location") and run_id and raw and subject
+                      and "scope" in entry and scope[:3] == other[:3] and "{}" in (scope[3], other[3])):
+                    compatible.append(entry)
+        if not found and len(compatible) == 1:
+            found = compatible
+            if scope[3] != "{}":
+                found[0]["scope"] = scope
     if found:
         for entry in found:
             entry["evidence_ids"] = list(dict.fromkeys([*entry["evidence_ids"], *refs]))

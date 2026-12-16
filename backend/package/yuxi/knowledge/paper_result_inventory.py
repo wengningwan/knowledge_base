@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 import unicodedata
 from collections import defaultdict
@@ -42,7 +43,8 @@ def prose_inventory_entries(items: list[dict], sources: dict, *, rejected: list[
             **{field: item[field] for field in scope_fields if field in item},
         }
         start = sources[ref]["start_char"]
-        position = (item["run_id"], start + span["start"], start + span["end"])
+        scope = json.dumps({key: entry.get(key) for key in scope_fields}, sort_keys=True)
+        position = (item["run_id"], start + span["start"], start + span["end"], _label(item["metric"]), scope)
         entries.setdefault(position, entry)
     return list(entries.values())
 
@@ -160,6 +162,28 @@ def reconcile_result_inventory(
                     break
         outcomes.append({**entry, "found": found, "status": status, **({"reason": reason} if reason else {})})
     return outcomes
+
+
+def index_published_facts(record, measurements, restatements):
+    """从实际存活的值反查原格、原句和合并前的重复出处，保留同格多个事实。"""
+    facts = []
+    for obs in record["observations"]:
+        oid = obs["observation_id"]
+        for member, checks in grounded_observation_members(obs, measurements.get(oid, ())):
+            if "value" not in member or not checks:
+                continue
+            _, raw, cells, _ = checks[0]
+            anchors = [{"evidence_id": ref, "row": row, "column": col} for ref, (row, col) in cells.items()]
+            for item in [member, *(repeat for _, repeat, _ in restatements.get(id(member), ()))]:
+                if (anchor := item.get("source_text")) and "value_span_id" in anchor:
+                    anchors.append({key: anchor[key] for key in ("evidence_id", "value_span_id")})
+            facts.append({
+                "observation_id": oid, "run_id": obs["run_id"], "metric": member["metric_id"], "raw_text": raw,
+                "sample_state_id": obs.get("sample_state_id"),
+                "entity_id": member.get("entity_id") or obs.get("entity_id"),
+                "conditions": obs["conditions"], "anchors": anchors,
+            })
+    return facts
 
 
 def result_coverage(runs, entries: list[dict], *, pending: bool = False, incomplete_runs=()) -> dict:

@@ -29,14 +29,14 @@ _STANDARD_LIMIT = re.compile(r"标准限值|法规限值|\b(?:regulatory|permiss
 _TABLE_CAPTION = re.compile(r"^(?:表\s*|Table\s+)\d+", re.I)
 _RESPECTIVE = re.compile(r"分别|\brespectively\b", re.I)
 _PROSE_QUANTITY_LINK = re.compile(
-    r"\s*(?:分别\s*)?(?:(?:高达|达到|为|降至|增至|升至|低至|达|等于|得|=|:|"
+    r"\s*(?:分别\s*)?(?:(?:高达|达到(?:了)?|可达|为|降至|增至|升至|低至|达|等于|得|=|:|"
     r"(?:is|was|were)\s+(?:estimated|calculated|projected)\s+(?:to be|at)|"
     r"(?:(?:is|are|was|were)\s+)?(?:in the range of|ranging(?:\s+from)?)\b|"
     r"(?:is|are|was|were|reached|of)\b)\s*)?\$?\s*",
     re.I,
 )
 _PROSE_OPERATOR = re.compile(
-    r"(?P<operator><=|>=|[<>≤≥≈~≃]|\\(?:approx|sim|leq|geq)|约(?:为)?|不大于|不小于|小于|大于|"
+    r"(?P<operator><=|>=|[<>≤≥≈~≃]|\\(?:approx|sim|leq|geq)|约(?:为)?|不大于|不小于|小于|大于|不低于|不高于|低于|高于|"
     r"\b(?:approximately|approx|about|around|less than|greater than|at most|at least|up to|below|above)\b\.?)\s*$",
     re.I,
 )
@@ -85,13 +85,14 @@ def paper_table_rows(quote: str) -> list[list[str]] | None:
     return [[_visible(quote[start:end]) for start, end in row] for row in spans]
 
 
-def source_value_spans(source: dict, *, measured_only: bool = False) -> list[dict]:
+def source_value_spans(source: dict, *, measured_only: bool = False, include_units: bool = False) -> list[dict]:
     """按可见正文顺序登记原值、邻近句及原字符串内的半开区间。"""
     _, values = _prose_layout(source)
     return [
         {
             "value_span_id": span.value_span_id, "start": span.raw_start, "end": span.raw_end,
             "raw_text": span.quantity["raw_text"], "sentence": span.raw_sentence,
+            **({"unit": span.quantity["unit_raw"]} if include_units else {}),
         }
         for span in values if not measured_only or span.quantity["unit_raw"]
     ]
@@ -224,7 +225,8 @@ def ground_paper_results(
             tables[ref] = [[_visible(quote[start:end]) for start, end in row] for row in grid.rows]
     runs = {item["run_id"]: item for item in record["experiment_runs"]}
     entities = {item["entity_id"]: item for item in record["chemical_entities"]}
-    entity_names = {item["reported_name"] for item in entities.values()}
+    entity_names = {item[field] for item in entities.values()
+                    for field in ("reported_name", "canonical_name", "formula_ascii") if item.get(field)}
     series_by_id = {item["series_set_id"]: item for item in record["series_sets"]}
     states = {item["sample_state_id"]: item for item in record["sample_states"]}
     batches = {item["sample_batch_id"]: item for item in record["sample_batches"]}
@@ -233,7 +235,7 @@ def ground_paper_results(
         batch = batches[item["sample_batch_id"]]
         state_factors = item.get("state_factors", {})
         samples[ref] = (item["reported_name"], {
-            **batch, "state_factors": state_factors,
+            **batch, "state_factors": state_factors, "source_aliases": item.get("source_aliases", ()),
             "factor_assignments": {**batch["factor_assignments"], **state_factors},
             "state": item.get("state", ""), "parent_state_ids": item.get("parent_state_ids", []),
         })
@@ -445,6 +447,52 @@ def _restore_fit_subject(anchor, source, subject_source, targets):
     return {**anchor, "subject": label, "subject_evidence_id": anchor["evidence_id"]}
 
 
+def _unsupported_point_condition(result, observation, run, sources, tables):
+    """核对逐点数值条件，数表限定同行或表头，其他来源允许并列共用单位。"""
+    cell = result.get("source_cell")
+    direct = {key: observation[key] for key in ("temperature", "pressure", "loading") if key in observation}
+    for name, value in (*observation["conditions"].items(), *direct.items()):
+        if isinstance(value.get("value"), (int, float)):
+            numbers = (Decimal(str(value["value"])),)
+        elif value.get("kind") == "range":
+            numbers = _quantity_numbers(value)
+        else:
+            continue
+        if not numbers:
+            return name
+        unit = value.get("unit_raw", value.get("unit"))
+        refs = set(result["evidence_ids"]) | set(observation["evidence_ids"])
+        if name in run["conditions"] or name in run:
+            refs.update(run["evidence_ids"])
+        for ref in refs:
+            source = sources[ref]
+            if rows := tables.get(ref):
+                if not cell or cell["evidence_id"] != ref:
+                    continue
+                row, column = cell["row"], cell["column"]
+                parameter = {"raw_text": str(value.get("value")), **value}
+                matched = _table_condition(name, parameter, rows[0], rows[row], exclude=column)
+                if matched is True:
+                    break
+                if matched is False:
+                    return name
+                texts = [rows[0][column], *rows[row][:column], *rows[row][column + 1:]]
+            else:
+                texts = [sentence for sentence, _ in _literal_sources(source)]
+                if source["origin"] == "figure":
+                    texts.extend((source.get("figure_text", ""), source.get("figure_analysis", "")))
+            if any(
+                set(numbers).issubset(actual := _numbers(text))
+                and (not unit or _number_unit_present(numbers, unit, text) or (
+                    re.search(r"[,、/]|和|及|\band\b", text, re.I) and _number_unit_present(actual, unit, text)
+                )) for text in texts if text
+            ):
+                break
+        else:
+            return name
+    return None
+
+
 def _ground_result(result, observation, run, samples, sources, tables) -> tuple[list[Measurement], str]:
     """按坐标核对数表结果，或在所引原文中定位报告原值。"""
     refs = result["evidence_ids"]
@@ -500,6 +548,8 @@ def _ground_result(result, observation, run, samples, sources, tables) -> tuple[
         if not proved:
             return [], "所引原文未直接包含报告结果。"
         checked.append((metric, phrase, {}, proved))
+    if checked and (name := _unsupported_point_condition(result, observation, run, sources, tables)):
+        return [], f"结果的条件「{name}」缺少对应的原文数值或单位。"
     return checked, ""
 
 
@@ -552,6 +602,15 @@ def _ground_prose(
         names[subject_name] = subject
     patterns = {key: _prose_label(name) for key, name in names.items()}
     own_keys = {_name(name, case_sensitive=True) for name in own_names}
+    other_keys = {_name(name, case_sensitive=True) for name in other_names}
+    entity_keys = {_name(name, case_sensitive=True) for name in entity_labels}
+    known_entities = {_name(name, case_sensitive=True) for name in entity_names}
+    if subject_name in known_entities and entity_keys and subject_name not in entity_keys:
+        return {}, "原句点名的物质与候选物质编号不一致。"
+    if entity_keys:
+        for name in entity_names:
+            if name and name.strip() and (key := _name(name, case_sensitive=True)):
+                patterns.setdefault(key, _prose_label(name))
     state_scope = _distinct_prose_state(observation.get("sample_state_id"), run, samples)
     process_durations = _prose_state_durations(observation, run, samples) if state_scope else []
     data_origin = observation.get("data_origin", "")
@@ -565,6 +624,8 @@ def _ground_prose(
                 continue
             reason = "所选数值与量名未构成同一报告关系。"
             relation = _scientific_assignment(text, spans, quote, span, anchor, observation, samples, own_names)
+            if not relation and subject_name in entity_keys:
+                relation = _local_species_assignment(text, quote, span, metric_pattern, patterns[subject_name])
             labels = [relation.label] if relation else metric_pattern.finditer(text, quote.start(), quote.end())
             for label in labels:
                 group = [span] if relation else _prose_value_group(text, spans, label, span, end)
@@ -587,6 +648,12 @@ def _ground_prose(
                     continue
                 reason = "原文中的对象与所选数值无法唯一配对。"
                 owner = comparison_owner or _prose_subject(text, label, span, group, patterns, previous_text)
+                if own_keys and owner in other_keys - own_keys:
+                    reason = "该量值对应另一登记样品，未写入候选样品。"
+                    continue
+                if owner in known_entities and entity_keys and owner not in entity_keys:
+                    reason = "量值紧邻或按次序对应的物质与候选物质不一致。"
+                    continue
                 statement_start = min(label.start(), span.start)
                 clause_start = max(text.rfind(mark, start, statement_start) for mark in ",;") + 1
                 clause_start = max(clause_start, start)
@@ -594,7 +661,7 @@ def _ground_prose(
                 reported_subject = subject
                 subject_source_valid = not invalid_subject_source
                 process = _prose_process_matches(text, spans, start, statement_start, process_durations)
-                if len(group) == 1 and _contradicts_local_condition(
+                if _contradicts_local_condition(
                     text, spans, start, statement_start, observation, run,
                 ):
                     reason = "结果前明示的条件值或单位与所选条件不一致。"
@@ -748,6 +815,22 @@ def _ground_prose(
     return {"source_text": source_text, "metric_id": name, "value": quantity}, ""
 
 
+def _local_species_assignment(text, quote, span, metric_pattern, species):
+    """核对主体在量值后或饱和事件前的短句，限定到紧邻的物质和原文量名。"""
+    before, after = text[quote.start():span.start], text[span.end:quote.end()]
+    if not span.quantity["unit_raw"]:
+        return None
+    for label in metric_pattern.finditer(text, quote.start(), quote.end()):
+        if (label.end() <= span.start and label[0] in {"吸附", "吸收", "脱附"}
+                and not text[label.end():span.start].strip() and re.match(r"\s*" + species.pattern, after)):
+            return _ReportedAssignment(label)
+        if (label.start() >= span.end and label[0] in {"吸附饱和", "饱和", "穿透"}
+                and re.search(species.pattern + r"\s*在\s*$", before)
+                and re.fullmatch(r"\s*时(?:达到(?:吸附)?|发生)?\s*", text[span.end:label.start()])):
+            return _ReportedAssignment(label)
+    return None
+
+
 def _scientific_assignment(text, spans, quote, span, anchor, observation, samples, own_names):
     """识别原句中可逐项对齐的谱峰、并列量值和整体拟合上限。"""
     subject = anchor.get("subject")
@@ -850,10 +933,36 @@ def _paired_series(text, values, start, end, span, metric, observation, samples)
 
 
 def _contradicts_local_condition(text, spans, start, end, observation, run):
-    """核对紧接单项结果的明示标量条件，不推断跨句或多组条件。"""
+    """逐个核对同句明示变量，多个同名取值继续交给并列关系核对。"""
+    start = max(start, text.rfind(";", start, end) + 1)
     preceding = [span for span in spans if start <= span.start < span.end <= end]
     if not preceding:
         return False
+    conditions = {**run.get("conditions", {}), **observation.get("conditions", {})}
+    for field in ("temperature", "pressure", "loading"):
+        if field in observation:
+            conditions[field] = observation[field]
+    for name, condition in conditions.items():
+        if not name.strip() or not isinstance(condition.get("value"), (int, float)) or "operator" in condition:
+            continue
+        labels = list(_prose_label(name).finditer(text, start, end))
+        if len(labels) != 1:
+            continue
+        label = labels[0]
+        for candidate in preceding:
+            if candidate.start < label.end():
+                continue
+            if not re.fullmatch(r"\s*(?:为|是|=|:|of|was|is|at)?\s*", text[label.end():candidate.start], re.I):
+                break
+            if re.match(r"\s*(?:[,、/]|and\b|和|及)\s*[+−-]?\d", text[candidate.end:end], re.I):
+                break
+            q = candidate.quantity
+            if q["kind"] != "scalar" or "operator" in q or "uncertainty" in q:
+                break
+            unit = condition.get("unit_raw", condition.get("unit"))
+            if q["value"] != condition["value"] or unit and q["unit_raw"] and not same_reported_unit(unit, q["unit_raw"]):
+                return True
+            break
     point = preceding[-1]
     if point.quantity["kind"] != "scalar" or {"operator", "uncertainty"} & point.quantity.keys():
         return False
@@ -876,6 +985,12 @@ def _contradicts_local_condition(text, spans, start, end, observation, run):
     for name, condition in conditions.items():
         if not name.strip() or condition.get("value") is None or "operator" in condition:
             continue
+        if (name in {"temperature", "pressure"} and isinstance(condition["value"], (int, float))
+                and value_first and re.match(r"\s*(?:的)?(?:压力)?条件下", suffix)
+                and point.quantity["unit_raw"] and same_reported_unit(
+                    point.quantity["unit_raw"], condition.get("unit_raw", condition.get("unit")),
+                ) and condition["value"] != point.quantity["value"]):
+            return True
         label = _prose_label(name).pattern
         if name not in aliases:
             label = f"(?-i:{label})"
@@ -937,13 +1052,20 @@ def _prose_postposed_subject(subject, tail) -> bool:
 def _prose_value_group(text, spans, label, selected, sentence_end) -> list[_ProseValue]:
     """从量名紧邻处读取单个值或受「分别」约束的有序列表。"""
     if selected.end <= label.start():
-        if selected.quantity["unit_raw"] and re.fullmatch(r"\s*(?:的\s*)?", text[selected.end:label.start()]):
+        link = text[selected.end:label.start()]
+        if selected.quantity["unit_raw"] and re.fullmatch(r"\s*(?:的\s*)?", link):
+            return [selected]
+        if ("峰" in label[0] and re.fullmatch(r"\s*处(?:的)?\s*", link)
+                and _unit_key(selected.quantity["unit_raw"]) in {"cm-1", "eV"}):
             return [selected]
         return []
     values = [span for span in spans if span.sentence == selected.sentence and span.start >= label.end()]
     if not values:
         return []
     prefix = text[label.end():values[0].start]
+    if (selected is values[0] and selected.quantity.get("operator") in {"<", ">", "≤", "≥"}
+            and re.fullmatch(r"\s*(?:值\s*)?(?:全都|均|都)\s*", prefix)):
+        return [selected]
     if not _PROSE_QUANTITY_LINK.fullmatch(prefix) or (
         _PROSE_RANGE_LINK.search(prefix) and selected.quantity["kind"] != "range"
     ):
@@ -1474,7 +1596,8 @@ def _table_result_matches(result, observation, run, samples, rows, row_index, co
     )
     sample_id = observation.get("sample_state_id")
     names, batch = samples.get(sample_id, ("", {}))
-    own_labels = {_name(name) for name in (names, batch.get("reported_name", "")) if name}
+    own_labels = {_name(name) for name in (names, batch.get("reported_name", ""), *batch.get("source_aliases", ()))
+                  if name}
     by_sample_column = row_metric is not None and _name(header[column]) in own_labels
     if not (by_column or by_row or by_sample_column):
         return False
@@ -1504,7 +1627,9 @@ def _table_result_matches(result, observation, run, samples, rows, row_index, co
     matched_sample = bool(labels & own_labels)
     conflicting_samples = {
         ref for ref, (name, other_batch) in samples.items() if ref != sample_id
-        and labels & {_name(label) for label in (name, other_batch["reported_name"]) if label.strip()}
+        and labels & {_name(label) for label in (
+            name, other_batch["reported_name"], *other_batch.get("source_aliases", ()),
+        ) if label.strip()}
     }
     if matched_sample and not conflicting_samples.intersection(run["sample_state_ids"]):
         return True
@@ -1589,9 +1714,10 @@ def _prose_sample_names(observation, run, samples) -> tuple[set[str], set[str]]:
     sample_ids = observation.get("sample_state_ids", [])
     if sample_id := observation.get("sample_state_id"):
         sample_ids = [sample_id]
-    own_names = {name for ref in sample_ids for name in (samples[ref][0], samples[ref][1]["reported_name"])}
-    other_names = {name for ref in run["sample_state_ids"] if ref not in sample_ids
-                   for name in (samples[ref][0], samples[ref][1]["reported_name"])} - own_names
+    names = {ref: {samples[ref][0], samples[ref][1]["reported_name"], *samples[ref][1].get("source_aliases", ())}
+             for ref in {*sample_ids, *run["sample_state_ids"]}}
+    own_names = {name for ref in sample_ids for name in names[ref]}
+    other_names = {name for ref in run["sample_state_ids"] if ref not in sample_ids for name in names[ref]} - own_names
     return own_names, other_names
 
 
@@ -1819,6 +1945,7 @@ def _operator_key(operator: str) -> str:
         "约": "≈", "约为": "≈", "approximately": "≈", "approximate": "≈", "approx": "≈", "approx.": "≈",
         "about": "≈", "around": "≈",
         r"\approx": "≈", r"\sim": "≈", r"\leq": "≤", r"\geq": "≥",
+        "低于": "<", "高于": ">", "不低于": "≥", "不高于": "≤",
         "小于": "<", "less than": "<", "less_than": "<", "below": "<",
         "大于": ">", "greater than": ">", "greater_than": ">", "above": ">",
         "不大于": "≤", "不小于": "≥", "at most": "≤", "at least": "≥", "up to": "≤",

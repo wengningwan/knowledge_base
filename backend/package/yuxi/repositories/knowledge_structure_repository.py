@@ -157,7 +157,9 @@ class KnowledgeStructureRepository:
         session.add_all(KnowledgeExperimentCard(
             revision_id=task_id, card_index=index, content=card,
         ) for index, card in enumerate(result["cards"]))
-        revision.coverage = {**result["coverage"], "canonical": result["canonical"]}
+        # 保存候选和任务成功分属两个事务，终态落定前仍可能被取消。
+        revision.coverage = {**result["coverage"], "canonical": result["canonical"],
+                             "stage_results": (revision.coverage or {}).get("stage_results", {})}
         if model_usage is not None:
             revision.model_usage = model_usage
         revision.schema_version = result["schema_version"]
@@ -165,12 +167,18 @@ class KnowledgeStructureRepository:
         revision.updated_at = utc_now()
         await session.flush()
 
-    async def save_experiment_inventory(self, session, *, task_id, uid, inventory):
-        """在当前 Task lease 内更新本修订的实验清单与提取进度。"""
+    async def save_extraction_progress(self, session, *, task_id, uid, inventory=None, checkpoint=None):
+        """在当前 Task lease 内保存清单或一份通过验证的请求结果。"""
         revision, _file = await self.require_input(session, task_id=task_id, uid=uid, lock=True)
         if revision.status != "pending":
             raise StructureConflictError("实验草稿已结束")
-        revision.coverage = {**(revision.coverage or {}), "experiment_inventory": inventory}
+        coverage = dict(revision.coverage or {})
+        if inventory is not None:
+            coverage["experiment_inventory"] = inventory
+        if checkpoint is not None:
+            key, value = checkpoint
+            coverage["stage_results"] = {**coverage.get("stage_results", {}), key: value}
+        revision.coverage = coverage
         revision.updated_at = utc_now()
 
     async def finish_success(self, session, task, result):
@@ -184,6 +192,7 @@ class KnowledgeStructureRepository:
             or not (revision.coverage or {}).get("canonical")
         ):
             raise ValueError("实验任务没有保存完整抽取结果")
+        revision.coverage = {key: value for key, value in revision.coverage.items() if key != "stage_results"}
         revision.status = "draft"
         revision.updated_at = utc_now()
 

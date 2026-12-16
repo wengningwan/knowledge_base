@@ -13,7 +13,8 @@ def project_experiment_cards(record: dict, sources: dict, measurement_values: di
     evidence = [
         {
             "evidence_id": review_ids[ref], "canonical_evidence_id": ref,
-            **{key: value for key, value in item.items() if key != "figure_text"},
+            **{key: value for key, value in item.items()
+               if key not in {"figure_text", "sample_matrix", "component_orders"}},
         }
         for ref, item in sources.items()
     ]

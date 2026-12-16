@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-experiment-scoped-v13"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v15"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -70,6 +70,14 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         "type": "object", "required": ["run_id", "name", "methods", "results"], "additionalProperties": False,
         "properties": {
             "run_id": record_id_ref, "name": nonempty_text, "methods": source_scope, "results": source_scope,
+            "design": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["label", "role", "evidence_ids"],
+                "properties": {
+                    "label": nonempty_text, "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
+                    "role": {"enum": ["sample_factor", "test_condition", "control", "treatment", "outcome"]},
+                },
+            }},
         },
         "anyOf": [{"properties": {side: {"properties": {"evidence_ids": {"minItems": 1}}}}}
                   for side in ("methods", "results")],
@@ -115,6 +123,27 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
             "properties": {
                 "evidence_ids": evidence_ids_ref,
                 "reason": {"enum": ["cited_work", "background", "repeated", "non_experimental"]},
+            },
+        },
+        "sample_aliases": {
+            "type": "object", "additionalProperties": False,
+            "required": ["sample_state_id", "alias", "quote", "evidence_ids"],
+            "properties": {
+                "sample_state_id": record_id_ref, "alias": nonempty_text, "quote": nonempty_text,
+                "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
+            },
+        },
+        "sample_matrices": {
+            "type": "object", "additionalProperties": False,
+            "required": ["evidence_ids", "material_id", "route_id", "template", "row_symbol", "column_symbol",
+                         "row_factor", "column_factor"],
+            "properties": {
+                "evidence_ids": {**evidence_ids_ref, "minItems": 2, "maxItems": 2},
+                "material_id": record_id_ref, "route_id": record_id_ref,
+                "template": {"type": "string", "minLength": 2, "maxLength": 64},
+                "row_symbol": {"type": "string", "pattern": "^[A-Za-z]$"},
+                "column_symbol": {"type": "string", "pattern": "^[A-Za-z]$"},
+                "row_factor": nonempty_text, "column_factor": nonempty_text,
             },
         },
         "sample_tables": {
@@ -186,6 +215,18 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
                 "sample_scope": {"enum": ["experiment", "state"]},
                 "condition_columns": table_indices, "result_columns": table_indices,
+                "value_axes": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["columns", "layout", "role", "labels"],
+                    "properties": {
+                        "columns": {**table_indices, "minItems": 1, "uniqueItems": True},
+                        "layout": {"enum": ["cell", "columns"]},
+                        "role": {"enum": ["condition", "species", "sample"]},
+                        "name": nonempty_text,
+                        "labels": {"type": "array", "minItems": 2, "uniqueItems": True, "items": nonempty_text},
+                        "separator": {"enum": ["/", ";", "；", "、", "|"]},
+                    },
+                }},
                 "result_rows": {**table_indices, "minItems": 1, "uniqueItems": True},
                 "ignored_columns": table_indices, "metric_column": table_index, "sample_column": table_index,
                 "sample_state_by_condition_column": table_index,
@@ -327,7 +368,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 include(child)
 
     include(properties)
-    optional_lists = {"sample_tables", "non_result_values", "excluded_sources"}
+    optional_lists = {"sample_tables", "sample_matrices", "sample_aliases", "non_result_values", "excluded_sources"}
     return {
         "type": "object", "properties": properties,
         "required": [name for name in properties if name not in optional_lists],

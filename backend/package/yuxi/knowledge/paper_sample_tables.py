@@ -7,9 +7,14 @@ import unicodedata
 from collections import Counter, defaultdict
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, field_pointer
-from yuxi.knowledge.paper_grounding import reported_field_quantity_matches, same_reported_unit
+from yuxi.knowledge.paper_grounding import (
+    mentions_reported_subject,
+    reported_field_quantity_matches,
+    reported_temperature_unit,
+    same_reported_unit,
+)
 from yuxi.knowledge.paper_sources import reported_sample_names
-from yuxi.knowledge.structure_tables import TableGrid
+from yuxi.knowledge.structure_tables import TableGrid, table_grid
 from yuxi.knowledge.table_observations import read_reported_quantity, table_columns, table_rows
 
 
@@ -34,6 +39,149 @@ def sample_axis(text: str, grid: TableGrid) -> dict | None:
     for number, label in labels.items():
         positions[_label(label)].append(number)
     return {"column": column, "labels": labels, "positions": positions, "rows": rows, "columns": columns, "grid": grid}
+
+
+def matrix_axes(text):
+    """从两层表头识别列变量和首列行变量，暂不认定为制备条件。"""
+    grid = table_grid(text, 0, len(text))
+    if not grid or grid.header_rows != 2 or len(grid.rows[0]) < 3:
+        return None
+    columns = table_columns(text, grid)
+    heads = [col["header"] for col in columns[1:]]
+    if not columns[0]["unit"] or any(len(h) != 2 or h[0] != heads[0][0] for h in heads):
+        return None
+    rows = table_rows(text, grid)
+    x = [read_reported_quantity(h[1]) for h in heads]
+    y = [read_reported_quantity(row["cells"][0], columns[0]["unit"]) for row in rows]
+    if any(not q or q["kind"] != "scalar" or not q["unit_raw"] or "operator" in q for q in x + y):
+        return None
+    if len(y) < 2 or any(len({q["value"] for q in axis}) != len(axis) for axis in (x, y)):
+        return None
+    if len({q["unit_raw"] for q in x}) != 1 or same_reported_unit(x[0]["unit_raw"], y[0]["unit_raw"]):
+        return None
+    return rows, grid, x, y
+
+
+def expand_sample_matrix(shared, spec, axes, sources, reserved):
+    """命名公式和两轴定义均有原文支撑时，按实际填值格补登记，在调用方副本上操作。"""
+    ref, definition = spec["evidence_ids"]
+    route = next((r for r in shared["synthesis_routes"] if r["route_id"] == spec["route_id"]), None)
+    if not axes or not route or sources[definition]["origin"] != "text":
+        return None
+    if any({a["provenance_scope"] for a in shared["evidence_attributions"] if a["evidence_id"] == key}
+           != {"this_work"} for key in (ref, definition)):
+        return None
+    rows, grid, x, y = axes
+    template = spec["template"]
+    symbols = spec["column_symbol"], spec["row_symbol"]
+    names = spec["column_factor"].strip(), spec["row_factor"].strip()
+    text = sources[definition]["quote"]
+    if (template not in text or len(set(symbols)) != 2 or not all(names) or names[0] == names[1]
+            or not re.search(r"制备|所制|合成|制得|制成|热解|prepared|synthesi[sz]", text, re.I)
+            or any(template.count(ch) != 1 for ch in symbols)):
+        return None
+    parts = re.split(rf"(?<![A-Za-z])([{''.join(symbols)}])(?![A-Za-z])", text.replace(template, ""))
+    temperatures = {item["conditions"].get("temperature_factor") for item in route["operations"]}
+    for symbol, name, axis in zip(symbols, names, (x, y), strict=True):
+        unit = axis[0]["unit_raw"]
+        if (name in temperatures or re.search(r"温度|temperature", name, re.I)) and not reported_temperature_unit(unit):
+            return None
+        if re.search(r"时间|时长|time|duration", name, re.I) and unit not in {"s", "min", "h", "d"}:
+            return None
+        descriptions = [s for key, s in zip(parts[1::2], parts[2::2], strict=True) if key == symbol]
+        if len(descriptions) != 1 or not re.search(
+            rf"(?<![A-Za-z]){re.escape(_label(unit))}(?![A-Za-z])", _label(descriptions[0]),
+        ):
+            return None
+        numbers = re.findall(r"(?<![\d.])\d+(?:\.\d+)?", descriptions[0])
+        if any(str(q["value"]) not in numbers for q in axis):
+            return None
+
+    material = spec["material_id"]
+    original_targets = set(route["target_sample_state_ids"])
+    batches = {b["sample_batch_id"]: b for b in shared["sample_batches"]}
+    route_refs = set(route["evidence_ids"])
+    route_refs.update(key for op in route["operations"] for key in op["evidence_ids"])
+    states = defaultdict(list)
+    for state in shared["sample_states"]:
+        if (state["sample_state_id"] in original_targets
+                and batches[state["sample_batch_id"]]["material_id"] != material):
+            return None
+        states[state["sample_batch_id"]].append(state)
+    known = _sample_index(shared)
+    used = reserved | {item[REGISTRIES[k]] for k in shared.keys() & REGISTRIES.keys() for item in shared[k]}
+    cells, labels, confirmed = {}, set(), 0
+    for row, vertical in zip(rows, y, strict=True):
+        i = row["id"]
+        for col, horizontal in enumerate(x, 1):
+            raw = row["cells"][col]
+            if raw in {"", "-", "–", "—", "−"}:
+                continue
+            if (grid.origins[i][col] != (i, col) or not read_reported_quantity(raw)
+                    or any(grid.origins[r][c] == (i, col) for r, c in ((i + 1, col), (i, col + 1))
+                           if r < len(grid.rows) and c < len(grid.rows[i]))):
+                return None
+            label = template.replace(symbols[0], str(horizontal["value"])).replace(symbols[1], str(vertical["value"]))
+            key = _label(label)
+            if key in labels:
+                return None
+            labels.add(key)
+            factors = {name: {"raw_text": q["raw_text"], "value": q["value"], "unit": q["unit_raw"]}
+                       for name, q in zip(names, (horizontal, vertical), strict=True)}
+            if key in known:
+                if len(known[key]) != 1:
+                    return None
+                batch_id = next(iter(known[key]))
+                batch = batches.get(batch_id)
+                if not batch or len(states[batch_id]) != 1 or batch["material_id"] != material:
+                    return None
+                state = states[batch_id][0]
+                if state.get("preparation_route_id", spec["route_id"]) != spec["route_id"] or any(
+                    state["sample_state_id"] in other["target_sample_state_ids"]
+                    for other in shared["synthesis_routes"] if other is not route
+                ):
+                    return None
+                for name, value in factors.items():
+                    previous = batch["factor_assignments"].get(name)
+                    if previous and (previous.get("value") != value["value"]
+                                     or not same_reported_unit(previous.get("unit"), value["unit"])):
+                        return None
+                    batch["factor_assignments"].setdefault(name, value)
+            else:
+                batch_id, state_id = f"batch:grid:{ref}:{i}:{col}", f"state:grid:{ref}:{i}:{col}"
+                if used.intersection({batch_id, state_id}):
+                    return None
+                batch = {"sample_batch_id": batch_id, "material_id": material, "reported_name": label,
+                         "factor_assignments": factors, "evidence_ids": [ref, definition]}
+                state = {"sample_state_id": state_id, "sample_batch_id": batch_id, "reported_name": label,
+                         "evidence_ids": [ref, definition]}
+                shared["sample_batches"].append(batch)
+                shared["sample_states"].append(state)
+            if confirmed < 2 and any(
+                mentions_reported_subject(value, label)
+                for s in sources.values() if s["origin"] in {"text", "figure"}
+                for value in (s["quote"], s.get("figure_analysis", ""), s.get("figure_text", ""))
+                if value and not value.lstrip().startswith(("![", "<img"))
+            ):
+                confirmed += 1
+            state["preparation_route_id"] = spec["route_id"]
+            for item in (state, batch):
+                item["evidence_ids"] = list(dict.fromkeys([*item["evidence_ids"], ref, definition]))
+            for name in names:
+                batch.setdefault("field_evidence", {}).setdefault(
+                    field_pointer("factor_assignments", name), {"evidence_ids": [ref, definition]},
+                )
+            if state["sample_state_id"] not in route["target_sample_state_ids"]:
+                route["target_sample_state_ids"].append(state["sample_state_id"])
+            cells[i, col] = state["sample_state_id"]
+    if confirmed < 2 or not (original_targets.intersection(cells.values()) or route_refs.intersection({ref, definition})):
+        return None
+    for operation in route["operations"]:
+        outputs = operation.get("output_sample_state_ids")
+        if (outputs and set(outputs) == original_targets and original_targets.issubset(cells.values())
+                and operation["conditions"].get("temperature_factor") in names):
+            operation["output_sample_state_ids"] = list(route["target_sample_state_ids"])
+    return cells
 
 
 def apply_sample_tables(shared, axes, notices, reserved):
@@ -157,6 +305,37 @@ def check_batch_factors(shared, axes, recipes, notices):
                                 {"collection": "sample_batches", "record": {
                                     "sample_batch_id": batch["sample_batch_id"], "evidence_ids": [ref],
                                 }}))
+
+
+def bind_sample_aliases(record, aliases, sources, notices):
+    """只接受正文明确等同、指向唯一状态且没有跨批次同名冲突的别称。"""
+    states = {item["sample_state_id"]: item for item in record["sample_states"]}
+    names, proposed = defaultdict(set), defaultdict(set)
+    batch_names = _sample_index(record)
+    for key, state in states.items():
+        for name in reported_sample_names(state):
+            names[_label(name)].add(key)
+    for item in aliases:
+        proposed[_label(item["alias"])].add(item["sample_state_id"])
+    for item in aliases:
+        ref, key = item["evidence_ids"][0], item["sample_state_id"]
+        source, label, quote = sources[ref], item["alias"].strip(), item["quote"].strip()
+        state = states.get(key)
+        name = state["reported_name"] if state else ""
+        text = unicodedata.normalize("NFKC", quote)
+        pair = [re.escape(unicodedata.normalize("NFKC", word)) for word in (name, label)]
+        link = r"\s*(?:\(\s*|(?:又称|简称|亦称|记作|记为|即|also known as|denoted as|abbreviated as)\s*)"
+        if (state and label and quote and source["origin"] == "text" and source["quote"].count(quote) == 1
+                and not batch_names[_label(label)] - {state["sample_batch_id"]}
+                and proposed[_label(label)] | names[_label(label)] == {key}
+                and mentions_reported_subject(quote, label) and mentions_reported_subject(quote, name)
+                and any(re.search(r"(?<![A-Za-z0-9_-])" + a + link + b + r"(?![A-Za-z0-9_-])", text)
+                        for a, b in (pair, pair[::-1]))):
+            state["source_aliases"] = list(dict.fromkeys([*state.get("source_aliases", ()), label]))
+            state["evidence_ids"] = list(dict.fromkeys([*state["evidence_ids"], ref]))
+        else:
+            notices.append(("ambiguous_sample_alias", f"别名「{label}」没有唯一的状态或等同依据，未自动合并。",
+                            {"record": {"evidence_ids": [ref]}}))
 
 
 def missing_sample_labels(record, axes):
