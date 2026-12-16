@@ -324,6 +324,10 @@ def ground_paper_results(
                             )
                             if grounded:
                                 result = {**result, **grounded}
+                                if fit and len(targets) == 1:
+                                    target = next(iter(targets))
+                                    if _prose_label(target).search(_number_text(anchor["quote"])):
+                                        result["fit_result"] = {**result["fit_result"], "_verified_target": target}
                 if not reason:
                     checked, reason = _ground_result(result, observation, run, samples, sources, tables)
             except (InvalidOperation, OverflowError):
@@ -659,6 +663,7 @@ def _ground_prose(
                 clause_start = max(clause_start, start)
                 scope = text[clause_start:max(label.end(), span.end)]
                 reported_subject = subject
+                process_level = False
                 subject_source_valid = not invalid_subject_source
                 process = _prose_process_matches(text, spans, start, statement_start, process_durations)
                 if _contradicts_local_condition(
@@ -728,6 +733,12 @@ def _ground_prose(
                 if not subject_source_valid:
                     reason = "所引对象不在紧邻的原文块中。"
                     continue
+                if (reported_subject and owner is None and not state_scope and len(group) == 1
+                        and _process_condition_scope(text, spans, start, statement_start, observation, run, samples)
+                        and mentions_reported_subject(text, subject)
+                        and all(mentions_reported_subject(samples[key][1]["reported_name"], subject)
+                                for key in run["sample_state_ids"])):
+                    owner = subject_name
                 if reported_subject and owner != subject_name:
                     continue
                 if own_keys and owner not in own_keys and any(
@@ -746,8 +757,13 @@ def _ground_prose(
                             factor.fullmatch(_compact(relation.state_factor)) for factor in factors
                         )
                     ):
-                        reason = "所引分句不能区分同批次的样品状态。"
-                        continue
+                        process_level = (len(group) == 1 and owner not in own_keys | other_keys
+                                         and _process_condition_scope(
+                                             text, spans, start, statement_start, observation, run, samples,
+                                         ))
+                        if not process_level:
+                            reason = "所引分句不能区分同批次的样品状态。"
+                            continue
                 if measured and (
                     _ESTIMATE.search(scope) or re.search(r"拟合|计算|\b(?:fit|calculated)\b", scope, re.I)
                     or "fit_result" in result or _ESTIMATE.search(run.get("run_type", ""))
@@ -796,12 +812,14 @@ def _ground_prose(
                             text, quote.start(), quote.end(),
                         ):
                             quantity[field] = literal
-                matched[span.value_span_id] = quantity, reported_subject
+                matched[span.value_span_id] = quantity, reported_subject, process_level
 
     if len(matched) != 1:
         return {}, reason if not matched else "引文同时命中多个原文数值位置。"
-    value_span_id, (quantity, reported_subject) = next(iter(matched.items()))
+    value_span_id, (quantity, reported_subject, process_level) = next(iter(matched.items()))
     source_text = {**anchor, "value_span_id": value_span_id}
+    if process_level:
+        source_text["_submitted_state"] = observation["sample_state_id"]
     if subject != reported_subject:
         if reported_subject:
             source_text["subject"] = reported_subject
@@ -812,7 +830,39 @@ def _ground_prose(
         f"{reported_subject} · {metric}"
         if reported_subject and not _prose_label(reported_subject).search(_number_text(metric)) else metric
     )
-    return {"source_text": source_text, "metric_id": name, "value": quantity}, ""
+    return {"source_text": source_text, "metric_id": name, "value": quantity,
+            **({"sample_state_id": None} if process_level else {})}, ""
+
+
+def _process_condition_scope(text, spans, start, end, observation, run, samples):
+    """同批过程仅在同句有明确的测点条件、没有状态或组别竞争时按实验保留。"""
+    ids = run["sample_state_ids"]
+    if (observation["observation_type"] != "quantitative_measurement" or len(ids) < 2
+            or any(observation.get(key) for key in ("fit_result", "series_set_id", "ordered_species_pair"))
+            or len({samples[key][1]["sample_batch_id"] for key in ids}) != 1):
+        return False
+    prefix = text[start:end]
+    if (re.search(r"对照|分别|相比|\b(?:versus|respectively|control)\b", prefix, re.I)
+            or any(mentions_reported_subject(prefix, label) for key in ids
+                   for label in (samples[key][0], *samples[key][1].get("source_aliases", ())))):
+        return False
+    anchored = False
+    for name, condition in observation["conditions"].items():
+        if not isinstance(condition.get("value"), (int, float)):
+            continue
+        unit = _unit_key(condition.get("unit_raw", condition.get("unit")))
+        if not unit and not mentions_reported_subject(prefix, name):
+            return False
+        candidates = [span for span in spans if start <= span.start < span.end <= end
+                      and _unit_key(span.quantity["unit_raw"]) == unit]
+        if not candidates:
+            return False
+        nearest = candidates[-1].quantity
+        if (nearest.get("value") != condition["value"] or "operator" in nearest
+                or "uncertainty" in nearest or "operator" in condition):
+            return False
+        anchored |= unit in _DURATION_UNITS or mentions_reported_subject(prefix, name)
+    return anchored
 
 
 def _local_species_assignment(text, quote, span, metric_pattern, species):
@@ -945,6 +995,21 @@ def _contradicts_local_condition(text, spans, start, end, observation, run):
     for name, condition in conditions.items():
         if not name.strip() or not isinstance(condition.get("value"), (int, float)) or "operator" in condition:
             continue
+        # 一句中可重复报告多个过程测点，不能只因较早的时长也出现在句中就接受错配。
+        unit = _unit_key(condition.get("unit_raw", condition.get("unit")))
+        if unit in _DURATION_UNITS and name in observation["conditions"]:
+            process = re.sub(r"(?:时间|时长|duration|time)$", "", name, flags=re.I).strip()
+            if process and process != name:
+                pattern = re.compile(_prose_label(process).pattern + r"\s*(?:为|持续|for\b|at\b)?\s*$", re.I)
+                times = [span for span in preceding if _unit_key(span.quantity["unit_raw"]) == unit
+                         and pattern.search(text, start, span.start)]
+                if times:
+                    point = times[-1]
+                    tail = text[point.end:end]
+                    if (point.quantity["kind"] == "scalar" and point.quantity["value"] != condition["value"]
+                            and not re.match(r"\s*(?:[,、/]|and\b|和|及)\s*[+−-]?\d", tail, re.I)
+                            and (len(times) > 1 or re.fullmatch(r"\s*(?:后|时|later\b)?\s*[,，]?\s*", tail, re.I))):
+                        return True
         labels = list(_prose_label(name).finditer(text, start, end))
         if len(labels) != 1:
             continue

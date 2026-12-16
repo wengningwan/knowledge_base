@@ -17,7 +17,7 @@ from yuxi.knowledge.paper_grounding import (
     same_reported_unit,
     source_value_spans,
 )
-from yuxi.knowledge.paper_observation_merge import grounded_observation_members
+from yuxi.knowledge.paper_observation_merge import grounded_observation_members, reported_conditions_key
 from yuxi.knowledge.paper_sources import reported_sample_names
 
 type Position = tuple[str, int, int]
@@ -252,7 +252,12 @@ def _disagreement(
         return "候选量名与清单量名不一致。"
     sample = observation.get("sample_state_id")
     entity = member.get("entity_id") or observation.get("entity_id")
-    if entry.get("sample_state_id") is not None and entry["sample_state_id"] != sample:
+    process_result = (
+        sample is None and entry.get("sample_state_id") == anchor.get("_submitted_state")
+        and anchor.get("_submitted_state") and not rejected and entry.get("conditions")
+        and reported_conditions_key(entry["conditions"]) == reported_conditions_key(observation["conditions"])
+    )
+    if entry.get("sample_state_id") is not None and entry["sample_state_id"] != sample and not process_result:
         return "候选样品状态与清单不一致。"
     if entry.get("entity_id") is not None and entry["entity_id"] != entity:
         return "候选物质与清单不一致。"

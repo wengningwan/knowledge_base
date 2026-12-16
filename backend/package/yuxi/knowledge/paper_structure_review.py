@@ -99,16 +99,18 @@ def paper_validation_issues(
 def add_reported_conflicts(facts, runs, sources, conflicts):
     """核对原文明示的两种说法，给同一冲突合并出处与校对入口。"""
     for item in conflicts:
-        run_id = item["run_id"]
+        run_id = item.get("run_id")
         run = runs.get(run_id)
-        if run is None:
+        if run_id is not None and run is None:
             continue
         anchors = {}
         ranges = []
         first_cell = None
         for claim in item["claims"]:
             ref = claim["evidence_ids"][0]
-            if ref not in run["evidence_ids"] and not any(
+            if ref not in sources:
+                break
+            if run and ref not in run["evidence_ids"] and not any(
                 ref in sources[parent].get("attribution_refs", ()) for parent in run["evidence_ids"]
             ):
                 break
@@ -171,6 +173,9 @@ def add_reported_conflicts(facts, runs, sources, conflicts):
 def add_result_disagreements(facts, record):
     """把同一实验对象、条件和指标下来自不同位置的矛盾标量归为一次来源复核。"""
     groups = defaultdict(list)
+    batches = {s["sample_state_id"]: s["sample_batch_id"] for s in record["sample_states"]}
+    single_batch = {run["run_id"] for run in record["experiment_runs"]
+                    if len({batches[key] for key in run["sample_state_ids"]}) == 1}
     aliases = {s["sample_state_id"]: {_raw_key(label) for label in reported_sample_names(s)}
                for s in record["sample_states"]}
     aliases.update({
@@ -184,6 +189,8 @@ def add_result_disagreements(facts, record):
         ) if k in obs}
         direct = {key: obs[key] for key in ("temperature", "pressure", "loading") if key in obs}
         scope["conditions"] = reported_conditions_key({**obs["conditions"], **direct})
+        if re.fullmatch(r"(?:本文)?(?:测量|测定|实测)(?:值|结果)?|measured|experimental", scope.get("data_origin") or "", re.I):
+            scope.pop("data_origin")
         for member in obs.get("results", [obs]):
             value = member.get("value", {})
             metric = (member.get("source_text") or {}).get("metric") or member.get("metric_id")
@@ -195,7 +202,8 @@ def add_result_disagreements(facts, record):
             if subject and any(_raw_key(subject) in aliases.get(key, ())
                                for key in (scope.get("sample_state_id"), entity)):
                 subject = None
-            if not (entity or subject or scope.get("sample_state_id") or scope.get("sample_state_ids")):
+            if not (entity or subject or scope.get("sample_state_id") or scope.get("sample_state_ids")
+                    or obs["run_id"] in single_batch and scope["conditions"]):
                 continue
             if not _raw_key(metric):
                 continue
@@ -533,8 +541,18 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
         )
         facts.setdefault(identity, finding)
 
+    # 保留覆盖索引中的逐格坐标，校对时只解决一次共同的整表归属问题。
+    unmapped = {gap["evidence_id"]: gap for gap in table_gaps if gap.get("unmapped")}
+    for ref, gap in unmapped.items():
+        facts["mapping", ref] = {
+            "kind": "gap", "issue_type": "unresolved_table_evidence", "message": gap["reason"],
+            "field": {"target": "evidence", "name": "数表的实验归属与行列用途"},
+            "run_id": gap.get("run_id"), "evidence_ids": [ref],
+        }
     for gap in table_gaps:
         ref, row, column = gap["evidence_id"], gap.get("row"), gap.get("column")
+        if ref in unmapped and gap["reason"] == unmapped[ref]["reason"] and not gap.get("manual"):
+            continue
         metric, raw = gap.get("metric", "").strip(), gap.get("raw_value", "")
         point = row is not None and column is not None
         message = gap["reason"]
@@ -582,12 +600,14 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             "message": f"「{figure}」仍缺少可核实的图轴与原文对应关系。",
         }
     for item in review_candidates or ():
-        _add_review_candidate(item, facts, sources, entries)
+        if "row" in item and item["evidence_ids"][0] in unmapped:
+            continue
+        _add_review_candidate(item, facts, sources, entries, source_spans)
     _link_missing_fields(record, sources, entries, facts, diagnostic)
     return facts, list(diagnostics.values())
 
 
-def _add_review_candidate(item, facts, sources, entries):
+def _add_review_candidate(item, facts, sources, entries, source_spans):
     """保留已定位原值，并按实际原文范围及字段身份归并候选。"""
     refs = list(dict.fromkeys(ref for ref in item["evidence_ids"] if ref in sources))
     if not refs or not item["name"].strip():
@@ -629,8 +649,13 @@ def _add_review_candidate(item, facts, sources, entries):
         if not raw and not any(_metric_key(name) in _metric_key(sources[ref]["quote"]) for ref in refs):
             return
         location = next(iter(positions)) if len(positions) == 1 else None
+        if span_id := item.get("value_span_id"):
+            span = _value_spans(primary_ref, sources[primary_ref], source_spans).get(span_id)
+            if span and _raw_key(span["raw_text"]) == _raw_key(raw):
+                offset = sources[primary_ref]["start_char"]
+                location = offset + span["start"], offset + span["end"]
         scope = (item.get("sample_state_id"), tuple(sorted(item.get("sample_state_ids", ()))),
-                 item.get("entity_id"), json.dumps(item.get("conditions", {}), sort_keys=True))
+                 item.get("entity_id"), json.dumps(reported_conditions_key(item.get("conditions", {})), sort_keys=True))
         identity = ("candidate", target, _metric_key(name), _metric_key(subject), _raw_key(raw), run_id,
                     location or tuple(refs), scope)
         if location and not any(scope[:3]) and not item.get("conditions"):
@@ -646,16 +671,20 @@ def _add_review_candidate(item, facts, sources, entries):
                     and _raw_key(field.get("raw_text", "")) == _raw_key(raw)
                     and entry.get("run_id") == run_id):
                 other = entry.get("scope", (None, (), None, "{}"))
-                if other == scope and (location and entry.get("location") == location
-                                       or set(refs).intersection(entry["evidence_ids"])):
+                if other == scope and entry.get("location") == location and (
+                    location or set(refs).intersection(entry["evidence_ids"])
+                ):
                     found.append(entry)
-                elif (location and location == entry.get("location") and run_id and raw and subject
-                      and "scope" in entry and scope[:3] == other[:3] and "{}" in (scope[3], other[3])):
+                elif (location and location == entry.get("location") and run_id and raw
+                      and ("scope" in entry or entry["issue_type"] == "unresolved_paper_fact")
+                      and all(not a or not b or a == b for a, b in zip(scope[:3], other[:3], strict=True))
+                      and (scope[3] == other[3] or "{}" in (scope[3], other[3]))):
                     compatible.append(entry)
         if not found and len(compatible) == 1:
             found = compatible
-            if scope[3] != "{}":
-                found[0]["scope"] = scope
+            old = found[0].get("scope", (None, (), None, "{}"))
+            subjects = tuple(a or b for a, b in zip(scope[:3], old[:3], strict=True))
+            found[0]["scope"] = (*subjects, old[3] if scope[3] == "{}" else scope[3])
     if found:
         for entry in found:
             entry["evidence_ids"] = list(dict.fromkeys([*entry["evidence_ids"], *refs]))

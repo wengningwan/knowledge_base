@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v15"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v16"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -255,6 +255,10 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
             },
         },
     }
+    if "document" in fields:
+        conflict = internal_items["reported_conflicts"]
+        conflict["required"].remove("run_id")
+        del conflict["properties"]["run_id"]
     properties = {
         name: (
             {"type": "array", "items": internal_items[name]}
@@ -371,6 +375,8 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
 
     include(properties)
     optional_lists = {"sample_tables", "sample_matrices", "sample_aliases", "non_result_values", "excluded_sources"}
+    if "observations" not in fields:
+        optional_lists.add("reported_conflicts")
     return {
         "type": "object", "properties": properties,
         "required": [name for name in properties if name not in optional_lists],
@@ -421,6 +427,18 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
         child_field = _INDEPENDENT_MEMBERS.get(name)
         for index, item in enumerate(candidate, 1):
             location = f"{stage} 的 {name} 第 {index} 条"
+            if name in {"table_mappings", "result_inventory"} and isinstance(item, dict):
+                # 只处理可省略的主体引用。列状态中的 null 表示比较列，必须原样保留。
+                references = {"entity_id", "sample_state_id"} if name == "result_inventory" else {"entity_id"}
+                item = {key: field for key, field in item.items() if field is not None or key not in references}
+                if name == "table_mappings" and isinstance(item.get("curve_bindings"), list):
+                    curve_shape = shape["items"]["properties"]["curve_bindings"]["items"]
+                    curve_validator = Draft202012Validator({**curve_shape, "$defs": schema["$defs"]})
+                    valid = [binding for binding in item["curve_bindings"]
+                             if curve_validator.is_valid(binding) and not evidence_references(binding) - source_ids]
+                    if len(valid) != len(item["curve_bindings"]):
+                        notices.append(("invalid_curve_binding", f"{location}的部分曲线绑定无效，继续核对原表。"))
+                        item = {**item, "curve_bindings": valid}
             if entity_fields is not None and isinstance(item, dict) and item.keys() - entity_fields.keys():
                 item = {key: field for key, field in item.items() if key in entity_fields}
                 notices.append(("invalid_entity_field", f"{location}包含模板以外的物质字段，已忽略多余字段。"))

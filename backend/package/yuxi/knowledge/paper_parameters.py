@@ -105,7 +105,7 @@ def project_parameters(paper: dict, edits: dict, *, export: bool = False) -> dic
         ]
         if export:
             if custom:
-                target["custom_parameters"] = custom
+                target.setdefault("custom_parameters", []).extend(custom)
         else:
             records[key] = {"labels": labels, "custom": custom, "original_values": original_values}
     if any(key.startswith("sample_batches/") for key in entries):

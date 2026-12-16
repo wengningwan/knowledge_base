@@ -161,12 +161,15 @@ def reconcile_source_positions(index, groups, facts, comparisons, report, table_
 def _field_positions(record, sources):
     """仅由字段的已核对单元格或唯一字面值确定非结果用途，禁止用整个段落代替。"""
     positions = {}
-    for collection, role in (("sample_batches", "preparation"), ("sample_states", "sample"),
+    for collection, role in (("chemical_entities", "condition"), ("sample_batches", "preparation"),
+                             ("sample_states", "sample"),
                              ("synthesis_routes", "preparation"), ("experiment_runs", "condition"),
                              ("observations", "condition"), ("series_sets", "series")):
         for parent in record[collection]:
             for item in (parent, *parent.get("operations", ())):
                 for path, proof in item.get("field_evidence", {}).items():
+                    if collection == "chemical_entities" and not path.startswith("/custom_parameters/"):
+                        continue
                     if collection == "observations" and not path.startswith("/conditions/"):
                         continue
                     for ref, cell in proof.get("table_cells", {}).items():

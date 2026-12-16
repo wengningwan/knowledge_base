@@ -39,10 +39,13 @@ def table_grid(text: str, start: int, end: int) -> TableGrid | None:
         depth = 1
         if len(rows) >= 3 and len(rows[0]) >= 3 and all(len(row) == len(rows[0]) for row in rows):
             top, sub = [[block[a:b].strip() for a, b in row] for row in rows[:2]]
-            axis = [re.fullmatch(r"[+−-]?\d+(?:\.\d+)?\s*([a-zA-Z°℃%μ]+)", label) for label in sub[1:]]
+            axis = [re.fullmatch(
+                r"[<>≤≥]?\s*[+−-]?\d+(?:\.\d+)?(?:\s*[-~～–—至]\s*[<≤]?\s*[+−-]?\d+(?:\.\d+)?)?\s*([a-zA-Z°℃%μ]+)",
+                label,
+            ) for label in sub[1:]]
             axis_header = (all(axis) and len({match[1] for match in axis}) == 1 and not any(top[2:])
                            and len(set(sub[1:])) == len(sub) - 1 and len(rows) >= 4)
-            named_header = all(re.search(r"[^\W\d_]", label) and not re.match(r"^[<>±+−\d.-]", label)
+            named_header = all(re.search(r"[^\W\d_]", label) and not re.match(r"^[<>≤≥±+−\d.-]", label)
                                for label in sub[1:])
             # 管道表丢失 colspan 时，要求空行名、连续子标题和下方有具名数据行同时成立。
             if (top[0] and top[1] and "" in top[2:] and not sub[0]
