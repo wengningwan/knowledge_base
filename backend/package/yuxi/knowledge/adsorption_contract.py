@@ -31,6 +31,8 @@ REGISTRIES = {
 }
 _BATCH_MAPS = {"temperature_by_sample", "per_sample_values"}
 _DYNAMIC_MAPS = _BATCH_MAPS | {
+    # 表格分量按整数列号索引，已绑定的轴值不参与批次编号重绑或引用遍历。
+    "_axes",
     "pdf_page_to_printed_page", "factor_assignments", "parameter_definitions", "model_parameters",
     "reported_background_values", "fit_quality_summary", "result_details", "baseline_measurements",
 }
