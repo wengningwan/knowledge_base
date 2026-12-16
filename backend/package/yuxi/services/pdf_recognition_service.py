@@ -444,7 +444,9 @@ async def _resolve_figures(result, file_path, executor, pages, control, figure_c
         boxes.update({key: candidates[key]["bbox"] for key in targets if candidates.get(key, {}).get("data")})
         for key in targets.keys() & locations.keys():
             if key not in boxes:
-                sources.setdefault(key, {})["location_failure"] = "原生对象未能确认完整边界"
+                sources.setdefault(key, {})["location_failure"] = (
+                    candidates.get(key, {}).get("reason") or "原生对象未能确认完整边界"
+                )
                 continue
             box = boxes[key]
             if any(
