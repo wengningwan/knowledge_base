@@ -7,11 +7,16 @@ import unicodedata
 from collections import Counter, defaultdict
 
 from yuxi.knowledge.adsorption_contract import evidence_references, field_pointer
-from yuxi.knowledge.paper_grounding import is_loss_temperature, mentions_reported_subject, source_value_spans
+from yuxi.knowledge.paper_grounding import (
+    is_loss_temperature,
+    mentions_reported_subject,
+    same_reported_unit,
+    source_value_spans,
+)
 from yuxi.knowledge.paper_sample_tables import sample_axis
 from yuxi.knowledge.paper_sources import compact_source, reported_figure_ids
 from yuxi.knowledge.structure_tables import table_grid
-from yuxi.knowledge.table_observations import table_columns, table_rows
+from yuxi.knowledge.table_observations import read_reported_quantity, table_columns, table_rows
 
 
 def scan_paper_sources(refs, sources):
@@ -192,7 +197,28 @@ def _field_positions(record, sources):
                             continue
                         start = source["start_char"] + source["quote"].index(literal)
                         positions["", start, start + len(literal)] = role
+                        if role == "condition" and path.startswith("/conditions/"):
+                            if point := _condition_position(start, token, value):
+                                positions["", *point] = role
     return positions
+
+
+def _condition_position(start, name, value):
+    """只核销由条件名和完整标量组成的唯一短语，保留单位和比较限定。"""
+    raw = value["raw_text"]
+    unit = value.get("unit_raw", value.get("unit"))
+    if not name.strip() or not unit or type(value.get("value")) not in (int, float):
+        return None
+    match = re.match(rf"\s*{re.escape(name.strip())}\s*(?:为|是|=|[:：]|of|was|is)?\s*", raw, re.I)
+    if not match:
+        return None
+    number = raw[match.end():].rstrip()
+    quantity = read_reported_quantity(number)
+    if (not quantity or quantity.get("value") != value["value"]
+            or quantity.get("operator") != value.get("operator") or not same_reported_unit(quantity["unit_raw"], unit)):
+        return None
+    offset = start + match.end()
+    return offset, offset + len(number)
 
 
 def _result_number(span, text):
@@ -411,18 +437,19 @@ def unchecked_result_values(groups, quantities, entries, record, sources, restat
                 if source["quote"].count(literal) != 1:
                     continue
                 offset = source["quote"].index(literal)
+                start = source["start_char"] + offset
                 proof = item.get("field_evidence", {}).get(field_pointer("conditions", name), {})
+                if point := _condition_position(start, name, value):
+                    covered.add(point)
                 if (ref in proof.get("evidence_ids", []) or is_loss_temperature(
                     item.get("metric_id", ""), literal, item.get("result", ""), item["conditions"],
                 )):
-                    start = source["start_char"] + offset
                     covered.add((start, start + len(literal)))
                     continue
                 if not name.strip() or not re.search(
                     rf"{re.escape(name.strip())}\s*(?:为|是|=|[:：]|of|was|is)?\s*$", source["quote"][:offset], re.I,
                 ):
                     continue
-                start = source["start_char"] + offset
                 covered.add((start, start + len(literal)))
     covered.update((left, right) for ref, left, right in _field_positions(record, sources) if not ref)
     pending = {}

@@ -490,6 +490,12 @@ def table_named_in_sources(table: dict, refs, sources: dict) -> bool:
     return next(_table_mentions(table, refs, sources), None) is not None
 
 
+def table_named_in_text(table: dict, text: str) -> bool:
+    """比较唯一表号，不把模型说明当作证据。"""
+    number = _table_number(table)
+    return number is not None and number == _exhibit_id(text, "table")
+
+
 def matching_reported_materials(entity, materials):
     """用相同原文名称和共享出处确认物质登记对应的材料。"""
     if not entity or not (name := _key(entity["reported_name"])):
@@ -743,6 +749,11 @@ def _sample_baseline_cells(text, factors):
         label, embedded_unit, basis = _baseline_heading(name, {unit})
         if embedded_unit and _unit_key(embedded_unit) != unit:
             continue
+        if not basis:
+            for gap in re.finditer(r"\s+(?=[<>≤≥\d.])", label):
+                if _interval_axis([label[gap.end():]]):
+                    label, basis = label[:gap.start()], label[gap.end():]
+                    break
         key = _key(label)
         if basis:
             key = f"{key}({_key(basis)})"
@@ -759,12 +770,15 @@ def _sample_baseline_cells(text, factors):
                 continue
             metric, unit, basis = _baseline_heading(raw, units)
             interval = read_reported_quantity(basis or metric)
-            if not basis and interval and interval["unit_raw"] and index in carried:
+            dimension = interval and interval["unit_raw"]
+            if not dimension and (bounds := _interval_axis([basis or metric])):
+                dimension = bounds[0]["unit"]
+            if not basis and dimension and index in carried:
                 prior_metric, prior_unit, prior_dimension = carried[index]
-                if _unit_key(interval["unit_raw"]) == prior_dimension:
+                if _unit_key(dimension) == prior_dimension:
                     metric, unit, basis = prior_metric, prior_unit, raw
-            if basis and interval and interval["unit_raw"]:
-                next_carried[index] = metric, unit, _unit_key(interval["unit_raw"])
+            if basis and dimension:
+                next_carried[index] = metric, unit, _unit_key(dimension)
             labels[index] = _key(metric), unit, basis
         carried = next_carried
         matches = defaultdict(list)
@@ -1079,6 +1093,17 @@ def _project_table(
     horizontal_rows = _recover_horizontal_rows(mapping, rows, grid, headers, states, batches)
     if horizontal_rows:
         condition_columns, row_bindings = [], []
+    elif mapping.get("_axes"):
+        # 表头提供分档，同行原格提供读数。只有核实过的独立子列可消除重复声明。
+        counts = Counter(condition_columns)
+        qualified = {
+            column for column, axis in mapping["_axes"].items()
+            if axis and axis["role"] == "condition" and axis["separator"] is None
+            and column in result_columns and counts[column] == 1
+            and column != mapping.get("sample_state_by_condition_column")
+            and column != (row_condition or {}).get("column")
+        }
+        condition_columns = [column for column in condition_columns if column not in qualified]
     implicit_metric = False
     if metric is None and row_condition:
         column = row_condition["column"]
@@ -1138,7 +1163,10 @@ def _project_table(
         )
         if recovered_state is not None:
             states[recovered_state["sample_state_id"]] = recovered_state
-    sample_names = _sample_factors(states, batches, [headers[column] for column in conditions], ref)
+    mentions = list(_table_mentions(sources[ref], run["evidence_ids"], sources))
+    sample_names, unclear_ordinal = _sample_factors(
+        states, batches, [headers[column] for column in conditions], ref, mentions,
+    )
     distinct_axis = _has_state_axis(sample_names)
     column_states, unresolved_columns = {}, set()
     for column in results:
@@ -1191,8 +1219,18 @@ def _project_table(
     row_labels = {index: label for index, label in row_labels.items() if index in selected_rows}
     comparison_rows = {row for row, (_, _, label, _) in row_labels.items() if _RELATIVE_CHANGE_LABEL.search(label)}
     comparisons = _row_comparisons(comparison_rows, row_labels, rows, grid, results, headers)
-    mentions = list(_table_mentions(sources[ref], run["evidence_ids"], sources))
     divided = len(states) > 1 and _divided_by_sample(mentions)
+    # 单一登记状态也可能只对应序列中的一个测点。同行能证实的状态优先，其余点只保留实验和条件。
+    point_state = (
+        len(states) == 1 and len(conditions) == 1 and _cycle_axis(headers[conditions[0]], mentions)
+        and sample is None and state_column is None and metric is None and "sample_scope" not in mapping
+        and not (column_states or unresolved_columns or invalid or unmapped or row_bindings or bindings)
+        and (unclear_ordinal or any(factors for _, factors in sample_names.values()))
+        and _experiment_condition_table(
+            headers, [rows[index] for index in sorted(selected_rows)], conditions, ignored, sample_names,
+            mentions, single_batch=True,
+        )
+    )
     if (
         "sample_scope" not in mapping and len(states) > 1 and results and mentions and not divided
         and not (invalid or unmapped or metric is not None or sample is not None or state_column is not None
@@ -1329,8 +1367,11 @@ def _project_table(
             sample is None and all((mapping.get("_axes", {}).get(col) or {}).get("role") == "sample" for col in results)
         ):
             sample_name = row[sample] if sample is not None else None
-            sample_id, resolved = _sample_for_row(sample_names, row_conditions, sample_name)
-            if not resolved or (mapping.get("sample_scope") == "state" or distinct_axis) and sample_id is None:
+            if unclear_ordinal and sample_name is None:
+                sample_id, resolved = None, False
+            else:
+                sample_id, resolved = _sample_for_row(sample_names, row_conditions, sample_name)
+            if not resolved and not point_state:
                 row_error = "同行条件或样品列无法对应唯一的样品状态。"
 
         if (not row_error and sample_id is None and not (column_states or unresolved_columns)
@@ -1786,6 +1827,13 @@ def _divided_by_sample(passages):
     return any(divided_by_sample.search(passage) for passage in passages)
 
 
+def _cycle_axis(heading, passages):
+    """只认明确循环表头，其他次数列还须有循环实验正文。"""
+    return bool(re.search(r"循环次数|周期数|轮次|\bcycles?\b", heading.name, re.I)) or (
+        heading.name.endswith("次数") and any("循环" in text for text in passages)
+    )
+
+
 def _experiment_condition_table(headers, rows, conditions, ignored, samples, passages, *, single_batch):
     """核对原表是由同一实验正文中的条件区分的观测序列。"""
     if len(rows) < 2 or not conditions or _divided_by_sample(passages):
@@ -1818,9 +1866,7 @@ def _experiment_condition_table(headers, rows, conditions, ignored, samples, pas
             heading = headers[column]
             levels = [row[index] for row in values]
             elapsed = re.search(r"(?:运行|累计|经过)(?:时间|天数|时长)|\b(?:elapsed time|time on stream)\b", heading.name, re.I)
-            cycles = re.search(r"循环次数|周期数|\b(?:cycles?|cycle number)\b", heading.name, re.I)
-            if ((elapsed or cycles or heading.name.endswith("次数") and any("循环" in text for text in passages))
-                    and all(a < b for a, b in zip(levels, levels[1:]))):
+            if (elapsed or _cycle_axis(heading, passages)) and all(a < b for a, b in zip(levels, levels[1:])):
                 return True
     return any(continuing.search(passage) for passage in passages) and len(set(values)) == len(values) and any(
         len({row[index] for row in values}) > 1
@@ -2360,9 +2406,10 @@ def _state_labels(state):
     }
 
 
-def _sample_factors(states, batches, columns, ref):
+def _sample_factors(states, batches, columns, ref, mentions):
     """将目录因素对应到唯一原文表头，登记可核对的序次。"""
     samples = {}
+    unclear_ordinal = False
     leaves = Counter(_key(column.names[-1]) for column in columns)
     for sample_id, state in states.items():
         batch = batches[state["sample_batch_id"]]
@@ -2377,16 +2424,21 @@ def _sample_factors(states, batches, columns, ref):
             if factor := known.get(name) or (known.get(leaf) if leaves[leaf] == 1 else None):
                 factors[name] = factor
                 continue
-            if not leaf.endswith("次数") or ref not in state["evidence_ids"]:
+            if ref not in state["evidence_ids"] and len(states) != 1:
                 continue
-            phase = leaf.removesuffix("次数")
-            if phase and phase in _key(state["reported_name"]):
-                ordinals = set(re.findall(r"第([1-9]\d*)次", _key(state["reported_name"])))
-                if len(ordinals) == 1:
-                    ordinal = ordinals.pop()
-                    factors[name] = {"value": int(ordinal), "unit": None, "raw_text": f"第{ordinal}次"}
+            label = " ".join(filter(None, (state["reported_name"], state.get("state"))))
+            if _cycle_axis(column, mentions) or leaf.endswith("次数") and leaf[:-2] and leaf[:-2] in _key(label):
+                ordinals = re.findall(r"第\s*([1-9]\d{0,8})\s*(?:次|轮|周期)", label)
+                ordinals += re.findall(r"\bcycle\s*(?:no\.?\s*)?(\d{1,9})\b", label, re.I)
+                ordinals += re.findall(r"\b(\d{1,9})(?:st|nd|rd|th)\s+cycle\b", label, re.I)
+                if re.search(r"(?:第\s*一|首)(?:次|轮|周期)|\bfirst cycle\b", label, re.I):
+                    ordinals.append("1")
+                if len(set(ordinals)) == 1:
+                    factors[name] = {"value": int(ordinals[0]), "unit": None, "raw_text": label}
+                elif len(states) == 1 and re.search(r"第.+?(?:次|轮|周期)|首轮|末轮|\bcycles?\b", label, re.I):
+                    unclear_ordinal = True
         samples[sample_id] = labels, factors
-    return samples
+    return samples, unclear_ordinal
 
 
 def _condition_state(column, conditions, headers, samples, values, record, run, states, ref, row, *, suffix):

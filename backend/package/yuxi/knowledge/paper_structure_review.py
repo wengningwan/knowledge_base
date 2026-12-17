@@ -20,7 +20,7 @@ from yuxi.knowledge.paper_grounding import (
 from yuxi.knowledge.paper_observation_merge import reported_conditions_key
 from yuxi.knowledge.paper_sources import reported_figure_ids, reported_sample_names
 from yuxi.knowledge.structure_tables import table_grid
-from yuxi.knowledge.table_observations import table_rows
+from yuxi.knowledge.table_observations import table_named_in_sources, table_named_in_text, table_rows
 
 _FIT_TARGETS = {"model_parameters", "fit_quality_summary"}
 _RESULT_TARGETS = {*_FIT_TARGETS, "observations", "conditions", "result_details"}
@@ -38,6 +38,24 @@ def retain_reported_missing(record: dict, sources: dict) -> None:
             absence.search(sources[ref]["quote"]) for ref in item.get("evidence_ids", ())
         )
     ]
+    runs = {run["run_id"]: run["evidence_ids"] for run in record["experiment_runs"]}
+    own_tables = [
+        sources[entry["evidence_id"]] for entry in record["evidence"]
+        if entry["extraction_origin"] == "table" and entry["provenance_scope"] == "this_work"
+        and entry["evidence_id"] in sources
+    ]
+    unavailable = re.compile(r"未(?:提供|给出|列出)的(?=\s*(?:表|table)\s*[a-z]?\d)", re.I)
+    for item in record["missing_information"]:
+        refs = runs.get(item["record_id"])
+        if (not refs or item["status"] != "needs_review" or not unavailable.search(item["reason"])
+                or any(absence.search(sources[ref]["quote"]) for ref in item.get("evidence_ids", ()))):
+            continue
+        # 仅撤去批次可见性推断，保留取值冲突和原始引用。
+        matches = [table for table in own_tables if table_named_in_text(table, item["reason"])]
+        if len(matches) == 1 and table_named_in_sources(matches[0], refs, sources):
+            text = matches[0]["quote"]
+            if (grid := table_grid(text, 0, len(text))) and grid.rows:
+                item["reason"] = unavailable.sub("", item["reason"])
 
 
 def paper_validation_issues(

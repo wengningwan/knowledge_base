@@ -236,6 +236,7 @@ def ground_paper_results(
         state_factors = item.get("state_factors", {})
         samples[ref] = (item["reported_name"], {
             **batch, "state_factors": state_factors, "source_aliases": item.get("source_aliases", ()),
+            "baseline_measurements": item.get("baseline_measurements", {}),
             "factor_assignments": {**batch["factor_assignments"], **state_factors},
             "state": item.get("state", ""), "parent_state_ids": item.get("parent_state_ids", []),
         })
@@ -247,6 +248,8 @@ def ground_paper_results(
     fit_subjects_by_run = defaultdict(set)
     fit_curves_by_run = defaultdict(set)
     fit_curves_by_source = defaultdict(set)
+    fit_mentions = defaultdict(list)
+    metric_mentions = defaultdict(list)
     for observation in record["observations"]:
         run_id, series_id = observation["run_id"], observation.get("series_set_id")
         for result in observation.get("results", [observation]):
@@ -256,9 +259,19 @@ def ground_paper_results(
             if fit and series_id:
                 fit_curves_by_run[run_id].add(series_id)
                 fit_curves_by_source[run_id, anchor["evidence_id"]].add(series_id)
+                series = series_by_id.get(series_id)
+                if (series and anchor.get("subject") and anchor.get("value_span_id")
+                        and (len(series["series_members"]) == 1 or _fit_series_labels(series, observation)[2])):
+                    fit_mentions[run_id, anchor["evidence_id"]].append((observation, result))
             if subject := anchor.get("subject"):
                 key = "fit" if fit else _name(anchor["metric"], case_sensitive=True)
                 proposed_subjects[run_id, key].add(subject)
+                sample = observation.get("sample_state_id")
+                if (not fit and not series_id and sample and anchor.get("value_span_id")
+                        and _RESPECTIVE.search(anchor["quote"]) and runs[run_id]["sample_state_ids"] == [sample]
+                        and _parallel_metric_subject(anchor, sample, states, batches)):
+                    scope = (run_id, anchor["evidence_id"], sample, subject)
+                    metric_mentions[scope].append((observation, anchor))
     fit_label = re.compile(r"拟合|回归|\b(?:fit(?:ted|ting)?|regression)\b", re.I)
     for run_id, curve_ids in fit_curves_by_run.items():
         kinds = {_name(series_by_id[series_id]["series_kind"]) for series_id in curve_ids if series_id in series_by_id}
@@ -318,9 +331,12 @@ def ground_paper_results(
                             entity = entities.get(result.get("entity_id") or observation.get("entity_id"), {})
                             labels = [entity[field] for field in ("reported_name", "canonical_name", "formula_ascii")
                                       if entity.get(field)]
+                            scope = (run["run_id"], ref, observation.get("sample_state_id"), anchor.get("subject"))
                             grounded, reason = _ground_prose(
                                 anchor, result, observation, run, samples, sources[ref], subjects, subject_source,
                                 entity_names=entity_names, entity_labels=labels,
+                                fit_mentions=fit_mentions.get((run["run_id"], ref), ()) if fit else (),
+                                metric_mentions=metric_mentions.get(scope) if not fit else None,
                             )
                             if grounded:
                                 result = {**result, **grounded}
@@ -568,6 +584,7 @@ class _ReportedAssignment:
 
 def _ground_prose(
     anchor, result, observation, run, samples, source, subjects, subject_source, *, entity_names=(), entity_labels=(),
+    fit_mentions=(), metric_mentions=None,
 ) -> tuple[dict, str]:
     """从同一出处核对引文、量名和对象，读取程序定位的报告原值。"""
     metric, subject = anchor["metric"], anchor.get("subject")
@@ -630,14 +647,18 @@ def _ground_prose(
             relation = _scientific_assignment(text, spans, quote, span, anchor, observation, samples, own_names)
             if not relation and subject_name in entity_keys:
                 relation = _local_species_assignment(text, quote, span, metric_pattern, patterns[subject_name])
+            if relation and entity_labels and subject_name not in entity_keys:
+                continue
+            if (not relation and metric_mentions and not subject_source
+                    and (not entity_labels or any(mentions_reported_subject(metric, name) for name in entity_labels))):
+                baselines = samples[observation["sample_state_id"]][1]["baseline_measurements"]
+                relation = _parallel_metric_assignment(
+                    text, spans, quote, span, anchor, observation, metric_mentions, baselines,
+                )
             labels = [relation.label] if relation else metric_pattern.finditer(text, quote.start(), quote.end())
             for label in labels:
                 group = [span] if relation else _prose_value_group(text, spans, label, span, end)
                 comparison_owner = subject_name if relation else None
-                if relation and entity_labels and subject_name not in {
-                    _name(name, case_sensitive=True) for name in entity_labels
-                }:
-                    continue
                 if not group and subject:
                     comparison_owner = _prose_comparison_subject(text, spans, quote, label, span, subject_name)
                     if comparison_owner:
@@ -740,7 +761,13 @@ def _ground_prose(
                                 for key in run["sample_state_ids"])):
                     owner = subject_name
                 if reported_subject and owner != subject_name:
-                    continue
+                    registered = own_keys | other_keys | known_entities
+                    if (not fit_mentions or owner not in patterns or len(group) != 1 or subject_source
+                            or owner in registered or subject_name in registered
+                            or not _same_fit_phrase(
+                                text, spans, span, patterns, subject_name, owner, observation, result, fit_mentions,
+                            )):
+                        continue
                 if own_keys and owner not in own_keys and any(
                     mentions_reported_subject(text[start:end], name) for name in other_names
                 ):
@@ -832,6 +859,110 @@ def _ground_prose(
     )
     return {"source_text": source_text, "metric_id": name, "value": quantity,
             **({"sample_state_id": None} if process_level else {})}, ""
+
+
+def _same_prose_scope(peer, observation):
+    """仅在曲线、样品与实验条件完全一致时共用正文中的并列关系。"""
+    return all(peer.get(key) == observation.get(key) for key in (
+        "series_set_id", "sample_state_id", "sample_state_ids", "conditions", "temperature", "pressure",
+        "loading", "ordered_species_pair", "condition_context", "composition_basis",
+    ))
+
+
+def _parallel_metric_subject(anchor, sample, states, batches):
+    """并列量名须有明确的登记主体，泛称还需同一出处唯一指向该状态。"""
+    state = states[sample]
+    subject = anchor["subject"]
+    name = re.sub(r"^本(?:文|研究|工作|试验|实验)(?:中)?(?:所用|采用|使用)?的?\s*", "", subject)
+    labels = (state["reported_name"], *state.get("source_aliases", ()))
+    if any(mentions_reported_subject(subject, label) for key, item in states.items() if key != sample
+           for label in (item["reported_name"], *item.get("source_aliases", ()))):
+        return False
+    if any(_name(name, case_sensitive=True) == _name(label, case_sensitive=True) for label in labels):
+        return True
+    owners = {key for key, item in states.items() if anchor["evidence_id"] in item["evidence_ids"]}
+    if owners != {sample} or len(_name(name)) < 2:
+        return False
+    batch = batches[state["sample_batch_id"]]
+    return any(mentions_reported_subject(label, name) for label in (*labels, batch["reported_name"]))
+
+
+def _parallel_metric_assignment(text, spans, quote, span, anchor, observation, mentions, baselines):
+    """同一主体的并列指标必须各有候选，且指标、原值与「分别」的次序完整对应。"""
+    if len(mentions) < 2 or not _RESPECTIVE.search(quote[0]):
+        return None
+    subjects = list(_prose_label(anchor["subject"]).finditer(text, quote.start(), span.start))
+    if len(subjects) != 1:
+        return None
+    start = subjects[0].end()
+    values = [s for s in spans if s.sentence == span.sentence and s.start >= start and s.end <= quote.end()]
+    if span not in values:
+        return None
+    metrics = defaultdict(set)
+    for peer, claim in mentions:
+        if _same_prose_scope(peer, observation):
+            metrics[claim["value_span_id"]].add(claim["metric"])
+    labels = []
+    for value in values:
+        names = metrics.get(value.value_span_id)
+        if not names or len(names) != 1:
+            break
+        label = _prose_label(next(iter(names))).search(text, start, values[0].start)
+        if not label:
+            break
+        link = text[start:label.start()]
+        if not (_PROSE_CONJUNCTION.fullmatch(link) if labels else re.fullmatch(r"\s*的?\s*", link)):
+            return None
+        labels.append(label)
+        start = label.end()
+    if len(labels) < 2 or len({_name(label[0], case_sensitive=True) for label in labels}) != len(labels):
+        return None
+    group = _prose_value_group(text, spans, labels[-1], span, span.sentence[1])
+    if group != values[:len(labels)]:
+        return None
+    unit = span.quantity["unit_raw"]
+    if not unit:
+        # 同一种物质的含量和选择性可能恰好同值，必须由同一样品同一指标的原格确认单位。
+        unit = group[-1].quantity["unit_raw"]
+        metric = _name(anchor["metric"], case_sensitive=True)
+        matches = [value for name, value in baselines.items() if _name(name, case_sensitive=True) == metric]
+        if (not unit or len(matches) != 1 or not same_reported_unit(matches[0]["unit_raw"], unit)
+                or _quantity_numbers(matches[0]) != _quantity_numbers(span.quantity)
+                or matches[0].get("operator") != span.quantity.get("operator")):
+            return None
+    return _ReportedAssignment(labels[group.index(span)], unit)
+
+
+def _same_fit_phrase(text, spans, span, patterns, subject, owner, observation, result, mentions):
+    """只承认同句同一处原文、同曲线和相同条件下其他参数引用的完整主体。"""
+    start, end = span.sentence
+    short = list(patterns[subject].finditer(text, start, end))
+    full = list(patterns[owner].finditer(text, start, end))
+    if (len(short) != 1 or len(full) != 1 or short[0].start() != full[0].start()
+            or short[0].end() >= full[0].end() or full[0].end() > span.start):
+        return False
+    positions = {s.value_span_id for s in spans if s.sentence == span.sentence}
+    entity = result.get("entity_id") or observation.get("entity_id")
+    parameter = _name(result["fit_result"]["name"], case_sensitive=True)
+    metric = _name(result["source_text"]["metric"], case_sensitive=True)
+    matched = False
+    for peer, member in mentions:
+        anchor = member["source_text"]
+        label = _name(anchor["subject"], case_sensitive=True)
+        if anchor["value_span_id"] not in positions or label not in (owner, subject):
+            continue
+        if not _same_prose_scope(peer, observation):
+            return False
+        if (member.get("entity_id") or peer.get("entity_id")) != entity:
+            return False
+        if anchor["value_span_id"] == span.value_span_id:
+            continue
+        if (_name(member["fit_result"]["name"], case_sensitive=True) == parameter
+                or _name(anchor["metric"], case_sensitive=True) == metric):
+            return False
+        if label == owner:
+            matched = True
+    return matched
 
 
 def _process_condition_scope(text, spans, start, end, observation, run, samples):
