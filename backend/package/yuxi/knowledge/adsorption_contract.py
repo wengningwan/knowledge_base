@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v19"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v20"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -182,16 +182,6 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "name": nonempty_text, "runs": {"type": "array", "minItems": 1, "items": inventory_run},
             },
         },
-        "result_inventory": {
-            "type": "object", "required": ["run_id", "evidence_ids", "value_span_id", "metric"],
-            "additionalProperties": False,
-            "properties": {
-                "run_id": record_id_ref, "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
-                "value_span_id": nonempty_text, "metric": nonempty_text, "subject": nonempty_text,
-                "sample_state_id": record_id_ref, "entity_id": record_id_ref,
-                "conditions": schema["$defs"]["paper_run"]["properties"]["conditions"],
-            },
-        },
         "run_details": {
             "type": "object", "required": ["run_id", "evidence_ids"], "additionalProperties": False,
             "properties": {
@@ -317,9 +307,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         "dependentRequired": {"subject_evidence_id": ["subject"]},
         "oneOf": [
             {"required": ["metric", "quote"]},
-            {"required": ["value_span_id"], "not": {"anyOf": [
-                {"required": [field]} for field in ("metric", "quote", "subject", "subject_evidence_id")
-            ]}},
+            {"required": ["value_span_id"], "not": {"required": ["quote"]}},
         ],
     }
     quantity_options = [{"required": ["value"]}, {
@@ -447,11 +435,11 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
         child_field = _INDEPENDENT_MEMBERS.get(name)
         for index, item in enumerate(candidate, 1):
             location = f"{stage} 的 {name} 第 {index} 条"
-            if name in {"table_mappings", "result_inventory"} and isinstance(item, dict):
-                # 只处理可省略的主体引用。列状态中的 null 表示比较列，必须原样保留。
-                references = {"entity_id", "sample_state_id"} if name == "result_inventory" else {"entity_id"}
-                item = {key: field for key, field in item.items() if field is not None or key not in references}
-                if name == "table_mappings" and isinstance(item.get("curve_bindings"), list):
+            if name == "table_mappings" and isinstance(item, dict):
+                # 列状态中的 null 表示比较列，必须原样保留。
+                if item.get("entity_id") is None:
+                    item = {key: field for key, field in item.items() if key != "entity_id"}
+                if isinstance(item.get("curve_bindings"), list):
                     curve_shape = shape["items"]["properties"]["curve_bindings"]["items"]
                     curve_validator = Draft202012Validator({**curve_shape, "$defs": schema["$defs"]})
                     valid = [binding for binding in item["curve_bindings"]
@@ -536,8 +524,26 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                 notices.append(("invalid_sample_state_id", f"{location}使用了程序生成的表格状态编号。",
                                 {"collection": name, "record": item}))
             else:
+                if name in {"table_mappings", "sample_tables", "column_reviews"}:
+                    _normalize_table_indices(item)
+                elif name == "observations":
+                    for member in item.get("results", [item]):
+                        if "source_cell" in member:
+                            _normalize_table_indices(member["source_cell"])
                 result[name].append(item)
     return result, notices
+
+
+def _normalize_table_indices(value):
+    """这些映射中所有数字都是已通过 integer 校验的坐标，JSON 的 1.0 也须能用作下标。"""
+    if not isinstance(value, (list, dict)):
+        return
+    keys = range(len(value)) if isinstance(value, list) else value.keys()
+    for key in keys:
+        if isinstance(value[key], float):
+            value[key] = int(value[key])
+        else:
+            _normalize_table_indices(value[key])
 
 
 def filter_record_references(record: dict, notices: list[Notice]) -> None:

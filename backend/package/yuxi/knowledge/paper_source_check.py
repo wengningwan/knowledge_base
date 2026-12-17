@@ -44,7 +44,7 @@ def scan_paper_sources(refs, sources):
                 measured += sum(bool(s["unit"]) for s in spans)
             else:
                 page["fragment"] = True
-            values = [s for s in spans if s["unit"] or _result_number(s, text)]
+            values = _candidate_values(spans, text)
             if values:
                 quantities[ref] = values
                 page["candidates"] = [s["value_span_id"] for s in values]
@@ -73,6 +73,30 @@ def scan_paper_sources(refs, sources):
         "sample_labels": sum(len(axis["labels"]) for axis in axes.values()),
     }
     return quantities, axes, grids, report, index
+
+
+def unchecked_table_cells(index, refs, sources, mappings, checked, gaps):
+    """从原表位置反查首轮未覆盖的数字格，不依赖模型是否提交过该结果列。"""
+    accounted = {(ref, *position) for ref, facts in checked.items() for _, position, *_ in facts}
+    accounted.update((gap["evidence_id"], gap["row"], gap["column"]) for gap in gaps if "row" in gap)
+    for mapping in mappings:
+        ref = mapping["evidence_ids"][0]
+        labels = {mapping.get("sample_column"), mapping.get("metric_column")}
+        labels.update(set(mapping["condition_columns"]) - set(mapping["result_columns"]))
+        for row, col, *_ in index.get(ref, {}).get("cells", ()):
+            if col in labels and ("result_rows" not in mapping or row in mapping["result_rows"]):
+                accounted.add((ref, row, col))
+    for ref in refs:
+        for row, col, left, right in index[ref].get("cells", ()):
+            if (ref, row, col) in accounted:
+                continue
+            if _numeric_cell(sources[ref]["quote"][left:right]):
+                yield {"evidence_id": ref, "row": row, "column": col, "reason": "原格尚未关联到结果或条件。"}
+
+
+def _numeric_cell(raw):
+    """统一前后两轮表格原值的识别范围。"""
+    return re.match(r"^[<>≤≥≈+−~.-]?\s*\d", re.sub(r"<[A-Za-z/][^>]*>", "", raw).strip(" \t\n$*"))
 
 
 def reconcile_source_positions(index, groups, facts, comparisons, report, table_gaps, record, sources, mappings):
@@ -117,6 +141,8 @@ def reconcile_source_positions(index, groups, facts, comparisons, report, table_
     for mapping in mappings:
         ref = mapping["evidence_ids"][0]
         for row, column, *_ in index.get(ref, {}).get("cells", ()):
+            if "result_rows" in mapping and row not in mapping["result_rows"]:
+                continue
             if column == mapping.get("sample_column"):
                 roles.setdefault((ref, row, column), "sample_label")
             elif column == mapping.get("metric_column"):
@@ -148,7 +174,7 @@ def reconcile_source_positions(index, groups, facts, comparisons, report, table_
                      for key, (left, right) in page.get("spans", {}).items()]
         for row, col, left, right in page.get("cells", ()):
             raw = sources[ref]["quote"][left:right].strip()
-            status = "unassigned" if re.match(r"^[<>≤≥≈+−~.-]?\s*\d", raw) else "other_cell"
+            status = "unassigned" if _numeric_cell(raw) else "other_cell"
             positions.append((f"{row},{col}", (ref, row, col), status))
         for key, position, default in positions:
             status = roles.get(position, default)
@@ -219,6 +245,23 @@ def _condition_position(start, name, value):
         return None
     offset = start + match.end()
     return offset, offset + len(number)
+
+
+def _candidate_values(spans, text):
+    """同一并列列表共享结果谓词或末项单位，保留每个值的独立位置。"""
+    values, group = [], []
+    for span in spans:
+        if group and not re.fullmatch(
+            r"[ \t]*(?:[,，、][ \t]*)?(?:和|与|及|and|&|[,，、])[ \t]*",
+            text[group[-1]["end"]:span["start"]], re.I,
+        ):
+            if any(item["unit"] or _result_number(item, text) for item in group):
+                values.extend(group)
+            group = []
+        group.append(span)
+    if any(item["unit"] or _result_number(item, text) for item in group):
+        values.extend(group)
+    return values
 
 
 def _result_number(span, text):

@@ -111,6 +111,7 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
     known = _sample_index(shared)
     used = reserved | {item[REGISTRIES[k]] for k in shared.keys() & REGISTRIES.keys() for item in shared[k]}
     cells, labels, confirmed = {}, set(), 0
+    split_batches = set()
     for row, vertical in zip(rows, y, strict=True):
         i = row["id"]
         for col, horizontal in enumerate(x, 1):
@@ -128,25 +129,59 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
             labels.add(key)
             factors = {name: {"raw_text": q["raw_text"], "value": q["value"], "unit": q["unit_raw"]}
                        for name, q in zip(names, (horizontal, vertical), strict=True)}
-            if key in known:
-                if len(known[key]) != 1:
-                    return None
-                batch_id = next(iter(known[key]))
-                batch = batches.get(batch_id)
-                if not batch or len(states[batch_id]) != 1 or batch["material_id"] != material:
-                    return None
-                state = states[batch_id][0]
-                if state.get("preparation_route_id", spec["route_id"]) != spec["route_id"] or any(
-                    state["sample_state_id"] in other["target_sample_state_ids"]
-                    for other in shared["synthesis_routes"] if other is not route
-                ):
-                    return None
-                for name, value in factors.items():
-                    previous = batch["factor_assignments"].get(name)
-                    if previous and (previous.get("value") != value["value"]
-                                     or not same_reported_unit(previous.get("unit"), value["unit"])):
+            # 系列中已点名的状态拥有稳定编号。仅当同一路线、完整代号和两轴原值吻合时拆出独立配方。
+            named = [s for s in shared["sample_states"] if s["sample_state_id"] in original_targets
+                     and mentions_reported_subject(s["reported_name"], label)]
+            if len(named) > 1 or len(known[key]) > 1:
+                return None
+            if named or known[key]:
+                if named:
+                    state = named[0]
+                    batch_id = state["sample_batch_id"]
+                    if known[key] - {batch_id}:
                         return None
-                    batch["factor_assignments"].setdefault(name, value)
+                else:
+                    batch_id = next(iter(known[key]))
+                    if len(states[batch_id]) != 1:
+                        return None
+                    state = states[batch_id][0]
+                batch = batches.get(batch_id)
+                if (not batch or batch["material_id"] != material or state["sample_state_id"] in cells.values()
+                        or state.get("preparation_route_id", spec["route_id"]) != spec["route_id"] or any(
+                            state["sample_state_id"] in other["target_sample_state_ids"]
+                            for other in shared["synthesis_routes"] if other is not route
+                        )):
+                    return None
+                separate = len(states[batch_id]) > 1
+                for name, value in factors.items():
+                    prior = state.get("state_factors", {}).get(name)
+                    common = batch["factor_assignments"].get(name)
+                    if (separate or not known[key]) and not (prior or common):
+                        return None
+                    for param in (prior, common):
+                        if not param:
+                            continue
+                        if not same_reported_unit(param.get("unit"), value["unit"]):
+                            return None
+                        if param.get("value") != value["value"] and not (
+                            separate and param is common and prior and isinstance(param.get("value"), str)
+                            and str(value["value"]) in re.findall(r"(?<![\d.])\d+(?:\.\d+)?", param["value"])
+                        ):
+                            return None
+                if separate:
+                    new_id = f"batch:grid:{ref}:{i}:{col}"
+                    if new_id in used or set(batch["factor_assignments"]) - factors.keys():
+                        return None
+                    split_batches.add(batch_id)
+                    batch = {**batch, "sample_batch_id": new_id, "reported_name": label, "factor_assignments": factors}
+                    batch.pop("field_evidence", None)
+                    shared["sample_batches"].append(batch)
+                    state["sample_batch_id"] = new_id
+                else:
+                    for name, value in factors.items():
+                        batch["factor_assignments"].setdefault(name, value)
+                if state["reported_name"] != label:
+                    state["source_aliases"] = list(dict.fromkeys([*state.get("source_aliases", ()), label]))
             else:
                 batch_id, state_id = f"batch:grid:{ref}:{i}:{col}", f"state:grid:{ref}:{i}:{col}"
                 if used.intersection({batch_id, state_id}):
@@ -176,10 +211,12 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
             cells[i, col] = state["sample_state_id"]
     if confirmed < 2 or not (original_targets.intersection(cells.values()) or route_refs.intersection({ref, definition})):
         return None
+    unused = split_batches - {s["sample_batch_id"] for s in shared["sample_states"]}
+    shared["sample_batches"] = [b for b in shared["sample_batches"] if b["sample_batch_id"] not in unused]
     for operation in route["operations"]:
         outputs = operation.get("output_sample_state_ids")
         if (outputs and set(outputs) == original_targets and original_targets.issubset(cells.values())
-                and operation["conditions"].get("temperature_factor") in names):
+                and (operation["conditions"].get("temperature_factor") in names or operation is route["operations"][-1])):
             operation["output_sample_state_ids"] = list(route["target_sample_state_ids"])
     return cells
 

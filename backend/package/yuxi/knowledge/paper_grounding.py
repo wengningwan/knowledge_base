@@ -28,11 +28,6 @@ _DIRECT_MEASUREMENT = re.compile(r"实测|测得|实地测量|\bmeasured\b", re.
 _STANDARD_LIMIT = re.compile(r"标准限值|法规限值|\b(?:regulatory|permissible|standard) limit\b", re.I)
 _TABLE_CAPTION = re.compile(r"^(?:表\s*|Table\s+)\d+", re.I)
 _RESPECTIVE = re.compile(r"分别|\brespectively\b", re.I)
-_REVIEWED_LINK = re.compile(
-    r"\s*(?:最终|平均|最高|最低|约|实测|测得|测定|计算|拟合)?\s*(?:结果)?\s*(?:为|达到|达到约|接近|约为|稳定在|维持在|测得)"
-    r"\s*|(?:\s*(?:is|are|was|were)\s+)?\s*(?:found|determined|calculated|measured|reported|observed)"
-    r"\s+(?:to be|as|at)\s*|\s*(?:averaged|peaked at|amounted to|remained at)\s*", re.I,
-)
 _PROSE_QUANTITY_LINK = re.compile(
     r"\s*(?:分别\s*)?(?:(?:高达|达到(?:了)?|可达|为|降至|增至|升至|低至|达|等于|得|=|:|"
     r"(?:is|was|were)\s+(?:estimated|calculated|projected)\s+(?:to be|at)|"
@@ -672,6 +667,7 @@ def _ground_prose(
             if not labels and requested and not (fit_mentions or result.get("position") or result.get("fit_result")):
                 if action := _quantity_action(text, metric, quote, span, observation.get("conditions", {})):
                     labels = [action]
+            reviewed = bool(anchor.get("_reviewed") and requested and not invalid_subject_source)
             for label in labels:
                 if (not relation and label.end() <= span.start
                         and _unit_key(span.quantity["unit_raw"]) in _DURATION_UNITS | {"次"}
@@ -683,12 +679,8 @@ def _ground_prose(
                         and _unpaired_values(text, spans, quote, label, span, observation, result, subject)):
                     group = [span]
                     unpaired = True
-                if (not group and anchor.get("_reviewed") and label.end() <= span.start
-                        and sum(item.sentence == span.sentence for item in spans) == 1
-                        and len(list(metric_pattern.finditer(text, start, end))) == 1
-                        and not _RESPECTIVE.search(text[start:end])
-                        and _REVIEWED_LINK.fullmatch(text[label.end():span.start])):
-                    # 模型仅补判单值句的连接措辞。对象、条件、单位及实测与拟合区分仍逐项核对。
+                if (not group and reviewed and not relation and not action
+                        and _reviewed_link(text, spans, quote, label, span)):
                     group = [span]
                 comparison_owner = subject_name if relation else None
                 if not group and subject:
@@ -705,6 +697,10 @@ def _ground_prose(
                     continue
                 reason = "原文中的对象与所选数值无法唯一配对。"
                 owner = comparison_owner or _prose_subject(text, label, span, group, patterns, previous_text)
+                if (reviewed and len(group) == 1 and subject and not fit_mentions and not subject_source
+                        and _reviewed_subject(text, spans, quote, label, span, subject, own_names, other_names,
+                                              owner, entity_keys, patterns)):
+                    owner = subject_name
                 if own_keys and owner in other_keys - own_keys:
                     reason = "该量值对应另一登记样品，未写入候选样品。"
                     continue
@@ -833,6 +829,9 @@ def _ground_prose(
                     reason = "标准限值不能登记为实测值。"
                     continue
                 quantity = dict(span.quantity)
+                if (reviewed and not quantity["unit_raw"] and len(group) == 1 and not relation
+                        and _reviewed_link(text, spans, quote, label, span)):
+                    quantity["unit_raw"] = _shared_list_unit(text, spans, span, quote.end())
                 if relation and relation.shared_unit:
                     quantity["unit_raw"] = relation.shared_unit
                 if len(group) > 1 and not quantity["unit_raw"] and all(
@@ -893,6 +892,80 @@ def _ground_prose(
     )
     return {"source_text": source_text, "metric_id": name, "value": quantity,
             **({"sample_state_id": None} if process_level else {})}, ""
+
+
+def _reviewed_subject(text, spans, quote, label, span, subject, own_names, other_names, owner, entity_keys, patterns):
+    """复核同分句中的对象，区分多个样品共用一项结果与逐个配对。"""
+    if _RESPECTIVE.search(quote[0]) or not _reviewed_link(text, spans, quote, label, span):
+        return False
+    first, last = min(label.start(), span.start), max(label.end(), span.end)
+    start = max(quote.start(), text.rfind(",", quote.start(), first) + 1, text.rfind(";", quote.start(), first) + 1)
+    end = re.compile(r"[,;]").search(text, last, quote.end())
+    clause = text[start:end.start() if end else quote.end()]
+    if not mentions_reported_subject(clause, subject):
+        return False
+    if not own_names:
+        return (owner is None and not entity_keys
+                and not any(pattern.search(clause) for key, pattern in patterns.items()
+                            if key != _name(subject, case_sensitive=True)))
+    if not any(mentions_reported_subject(subject, name) for name in own_names):
+        return False
+    if owner in entity_keys and not patterns[owner].search(label[0]):
+        return False
+    if not any(mentions_reported_subject(clause, name) for name in other_names):
+        return owner in entity_keys
+    # 多样品共享同一读数须有整体陈述，不能把前后两个测点合并。
+    prefix = text[start:label.start()]
+    return (not entity_keys and label.end() <= span.start and mentions_reported_subject(prefix, subject)
+            and re.search(r"均|共同|全部|都|[两二三四五六七八九十\d]+\s*(?:种|个|组)|\b(?:all|both)\b", prefix, re.I)
+            and not re.search(r"相比|高于|低于|不同于|而|\b(?:versus|than|compared)\b", clause, re.I)
+            and sum(label.end() <= item.start < quote.end() for item in spans) == 1)
+
+
+def _reviewed_link(text, spans, quote, label, span):
+    """由复核确认同句措辞，保留否定、跨分句、列表配对和相邻其他读数的约束。"""
+    if _RESPECTIVE.search(quote[0]) or not label[0].strip():
+        return False
+    before = label.end() <= span.start
+    left, right = (label.end(), span.start) if before else (span.end, label.start())
+    if left > right:
+        return False
+    between = [item for item in spans if left <= item.start < item.end <= right]
+    if between:
+        items = [*between, span] if before else [span, *between]
+        if (not all(_PROSE_CONJUNCTION.fullmatch(text[a.end:b.start]) for a, b in zip(items, items[1:]))
+                or any(item.quantity["kind"] != "scalar" for item in items)
+                or len({_unit_key(item.quantity["unit_raw"]) for item in items if item.quantity["unit_raw"]}) != 1):
+            return False
+        if before:
+            right = items[0].start
+        else:
+            left = items[-1].end
+    prefix = text[quote.start():min(label.start(), span.start)]
+    if re.search(r"(?:未|并非|不|无|假设|\bnot|\bno|\bassuming)\s*$", prefix, re.I):
+        return False
+    return not re.search(
+        r"[,，;；。!?、]|并非|未|不|假设|而|但|相比|和|与|及|\b(?:not|never|assuming|whereas|but|instead|versus|and)\b",
+        text[left:right], re.I,
+    )
+
+
+def _shared_list_unit(text, spans, selected, end):
+    """只从同一并列数列中紧接的带单位读数继承单位。"""
+    if selected.quantity["kind"] != "scalar" or "operator" in selected.quantity:
+        return None
+    previous = selected
+    for item in spans:
+        if item.start < selected.end:
+            continue
+        if (item.end > end or item.sentence != selected.sentence or item.quantity["kind"] != "scalar"
+                or "operator" in item.quantity
+                or not _PROSE_CONJUNCTION.fullmatch(text[previous.end:item.start])):
+            break
+        if unit := item.quantity["unit_raw"]:
+            return unit
+        previous = item
+    return None
 
 
 def _excluded_action(text, label, span):

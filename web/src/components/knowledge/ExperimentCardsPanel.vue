@@ -115,8 +115,10 @@ const extractionState = { true: '已完成', false: '待完成', needs_review: '
 const gapState = { missing: '未找到', rejected: '未通过校验', mismatched: '与清单不一致', misplaced: '保存在其他栏目' }
 
 /** 显示结果项计数，区分尚未统计与零项。 */
-const formatResultCoverage = ({ expected, found, accepted, inventory_complete: complete }) =>
-  `${complete === false ? '部分清点' : '预期'} ${expected} · 找到 ${found ?? '待统计'} · 已核对 ${accepted ?? '待统计'}`
+const formatResultCoverage = ({ basis, expected, found, accepted, inventory_complete: complete }) => {
+  const label = basis === 'first_pass' ? '首轮候选' : complete === false ? '部分清点' : '预期'
+  return `${label} ${expected} · 找到 ${found ?? '待统计'} · 已核对 ${accepted ?? '待统计'}`
+}
 
 const canonicalRevisionId = computed(() => snapshot.value?.canonical_available ? snapshot.value.revision_id : '')
 const canRetry = computed(() => props.canManage && ['failed', 'cancelled'].includes(snapshot.value?.status))

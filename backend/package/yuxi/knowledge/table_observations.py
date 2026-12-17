@@ -135,6 +135,7 @@ def bind_value_axes(mapping, sources, catalog, notices):
         if values:
             for index, column in enumerate(columns):
                 h = headers[column]
+                calibrated = False
                 if layout == "columns":
                     if len(h.pieces) < 2 or _key(h.pieces[-1]) != _key(labels[index]):
                         break
@@ -142,6 +143,11 @@ def bind_value_axes(mapping, sources, catalog, notices):
                     selected = [values[index]]
                 else:
                     metric = _axis_metric(h, labels)
+                    order = sources[ref].get("component_orders", {}).get(column)
+                    if (not metric and role == "species" and axis.get("separator", "/") == "/" and order
+                            and _key(name) in {_key(h.name), *(_key(part) for part in h.pieces)}
+                            and order["run_id"] == mapping["run_id"] and order["entities"] == values):
+                        metric, calibrated = h.name, True
                     selected = values
                 if not metric or h.unit_conflict or re.search(r"\bratio\b|比值|比率", metric, re.I):
                     break
@@ -153,6 +159,7 @@ def bind_value_axes(mapping, sources, catalog, notices):
                 region[column] = {
                     "role": role, "name": name, "metric": metric, "values": selected,
                     "separator": axis.get("separator", "/") if layout == "cell" else None,
+                    "requires_order": calibrated,
                 }
         if len(region) != len(columns):
             notices.append(("unverified_table_axis", "表头次序、标签、变量或列用途不唯一，相关列保留待核。",
@@ -177,16 +184,16 @@ def confirm_component_orders(record, sources, grids, planned_runs):
         if not grid or not grid.rows or grid.header_rows != 1 or len(owners) != 1:
             continue
         owner = owners[0]
-        captions = {key: _cell(item["quote"]) for key, item in sources.items()
-                    if item["location"] == source["location"] and item["origin"] == "table"
-                    and item["quote"] != text and len(item["quote"]) < 500
-                    and _EXHIBITS["table"].match(item["quote"].strip())}
+        captions = _component_captions(source, sources, owner)
         caption = " ".join(captions.values())
         orders = {tuple(re.split(r"\s*/\s*", match)) for match in re.findall(
             r"[A-Za-z][A-Za-z0-9]*(?:\s*/\s*[A-Za-z][A-Za-z0-9]*)+", unicodedata.normalize("NFKC", caption),
         )}
         orders = [seq for seq in orders if len(set(seq)) == len(seq) and all(len(formulas[k]) == 1 for k in seq)]
-        states = [s for s in record["sample_states"] if mentions_reported_subject(caption, s["reported_name"])]
+        states = [s for s in record["sample_states"] if any(
+            mentions_reported_subject(caption, label)
+            for label in (s["reported_name"], *s.get("source_aliases", ()))
+        )]
         if len(orders) != 1 or len(states) != 1:
             continue
         names, state = orders[0], states[0]
@@ -201,7 +208,10 @@ def confirm_component_orders(record, sources, grids, planned_runs):
             continue
         condition = conditions[0]
         for col, h in enumerate(headers):
-            if not h.unit or not re.fullmatch(r"(?:saturated\s+)?adsorption capacity|(?:饱和)?吸附量", h.name, re.I):
+            if (col == condition or not h.unit or h.unit_conflict or not is_reported_unit(h.unit)
+                    or re.search(r"\bratio\b|比值|比率", h.name, re.I)
+                    or any(mentions_reported_subject(h.name, label) for label in names)
+                    or sum(_unit_key(other.unit) == _unit_key(h.unit) for other in headers) != 1):
                 continue
             confirmed = _calibrate_order(owner, sources, names, state, table_rows(text, grid), headers, condition, col)
             if confirmed:
@@ -211,6 +221,36 @@ def confirm_component_orders(record, sources, grids, planned_runs):
                 }
 
 
+def _component_captions(source, sources, owner):
+    """按明确表号定位表题，兼容同一实验中紧邻网格的双语题注。"""
+    captions = {}
+    number = _table_number(source)
+    edge = source["start_char"]
+    refs = set(owner["results"]["evidence_ids"])
+    if number:
+        refs.update(key for key, item in sources.items() if item["origin"] == "table"
+                    and item["location"] == source["location"])
+    for key in sorted(refs, key=lambda k: (-sources[k]["end_char"], k)):
+        item = sources[key]
+        title = item["quote"].strip()
+        if (item["origin"] not in {"text", "table"} or len(title) >= 500
+                or not _EXHIBITS["table"].match(title)):
+            continue
+        same_table = number and item["origin"] == "table" and item["location"] == source["location"]
+        adjacent = (item["section"] == source["section"] and item["page"] == source["page"]
+                    and 0 <= edge - item["end_char"] <= 4)
+        if not (same_table or adjacent):
+            continue
+        found = _exhibit_id(title, "table")
+        if not found or number and number != found:
+            return {}
+        number = found
+        captions[key] = _cell(title)
+        if adjacent:
+            edge = item["start_char"]
+    return captions
+
+
 def _calibrate_order(owner, sources, names, state, rows, headers, condition, column):
     """用分别陈述的实值校准整列，出现同一组数的次序冲突时放弃。"""
     match_ref = None
@@ -218,22 +258,31 @@ def _calibrate_order(owner, sources, names, state, rows, headers, condition, col
                 if sources[key]["origin"] == "text" and not re.search(
                     r"文献|他人研究|\bet\s+al\b|\[\d+", sources[key]["quote"], re.I,
                 )]
-    ordered = r"(?:和|、|与|,|及|and)".join(re.escape(name) for name in names)
-    sample = re.escape(_key(state["reported_name"]))
+    separator = r"(?:和|、|与|,|及|and)"
+    ordered = separator.join(re.escape(name) for name in names)
+    sample = "(?:" + "|".join(re.escape(_key(s)) for s in (
+        state["reported_name"], *state.get("source_aliases", ()),
+    )) + ")"
     for row in rows:
         point = read_reported_quantity(row["cells"][condition], headers[condition].unit)
         values = [_key(s) for s in row["cells"][column].split("/")]
         if (not point or point["kind"] != "scalar" or "operator" in point or len(values) != len(names)
                 or len(set(values)) != len(names) or any(not re.fullmatch(_NUMBER, s) for s in values)):
             continue
-        prefix = (rf"(?<![\d.]){re.escape(str(point['value']))}(?:\.0+)?{re.escape(_key(headers[condition].unit))}"
-                  rf"[^。;；\d]{{0,40}}(?<![A-Za-z0-9_-]){sample}(?:样品)?对{ordered}"
-                  rf"(?:饱和)?吸附量分别(?:为|达到)")
-        pattern = re.compile(prefix + rf"([\d.+、和与及,−-]+){re.escape(_unit_key(headers[column].unit))}(?![a-zA-Z])")
+        condition_value = str(point["value"]).removesuffix(".0")
+        prefix = (rf"(?<![\d.]){re.escape(condition_value)}(?:\.0+)?{re.escape(_key(headers[condition].unit))}"
+                  rf"[^。;；\d]{{0,60}}?{sample}[^。;；\d]{{0,32}}?{ordered}[^。;；\d]{{0,40}}?")
+        readings = separator.join([rf"(?:{_NUMBER})"] * len(values))
+        unit = re.escape(_unit_key(headers[column].unit))
+        pattern = re.compile(prefix + rf"(?:分别(?:为|达到|是)?({readings}){unit}(?![a-zA-Z])"
+                                      rf"|({readings}){unit},?respectively)")
         for key, paragraph in evidence:
+            if not any(mentions_reported_subject(sources[key]["quote"], label)
+                       for label in (state["reported_name"], *state.get("source_aliases", ()))):
+                continue
             paragraph = re.sub(r"[·⋅]([a-zA-ZµμÅ]+)-1(?!\d)", r"/\1", paragraph)
-            for group in pattern.findall(paragraph):
-                actual = re.split(r"[、和与及,]", group)
+            for preceding, following in pattern.findall(paragraph):
+                actual = re.split(separator, preceding or following)
                 if sorted(actual) == sorted(values):
                     if actual != values:
                         return None
@@ -326,12 +375,11 @@ def _cell_parts(source, mapping, row, column, header, raw):
         return []
     order = source.get("component_orders", {}).get(column)
     axis = mapping.get("_axes", {}).get(column)
-    if column in mapping.get("_axes", {}) and not axis:
+    if column in mapping.get("_axes", {}) and (not axis or axis.get("requires_order") and not order):
         return []
     if order:
-        if (order["run_id"] != mapping["run_id"] or axis and (
-            axis["role"] != "species" or axis["values"] != order["entities"]
-        )):
+        if (not axis or order["run_id"] != mapping["run_id"]
+                or axis["role"] != "species" or axis["values"] != order["entities"]):
             return []
         axis = {"role": "species", "values": order["entities"], "metric": header.name, "separator": "/"}
     if not axis:
@@ -514,15 +562,19 @@ def project_sample_baselines(record: dict, sources: dict, shared_tables: set[str
     eligible = shared_tables - {item["evidence_id"] for item in record["evidence"]
                                 if item["provenance_scope"] in {"mixed", "cited_work"}}
     owners = Counter(ref for state in record["sample_states"] for ref in state["evidence_ids"] if ref in eligible)
+    state_labels = Counter(label for state in record["sample_states"] for label in _state_labels(state))
     for state in record["sample_states"]:
         matches = defaultdict(list)
         factors = state.get("state_factors", {})
         if not factors:
             continue
+        labels = {label for label in _state_labels(state) if state_labels[label] == 1}
         for ref in state["evidence_ids"]:
-            if owners[ref] != 1:
+            if ref not in eligible:
                 continue
-            for name, value, row, column in _sample_baseline_cells(sources[ref]["quote"], factors):
+            for name, value, row, column in _sample_baseline_cells(
+                sources[ref]["quote"], factors, labels, vertical=owners[ref] == 1,
+            ):
                 matches[name].append((value, ref, row, column))
         for name, candidates in matches.items():
             if len(candidates) == 1:
@@ -725,8 +777,8 @@ def _caption_names_material(captions, material, sample_names):
     return any(mentions_reported_subject(caption, label) for caption in captions for label in labels)
 
 
-def _sample_baseline_cells(text, factors):
-    """以同一行的指标及列限定查找量值，区分检测范围、典型值和粒径分组。"""
+def _sample_baseline_cells(text, factors, state_labels, *, vertical):
+    """用样品行与指标列，或独占表的指标行与量值列，逐格核实基线。"""
     grid = table_grid(text, 0, len(text))
     if grid is None or not grid.rows:
         return
@@ -765,6 +817,31 @@ def _sample_baseline_cells(text, factors):
     carried = {}
     for row_index in range(grid.header_rows, len(grid.rows)):
         cells = [_cell(text[left:right]) for left, right in grid.rows[row_index]]
+        if cells and _key(cells[0]) in state_labels and _unmerged_cell(grid, row_index, 0):
+            for column, header in enumerate(headers[1:], 1):
+                if header.unit_conflict or not _unmerged_cell(grid, row_index, column):
+                    continue
+                value = read_reported_quantity(cells[column], header.unit)
+                if not value:
+                    continue
+                leaf = _key(header.names[-1]).rstrip("*")
+                candidates = []
+                for name, key, quantity, literal in ready:
+                    if literal or not leaf or not _same_parameter(value, quantity):
+                        continue
+                    short = key.rstrip("*")
+                    qualified = re.fullmatch(r"(.+?)\(([^()]+)\)", short)
+                    if qualified and qualified[1] == leaf:
+                        basis = qualified[2]
+                        if leaf.endswith(basis) or any(f"({basis})" in _key(h) for h in header.names[:-1]):
+                            short = leaf
+                    if short == leaf or short == _key(header.name):
+                        candidates.append((name, value, row_index, column))
+                if len(candidates) == 1:
+                    yield candidates[0]
+            continue
+        if not vertical:
+            continue
         labels, next_carried = {}, {}
         for index, raw in enumerate(cells):
             if _note_heading(headers[index].names[-1]):
@@ -1224,6 +1301,24 @@ def _project_table(
         )
         if recovered_state is not None:
             states[recovered_state["sample_state_id"]] = recovered_state
+    recovered_rows = {}
+    if (sample is not None and per_row and not invalid and mapping.get("sample_scope") == "state"
+            and any(item["evidence_id"] == ref and item["provenance_scope"] == "this_work"
+                    for item in record["evidence"])):
+        registry = defaultdict(set)
+        by_id = {state["sample_state_id"]: state for state in record["sample_states"]}
+        for key, state in by_id.items():
+            for name in reported_sample_names(state):
+                registry[_key(name)].add(key)
+        for row, declarations in per_row.items():
+            if row not in selected_rows or len(declarations) != 1 or not _unmerged_cell(grid, row, sample):
+                continue
+            target = declarations[0].get("sample_state_id")
+            label = _key(rows[row][sample])
+            if (target and target not in states and label and label == _key(declarations[0]["label"])
+                    and registry[label] == {target}):
+                recovered_rows[target] = by_id[target]
+        states.update(recovered_rows)
     mentions = list(_table_mentions(sources[ref], run["evidence_ids"], sources))
     sample_names, unclear_ordinal = _sample_factors(
         states, batches, [headers[column] for column in conditions], ref, mentions,
@@ -1664,6 +1759,13 @@ def _project_table(
         else:
             gaps.append(_table_gap(ref, "曲线未找到满足轴列、单位和样品归属的原表数据点。", run_id))
     used_states = split_states | {position[0] for position in positions.values() if position is not None}
+    for sample_id in recovered_rows:
+        if sample_id in used_states:
+            run["sample_state_ids"].append(sample_id)
+            proof = run.setdefault("field_evidence", {}).setdefault("/sample_state_ids", {"evidence_ids": []})
+            proof["evidence_ids"] = list(dict.fromkeys([*proof["evidence_ids"], ref]))
+        else:
+            del states[sample_id]
     if cycle_template and used_states - previous_states - {None}:
         proof = run.setdefault("field_evidence", {}).setdefault("/sample_state_ids", {"evidence_ids": []})
         proof["evidence_ids"] = list(dict.fromkeys([*proof["evidence_ids"], ref]))

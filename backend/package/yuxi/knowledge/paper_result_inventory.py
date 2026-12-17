@@ -192,8 +192,8 @@ def index_published_facts(record, measurements, restatements):
     return facts
 
 
-def result_coverage(runs, entries: list[dict], *, pending: bool = False, incomplete_runs=()) -> dict:
-    """汇总论文或主实验范围内的清单及逐条缺口。"""
+def result_coverage(runs, entries: list[dict], *, incomplete_runs=()) -> dict:
+    """对照首次提交的候选与当前已核实结果。"""
     by_run = defaultdict(list)
     for entry in entries:
         by_run[entry["run_id"]].append(entry)
@@ -202,17 +202,17 @@ def result_coverage(runs, entries: list[dict], *, pending: bool = False, incompl
     for run in runs:
         run_id = run["run_id"]
         items = by_run[run_id]
-        gaps = [entry for entry in items if entry.get("status") != "accepted"] if not pending else []
+        gaps = [entry for entry in items if entry.get("status") != "accepted"]
         summaries.append({
             "run_id": run_id, "name": run["name"], "inventory_complete": run_id not in incomplete_runs,
-            "expected": len(items), "found": None if pending else sum(entry["found"] for entry in items),
-            "accepted": None if pending else len(items) - len(gaps), "entries": items, "gaps": gaps,
+            "basis": "first_pass", "expected": len(items), "found": sum(entry["found"] for entry in items),
+            "accepted": len(items) - len(gaps), "entries": items, "gaps": gaps,
         })
     return {
         "inventory_complete": all(run["inventory_complete"] for run in summaries),
-        "expected": sum(run["expected"] for run in summaries),
-        "found": None if pending else sum(run["found"] for run in summaries),
-        "accepted": None if pending else sum(run["accepted"] for run in summaries),
+        "basis": "first_pass", "expected": sum(run["expected"] for run in summaries),
+        "found": sum(run["found"] for run in summaries),
+        "accepted": sum(run["accepted"] for run in summaries),
         "runs": summaries,
     }
 
