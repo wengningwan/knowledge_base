@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v17"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v18"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -113,6 +113,25 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         },
     }
     internal_items = {
+        "candidate_reviews": {
+            "type": "object", "additionalProperties": False,
+            "required": ["candidate_id", "run_id", "evidence_ids", "action", "reason"],
+            "properties": {
+                "candidate_id": nonempty_text, "run_id": record_id_ref,
+                "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
+                "action": {"enum": ["confirm", "correct", "reject", "manual"]},
+                "metric": nonempty_text, "subject": nonempty_text, "reason": nonempty_text,
+            },
+        },
+        "column_reviews": {
+            "type": "object", "additionalProperties": False,
+            "required": ["run_id", "evidence_ids", "column", "header", "sample_state_id", "state_label", "reason"],
+            "properties": {
+                "run_id": record_id_ref, "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
+                "column": table_index, "header": nonempty_text, "sample_state_id": record_id_ref,
+                "state_label": nonempty_text, "reason": nonempty_text,
+            },
+        },
         "non_result_values": {
             "type": "object", "required": ["evidence_ids", "value_span_id", "reason"], "additionalProperties": False,
             "properties": {
@@ -375,6 +394,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
 
     include(properties)
     optional_lists = {"sample_tables", "sample_matrices", "sample_aliases", "non_result_values", "excluded_sources"}
+    optional_lists.update(("candidate_reviews", "column_reviews"))
     if "observations" not in fields:
         optional_lists.add("reported_conflicts")
     return {

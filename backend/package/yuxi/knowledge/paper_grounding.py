@@ -28,6 +28,11 @@ _DIRECT_MEASUREMENT = re.compile(r"实测|测得|实地测量|\bmeasured\b", re.
 _STANDARD_LIMIT = re.compile(r"标准限值|法规限值|\b(?:regulatory|permissible|standard) limit\b", re.I)
 _TABLE_CAPTION = re.compile(r"^(?:表\s*|Table\s+)\d+", re.I)
 _RESPECTIVE = re.compile(r"分别|\brespectively\b", re.I)
+_REVIEWED_LINK = re.compile(
+    r"\s*(?:最终|平均|最高|最低|约|实测|测得|测定|计算|拟合)?\s*(?:结果)?\s*(?:为|达到|达到约|接近|约为|稳定在|维持在|测得)"
+    r"\s*|(?:\s*(?:is|are|was|were)\s+)?\s*(?:found|determined|calculated|measured|reported|observed)"
+    r"\s+(?:to be|as|at)\s*|\s*(?:averaged|peaked at|amounted to|remained at)\s*", re.I,
+)
 _PROSE_QUANTITY_LINK = re.compile(
     r"\s*(?:分别\s*)?(?:(?:高达|达到(?:了)?|可达|为|降至|增至|升至|低至|达|等于|得|=|:|"
     r"(?:is|was|were)\s+(?:estimated|calculated|projected)\s+(?:to be|at)|"
@@ -46,7 +51,7 @@ _PROSE_RANGE_LINK = re.compile(r"\b(?:in the range of|ranging(?:\s+from)?)\s*\$?
 _PAREN_UNCERTAINTY = re.compile(r"\s*\(\s*(?:±|\\pm)\s*")
 _UNIT_SYMBOL = (
     r"(?:(?:da|[fpnumcdhkMGTµμ])?(?:mol|bar|Pa|Hz|eV|[gmlLsKAVWJCNTΩFS])|"
-    r"min|rpm|psi|ppm|ppb|a\.u\.|(?:wt|vol|at)\s*%|Å|°[CF]?|deg[CF]|[%‰]|\\%|[ahdy]|天|年|小时|分钟|秒|倍)"
+    r"min|rpm|psi|ppm|ppb|a\.u\.|(?:wt|vol|at)\s*%|Å|°[CF]?|deg[CF]|[%‰]|\\%|[ahdy]|天|年|小时|分钟|秒|倍|次)"
 )
 _UNIT_POWER = r"(?:\s*\^\s*\{?[+-]?\d+\}?|[+-]?\d+)?"
 _UNIT_TERM = rf"{_UNIT_SYMBOL}{_UNIT_POWER}"
@@ -298,6 +303,7 @@ def ground_paper_results(
         member_refs = {ref for result in results for ref in result["evidence_ids"]}
         accepted, proved = [], []
         for result in results:
+            original = result
             anchor = result.get("source_text", {})
             fit = "fit_result" in result
             key = "fit" if fit else _name(anchor.get("metric", ""), case_sensitive=True)
@@ -306,7 +312,9 @@ def ground_paper_results(
                 subjects = subjects | (subjects_by_run or {}).get(run["run_id"], set())
             try:
                 checked, reason = [], ""
-                if anchor:
+                if anchor.get("_pending_review"):
+                    reason = "首轮候选未获独立确认，保留原文位置待核。"
+                elif anchor:
                     ref = anchor["evidence_id"]
                     subject_ref = anchor.get("subject_evidence_id")
                     if ref not in result["evidence_ids"] or (subject_ref and subject_ref not in result["evidence_ids"]):
@@ -353,7 +361,7 @@ def ground_paper_results(
             if not checked:
                 rejected = {key: value for key, value in result.items() if key != "fit_result"}
                 candidate = {**observation, "results": [rejected]} if grouped else rejected
-                details = {"collection": "observations", "record": candidate}
+                details = {"collection": "observations", "record": candidate, "submitted_metric": original["metric_id"]}
                 if fit and anchor:
                     details["unresolved_fit"] = {
                         **anchor, "run_id": run["run_id"], "series_set_id": observation.get("series_set_id"),
@@ -529,7 +537,11 @@ def _ground_result(result, observation, run, samples, sources, tables) -> tuple[
         expected = _quantity_numbers(value)
         raw_text = value["raw_text"]
         unit = value["unit_raw"]
-        if expected is None or not set(expected) <= set(_numbers(raw_text)):
+        # 已从原位读出的区间要保留分隔符语义，避免把百分号后的短横线复读成负号。
+        numeric_text = raw_text
+        if anchor and value["kind"] == "range" and unit:
+            numeric_text = re.sub(rf"({re.escape(unit)})\s*-(?=\d)", r"\1~", raw_text)
+        if expected is None or not set(expected) <= set(_numbers(numeric_text)):
             return [], "数值与报告原值不一致。"
 
     checked: list[Measurement] = []
@@ -658,6 +670,13 @@ def _ground_prose(
             labels = [relation.label] if relation else metric_pattern.finditer(text, quote.start(), quote.end())
             for label in labels:
                 group = [span] if relation else _prose_value_group(text, spans, label, span, end)
+                if (not group and anchor.get("_reviewed") and label.end() <= span.start
+                        and sum(item.sentence == span.sentence for item in spans) == 1
+                        and len(list(metric_pattern.finditer(text, start, end))) == 1
+                        and not _RESPECTIVE.search(text[start:end])
+                        and _REVIEWED_LINK.fullmatch(text[label.end():span.start])):
+                    # 模型仅补判单值句的连接措辞。对象、条件、单位及实测与拟合区分仍逐项核对。
+                    group = [span]
                 comparison_owner = subject_name if relation else None
                 if not group and subject:
                     comparison_owner = _prose_comparison_subject(text, spans, quote, label, span, subject_name)
@@ -1601,6 +1620,30 @@ def _prose_layout(source: dict) -> tuple[str, list[_ProseValue]]:
             unit_start = quantity_end + int(text[quantity_end:quantity_end + 1] == "$")
             unit = _PROSE_UNIT.match(text, unit_start, sentence_end)
             unit_end = unit.end() if unit else quantity_end
+            # 紧凑区间的横线也可能被读作单位负幂。仅在右端重复完整单位时重新分界。
+            if last is first and unit and not operator:
+                for dash in re.finditer(r"-(?=\d)", text[unit_start:unit_end]):
+                    boundary = unit_start + dash.start()
+                    prefix = _PROSE_UNIT.fullmatch(text, unit_start, boundary)
+                    right = _NUMBER.match(text, boundary + 1, sentence_end)
+                    if (prefix and right and (suffix_unit := _PROSE_UNIT.match(text, right.end(), sentence_end))
+                            and _unit_key(prefix[0]) == _unit_key(suffix_unit[0])):
+                        unit, unit_end = prefix, boundary
+                        break
+            # 双端都带单位时，只有单位相同、边界完整且有序才合为一个原文位置。
+            if (last is first and unit and not operator
+                    and (link := _PROSE_RANGE.match(text, unit_end, sentence_end))
+                    and link["separator"] not in ("±", r"\pm")
+                    and (second := _NUMBER.match(text, link.end(), sentence_end))
+                    and (right_unit := _PROSE_UNIT.match(text, second.end(), sentence_end))
+                    and _unit_key(unit[0]) == _unit_key(right_unit[0])
+                    and not re.match(r"[A-Za-z0-9_]|[./·⋅^]\w|\s*[/·⋅^%‰]", text[right_unit.end():sentence_end])):
+                try:
+                    if _decimal(first[0]) <= _decimal(second[0]):
+                        last, separator, unit_end = second, link, right_unit.end()
+                        unit = right_unit
+                except InvalidOperation:
+                    pass
             trailing = _TRAILING_OPERATOR.match(text, unit_end, sentence_end)
             end = trailing.end() if trailing else unit_end
             cursor = end

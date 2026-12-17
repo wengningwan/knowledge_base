@@ -35,6 +35,7 @@ _QUANTITY = re.compile(rf"([<≤>≥≈~]?)[ ]*({_NUMBER})(?:\s*[~～–—至-]
 _NUMERIC_CELL = re.compile(r"\s*(?:[<≤>≥≈~]\s*)?[+−-]?(?:\d|\.\d)")
 _POWER_OF_TEN = r"10(?:\s*\^\s*(?:\{\s*[+−-]?\d{1,2}\s*\}|[+−-]?\d{1,2})|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})"
 _RELATIVE_CHANGE_LABEL = re.compile(r"变化率|变动率|增减率|\b(?:percent(?:age)?\s+change|relative\s+change)\b", re.I)
+_STATE_LIMIT = re.compile(r"未|无|非|不|前|后|\b(?:before|after|without|untreated|unmodified|non|not)\b", re.I)
 _SAMPLE_AXIS_LABEL = re.compile(
     r"样品|样本|试样|标本|试件|材料|批次|组别|试验组|对照组|编号|"
     r"\b(?:samples?|specimens?|batches?|materials?|groups?|cohorts?|subjects?|replicates?|ids?)\b", re.I,
@@ -1178,7 +1179,10 @@ def _project_table(
                 gaps.append(_table_gap(ref, "分量轴与按列登记的样品状态不一致。", run_id))
             continue
         candidates = [sample_id for sample_id, state in states.items() if label in _state_labels(state)]
-        if len(declared) == 1 and declared[0] in states and not candidates:
+        if (not candidates and len(declared) == 1 and declared[0] in states
+                and mapping.get("_reviewed_states", {}).get(column) == declared[0]):
+            column_states[column] = declared[0]
+        elif len(declared) == 1 and declared[0] in states and not candidates:
             unresolved_columns.add(column)
         elif len(declared) > 1 or declared and candidates != ([] if declared[0] is None else declared):
             invalid.add(column)
@@ -2393,6 +2397,92 @@ def _row_matches_state(factors, conditions):
         _same_parameter(factors[key], value, name)
         for name, value in conditions.items() if (key := _key(name)) in factors
     )
+
+
+def reviewed_column_state(review, mapping, registry, source):
+    """只在已提交的单列关系上核对表头、唯一登记用语及数字限定。"""
+    column, state = review["column"], review["sample_state_id"]
+    bindings = mapping.get("column_states", ())
+    if (column not in mapping["result_columns"] or column in mapping.get("_axes", {})
+            or column in mapping["condition_columns"] or mapping.get("sample_scope") == "experiment"
+            or [item["sample_state_id"] for item in bindings if item["column"] == column] != [state]
+            or any(item["sample_state_id"] == state and item["column"] != column for item in bindings)):
+        return False
+    text = source["quote"]
+    grid = table_grid(text, 0, len(text))
+    headers = _table_headers(text, grid) if grid and grid.rows else []
+    if column >= len(headers) or not headers[column].names or headers[column].unit_conflict:
+        return False
+    heading = headers[column].names[-1]
+    label = _key(heading)
+    if (not label or not review["reason"].strip() or _note_heading(heading) or _RELATIVE_CHANGE_LABEL.search(heading)
+            or re.search(r"差值|比率|比值|增幅|变化量|\b(?:ratio|difference|change|delta)\b", heading, re.I)
+            or review["header"].strip() not in (heading.strip(), headers[column].pieces[-1].strip())
+            or sum(bool(item.names) and _key(item.names[-1]) == label for item in headers) != 1):
+        return False
+    term = review["state_label"].strip()
+    identified = {item["sample_state_id"] for item in registry if label in _state_labels(item)}
+    if identified:
+        return identified == {state} and any(
+            item["sample_state_id"] == state and _key(term) in _state_labels(item) for item in registry
+        )
+    # 别称仅在本表本列生效，不能替换其他已知状态，不能改变轮次、温度等数字限定。
+    digits = re.findall(_NUMBER, label)
+    if len(_key(term)) < 2 or digits != re.findall(_NUMBER, _key(term)):
+        return False
+    matches = {item["sample_state_id"] for item in registry if _key(term) in _state_labels(item)}
+    if matches != {state}:
+        return False
+    target = next(item for item in registry if item["sample_state_id"] == state)
+    if _STATE_LIMIT.findall(heading.casefold()) != _STATE_LIMIT.findall(term.casefold()):
+        return False
+    name, term = _key(target["reported_name"]), _key(term)
+    if any(numbers and numbers != digits for numbers in (
+        re.findall(_NUMBER, name), re.findall(_NUMBER, _key(target.get("state") or "")),
+    )):
+        return False
+    # 表头可把状态和材料合写。材料名须在登记名称中完整出现，状态限定不能靠同一材料通称推断。
+    for split in range(1, len(label) - 1):
+        modifier, material = label[:split], label[split:]
+        if not name.endswith(material):
+            continue
+        suffix = term.removeprefix(modifier)
+        if term == modifier or (suffix != term and material.endswith(suffix) and not digits):
+            return True
+        # 状态有不同表述时，还需本表多个指标的独立登记与唯一原列相符。
+        if (review["evidence_ids"][0] in target["evidence_ids"] and not digits
+                and any(modifier[:i] in term and term.endswith(modifier[i:])
+                        and term.index(modifier[:i]) + i <= len(term) - len(modifier[i:])
+                        for i in range(2, len(modifier) - 1))
+                and _registered_column_values(target, mapping, column, grid, text)):
+            return True
+    return False
+
+
+def _registered_column_values(state, mapping, column, grid, text):
+    """用登记时保留的“行名 | 原值”逐行比对，排除同一行多列相同或跨列冲突。"""
+    metric = mapping.get("metric_column")
+    if not isinstance(metric, int) or metric >= len(grid.rows[0]):
+        return False
+    pairs = set()
+    for factor in state.get("state_factors", {}).values():
+        parts = factor["raw_text"].split("|")
+        if len(parts) == 2 and all(part.strip() for part in parts):
+            pairs.add(tuple(_key(part) for part in parts))
+    confirmed = set()
+    for index, row in enumerate(grid.rows[grid.header_rows:], grid.header_rows):
+        if "result_rows" in mapping and index not in mapping["result_rows"]:
+            continue
+        cells = [_key(_cell(text[left:right])) for left, right in row]
+        if not cells[metric] or not _unmerged_cell(grid, index, column):
+            continue
+        matches = [col for col, raw in enumerate(cells) if col != metric
+                   and (cells[metric], raw) in pairs and read_reported_quantity(raw)]
+        if len(matches) == 1:
+            if matches[0] != column:
+                return False
+            confirmed.add(cells[metric])
+    return len(confirmed) >= 2
 
 
 def _state_labels(state):
