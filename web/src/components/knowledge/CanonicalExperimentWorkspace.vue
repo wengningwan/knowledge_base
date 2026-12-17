@@ -15,7 +15,7 @@
           <div class="review-children" role="group" aria-label="校对类别">
             <button v-for="topic in reviewTopics" :key="topic.key" type="button" :disabled="correctionQueue?.saving || savingParameters"
               :aria-current="view === 'review' && reviewTopic === topic.key ? 'page' : undefined" @click="openReviewTopic(topic.key)">
-              {{ topic.label }}
+              {{ topic.label }} · {{ topic.count }}
             </button>
           </div>
         </section>
@@ -27,6 +27,7 @@
       v-show="view === 'review'"
       ref="correctionQueue"
       v-model:topic="reviewTopic"
+      @locate="locateReviewRecord"
       :visible="view === 'review'"
       :paper="paper"
       :snapshot="snapshot"
@@ -222,7 +223,15 @@ const selectedGroup = ref('')
 const selectedObservation = ref('')
 const reviewOpened = ref(false)
 const correctionQueue = ref(null)
-const reviewTopics = [{ key: 'issues', label: '校验疑点' }, { key: 'missing', label: '缺失说明' }]
+const reviewTopics = computed(() => {
+  const linked = new Set((props.paper.missing_information || []).flatMap(item => item.review_task_ids || []))
+  const missing = (props.snapshot.review?.tasks || []).filter(task => !task.resolution &&
+    (task.kind === 'missing' || (task.kind === 'source' && linked.has(task.task_id)))).length
+  return [
+    { key: 'issues', label: '校验疑点', count: pendingCount.value - missing },
+    { key: 'missing', label: '缺失说明', count: missing }
+  ]
+})
 const reviewTopic = ref('issues')
 const emptySelection = () => ({ rowId: '', curveId: '', label: '', note: '', sources: [], sourceId: '' })
 const selection = ref(emptySelection())
@@ -466,6 +475,24 @@ function openReviewTopic(topic) {
   if (correctionQueue.value) correctionQueue.value.changeTopic(topic)
   else reviewTopic.value = topic
   changeView('review')
+}
+
+/** 从校对项定位同版记录，返回校对页时仍保留草稿。 */
+function locateReviewRecord({ runId, observationId }) {
+  if (correctionQueue.value?.saving || savingParameters.value) return
+  if (observationId) {
+    const group = observationGroups.value.find(item => item.id === runId &&
+      item.observations.some(obs => obs.observation_id === observationId))
+    if (!group) return
+    changeView('observations')
+    chooseGroup(group.id)
+    chooseObservation(observationId)
+    return
+  }
+  const index = collectionItems('experiment_runs').findIndex(run => run.run_id === runId)
+  if (index < 0) return
+  changeView('experiments')
+  chooseItem('experiment_runs', index)
 }
 
 function chooseItem(collection, index) {

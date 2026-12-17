@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from yuxi.knowledge.adsorption_contract import UNRESOLVED_TABLE_METRIC
+from yuxi.knowledge.experiment_review import ExperimentReviewValidationError
 
 
 def experiment_correction_tasks(coverage: dict, evidence: list[dict], records: dict[str, dict]) -> list[dict]:
@@ -20,7 +21,68 @@ def experiment_correction_tasks(coverage: dict, evidence: list[dict], records: d
         else:
             _append_legacy_tasks(coverage, evidence, records, tasks)
     _apply_resolutions(coverage, records, tasks)
+    if coverage.get("review_source") == "canonical":
+        review = coverage.get("manual_review", {})
+        for task in tasks:
+            key = task["task_id"]
+            task.update(coverage.get("review_context", {}).get(key, {}))
+            history = review.get("history", {}).get(key, [])
+            task["history"] = [
+                {field: event[field] for field in ("outcome", "updated_at")}
+                for event in history
+            ]
+            resolution = task["resolution"] or {}
+            saved = review.get("items", {}).get(resolution.get("record_id"))
+            task["can_undo"] = bool(
+                history and history[-1].get("before") and history[-1]["updated_at"] == resolution.get("updated_at")
+                and (not resolution.get("record_id") or saved and saved["updated_at"] == resolution["updated_at"])
+            )
     return tasks
+
+
+def record_review_action(review, task, resolutions, uid, updated_at):
+    """只保存本任务上一版回执和关联的人工记录，独立编辑后禁止覆盖。"""
+    key = task["task_id"]
+    history = dict(review.get("history", {}))
+    previous = list(history.get(key, ()))
+    if previous:
+        previous[-1] = {k: v for k, v in previous[-1].items() if k != "before"}
+    resolution = resolutions[key]
+    record_id = resolution.get("record_id")
+    event = {
+        "outcome": resolution["outcome"], "updated_at": updated_at, "operator_id": uid,
+        "before": {
+            "resolution": review.get("resolutions", {}).get(key),
+            "item": review.get("items", {}).get(record_id),
+        },
+    }
+    history[key] = [*previous, event]
+    return history
+
+
+def undo_review_action(review, task, items, resolutions, uid, updated_at):
+    """恢复最近一次任务提交，保留历史并拒绝删除提交后又被编辑的记录。"""
+    key = task["task_id"]
+    if not task.get("can_undo") or key not in resolutions:
+        raise ExperimentReviewValidationError("这条校对没有可撤销的提交")
+    history = dict(review["history"])
+    previous = list(history[key])
+    event = dict(previous.pop())
+    before = event.pop("before")
+    current = resolutions.pop(key)
+    if record_id := current.get("record_id"):
+        item = items.get(record_id)
+        if (not item or item["updated_at"] != current["updated_at"] or not record_id.startswith("manual-")
+                or any(entry.get("record_id") == record_id for entry in resolutions.values())):
+            raise ExperimentReviewValidationError("关联记录已被另行修改或引用，无法直接撤销")
+        if before["item"] is None:
+            del items[record_id]
+        else:
+            items[record_id] = before["item"]
+    if before["resolution"] is not None:
+        resolutions[key] = before["resolution"]
+    history[key] = [*previous, event, {"outcome": "undo", "operator_id": uid, "updated_at": updated_at}]
+    return history
 
 
 def _canonical_tasks(canonical, evidence):

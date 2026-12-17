@@ -117,6 +117,7 @@ def reconcile_result_inventory(
 
     outcomes = []
     for entry in entries:
+        current = entry
         position = _anchor_position(entry, sources, spans)
         status, reason = "missing", "结果提取未返回可定位到该原值的候选。"
         is_cell = "row" in entry
@@ -129,11 +130,16 @@ def reconcile_result_inventory(
                 table_metric = projected.get((entry["run_id"], *position)) if (
                     verified and is_cell and position is not None and observation["observation_id"].startswith("obs:table:")
                 ) else None
+                expected = entry
+                if verified and span and (anchor := member.get("source_text")) and anchor.get("_correction"):
+                    expected = _reviewed_expectation(entry, observation, member, anchor, sample_names, entity_names)
                 disagreement = _disagreement(
-                    entry, observation, member, raw_text, sample_names, entity_names, table_metric,
+                    expected, observation, member, raw_text, sample_names, entity_names, table_metric,
                     record=final, sentence=span["sentence"] if verified and span else "", rejected=bool(rejection),
                 )
                 if not disagreement:
+                    if verified:
+                        current = expected
                     status = "accepted" if verified else "rejected"
                     reason = None if verified else rejection or "已提交候选，但未进入核对后的正式结果。"
                     break
@@ -160,7 +166,7 @@ def reconcile_result_inventory(
                     found, status = True, "misplaced"
                     reason = f"原文数值保留在{label}，正式定量结果中缺少该项。"
                     break
-        outcomes.append({**entry, "found": found, "status": status, **({"reason": reason} if reason else {})})
+        outcomes.append({**current, "found": found, "status": status, **({"reason": reason} if reason else {})})
     return outcomes
 
 
@@ -231,6 +237,27 @@ def _anchor_position(anchor, sources, spans) -> Position | None:
         start = sources[ref]["start_char"]
         return "", start + span["start"], start + span["end"]
     return None
+
+
+def _reviewed_expectation(entry, observation, member, anchor, sample_names, entity_names):
+    """只替换最终核实的同一候选原称谓，原值、条件和编号继续独立对账。"""
+    correction = anchor["_correction"]
+    if (not anchor.get("_reviewed") or correction["series"] != observation.get("series_set_id")
+            or entry["run_id"] != observation["run_id"]
+            or any(entry[key] != anchor.get(key) for key in ("evidence_id", "value_span_id"))
+            or any(_label(entry.get(k)) != _label(v) for k, v in correction["previous"].items())
+            or any(_label(anchor.get(k)) != _label(v) for k, v in correction["changes"].items())):
+        return entry
+    if "subject" in correction["changes"]:
+        old = _label(entry.get("subject"))
+        for names, selected in (
+            (sample_names, observation.get("sample_state_id")),
+            (entity_names, member.get("entity_id") or observation.get("entity_id")),
+        ):
+            if old and any(key != selected and old in {_label(name) for name in labels}
+                           for key, labels in names.items()):
+                return entry
+    return {**entry, **correction["changes"]}
 
 
 def _disagreement(
@@ -320,6 +347,9 @@ def _conditions_match(expected, observation) -> bool:
             if _literal(requested) != _literal(actual.get("raw_text")):
                 return False
             continue
+        if (requested.get("value") is None and "minimum" not in requested
+                and _literal(requested.get("raw_text")) != _literal(actual.get("raw_text"))):
+            return False
         left, right = (item.get("unit_raw", item.get("unit")) for item in (requested, actual))
         if (right is not None and not isinstance(right, str)) or not same_reported_unit(left, right):
             return False

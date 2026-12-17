@@ -10,7 +10,7 @@ from decimal import Decimal
 from hashlib import sha256
 from itertools import chain
 
-from yuxi.knowledge.adsorption_contract import REGISTRIES, UNRESOLVED_TABLE_METRIC, Notice
+from yuxi.knowledge.adsorption_contract import REGISTRIES, UNRESOLVED_TABLE_METRIC, Notice, field_pointer
 from yuxi.knowledge.paper_grounding import (
     audit_prose_value,
     mentions_reported_subject,
@@ -18,9 +18,14 @@ from yuxi.knowledge.paper_grounding import (
     source_value_spans,
 )
 from yuxi.knowledge.paper_observation_merge import reported_conditions_key
-from yuxi.knowledge.paper_sources import reported_figure_ids, reported_sample_names
+from yuxi.knowledge.paper_sources import compact_source, reported_figure_ids, reported_sample_names
 from yuxi.knowledge.structure_tables import table_grid
-from yuxi.knowledge.table_observations import table_named_in_sources, table_named_in_text, table_rows
+from yuxi.knowledge.table_observations import (
+    read_reported_quantity,
+    table_named_in_sources,
+    table_named_in_text,
+    table_rows,
+)
 
 _FIT_TARGETS = {"model_parameters", "fit_quality_summary"}
 _RESULT_TARGETS = {*_FIT_TARGETS, "observations", "conditions", "result_details"}
@@ -58,13 +63,112 @@ def retain_reported_missing(record: dict, sources: dict) -> None:
                 item["reason"] = unavailable.sub("", item["reason"])
 
 
+def reuse_candidate_reviews(audit_facts, pending, candidates, decisions, entries, comparisons, facts):
+    """只对同次复核的重复提示使用结论，独立清单缺口和原文冲突不参与消除。"""
+    if not candidates or not decisions:
+        return audit_facts, pending
+
+    def position(item):
+        """同一段可有多个相同读数，按原文编号和数值位置区分。"""
+        return item["run_id"], item["evidence_id"], item["value_span_id"]
+
+    opinions = defaultdict(list)
+    for decision in decisions:
+        if cid := decision.get("candidate_id"):
+            opinions[cid].append(decision)
+    by_position = defaultdict(list)
+    for candidate in candidates.values():
+        by_position[position(candidate)].append(candidate)
+    inventory = defaultdict(list)
+    for original, current in zip(entries, comparisons, strict=True):
+        if "value_span_id" in original:
+            inventory[position(original)].append((original, current))
+    published = defaultdict(list)
+    for fact in facts:
+        for anchor in fact["anchors"]:
+            if "value_span_id" in anchor:
+                published[fact["run_id"], anchor["evidence_id"], anchor["value_span_id"]].append(fact)
+
+    resolved, notes = set(), {}
+    for key, group in by_position.items():
+        if len(group) != 1:
+            continue
+        candidate = group[0]
+        reviews = opinions[candidate["candidate_id"]]
+        if len(reviews) != 1 or reviews[0]["outcome"] == "invalid":
+            continue
+        review = reviews[0]
+        if review["outcome"] != "verified":
+            status = {
+                "manual": "AI 建议人工判断", "reject": "AI 建议不采用",
+                "unverified": "AI 的建议未通过最终核验",
+            }[review["outcome"]]
+            notes[key] = f"{status}。{review['reason'].strip()}"
+            continue
+        if len(published[key]) != 1 or len(inventory[key]) != 1:
+            continue
+        fact = published[key][0]
+        original, current = inventory[key][0]
+        if (current["status"] != "accepted" or not _same_review_scope(candidate, fact)
+                or _raw_key(fact["raw_text"]) != _raw_key(current["raw_text"])):
+            continue
+        # 旧称谓仅在 V19 用原清单完成同一处更正后才可复用。
+        previous = (original["metric"], original.get("subject"))
+        accepted = (current["metric"], current.get("subject"))
+        expected = tuple(review[field].strip() if field in review else candidate.get(field)
+                         for field in ("metric", "subject"))
+        if previous != (candidate["metric"], candidate.get("subject")) or accepted != expected:
+            continue
+        resolved.update((key, pair, current["raw_text"]) for pair in (previous, accepted))
+
+    def duplicate(item):
+        """仅核销同名同对象同原值的观测，字段缺失或其他栏目继续核对。"""
+        if (item["target"] != "observations" or not item.get("value_span_id") or not item.get("raw_text")
+                or item.get("subject_evidence_id") or len(item["evidence_ids"]) != 1):
+            return False
+        key = (item.get("run_id"), item["evidence_ids"][0], item["value_span_id"])
+        return (key, (item["name"], item.get("subject")), item["raw_text"]) in resolved
+
+    remaining = []
+    for item in pending:
+        key = (item.get("run_id"), item["evidence_ids"][0], item.get("value_span_id"))
+        group = by_position.get(key, ())
+        if len(group) != 1:
+            remaining.append(item)
+            continue
+        candidate = group[0]
+        if (item.get("series_set_id") == candidate.get("series_set_id")
+                and item.get("source_observation_id") == candidate["observation_id"]
+                and item.get("fit_result") == candidate.get("fit_result")
+                and _same_review_scope(candidate, item)):
+            if duplicate(item) and item.get("submitted_raw") in (None, item["raw_text"]):
+                continue
+            if (key in notes and item["name"] == candidate["metric"]
+                    and item.get("subject") == candidate.get("subject")):
+                item = {**item, "reason": f"{item['reason']} {notes[key]}"}
+        remaining.append(item)
+    return [item for item in audit_facts if not duplicate(item)], remaining
+
+
+def _same_review_scope(candidate, item):
+    """样品、物质和全部条件一致时才共享复核判断。"""
+    return (
+        not item.get("sample_state_ids")
+        and candidate.get("sample_state_id") == item.get("sample_state_id")
+        and candidate.get("entity_id") == item.get("entity_id")
+        and reported_conditions_key(candidate["conditions"]) == reported_conditions_key(item["conditions"])
+    )
+
+
 def paper_validation_issues(
     record: dict, notices: list[Notice], sources: dict, audit_facts: list[dict], table_gaps: list[dict],
-    *, review_candidates: list[dict] | None = None, reported_conflicts=(),
+    *, source_index: dict, decisions: list[dict], review_context: dict,
+    review_candidates: list[dict] | None = None, reported_conflicts=(),
 ) -> tuple[list[dict], list[dict]]:
     """将原文待办写入规范栏目，以同一编号关联缺失说明。"""
+    notices = _review_position_notices(record, notices, sources, source_index)
     facts, diagnostics = _review_findings(record, notices, sources, audit_facts, table_gaps, review_candidates)
-    group_table_sample_questions(facts, table_gaps)
+    group_table_sample_questions(facts, table_gaps, decisions, record["sample_states"])
     valid_ids = {record["record_id"], *(item[key] for name, key in REGISTRIES.items() for item in record[name])}
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
     add_reported_conflicts(facts, runs, sources, reported_conflicts)
@@ -86,6 +190,8 @@ def paper_validation_issues(
         issues.append(issue)
         if identity is None:
             continue
+        if "comparison" in finding:
+            review_context[issue_id] = {"comparison": finding["comparison"]}
         field = finding["field"]
         run = runs.get(run_id, {})
         target = field["target"]
@@ -230,6 +336,11 @@ def add_result_disagreements(facts, record):
     for key, values in groups.items():
         if len(values) < 2:
             continue
+        anchors = [member.get("source_text") or {} for member, _ in values]
+        if (len(anchors) == 2 and all(anchor.get("_unpaired") for anchor in anchors)
+                and len({(a["evidence_id"], a["quote"]) for a in anchors}) == 1
+                and anchors[0]["value_span_id"] != anchors[1]["value_span_id"]):
+            continue
         _, base = values[0]
         if all(q["value"] == base["value"] and same_reported_unit(q["unit_raw"], base["unit_raw"])
                for _, q in values[1:]):
@@ -370,8 +481,13 @@ def add_figure_sign_questions(facts, record, sources):
                     })
 
 
-def group_table_sample_questions(facts, table_gaps):
+def group_table_sample_questions(facts, table_gaps, decisions, states):
     """把由同一列样品归属决定的已核实表值合为一次确认。"""
+    reviews = defaultdict(list)
+    for decision in decisions:
+        if decision["action"] == "column":
+            reviews[decision["evidence_ids"][0], decision["run_id"], decision["column"]].append(decision)
+    names = {state["sample_state_id"]: state["reported_name"] for state in states}
     columns = defaultdict(dict)
     for gap in table_gaps:
         if "table_value" in gap:
@@ -387,12 +503,18 @@ def group_table_sample_questions(facts, table_gaps):
         for row in cells:
             del facts["table", ref, row, column]
         heading = next(iter(cells.values()))["column_label"].strip() or f"原表第 {column + 1} 列"
+        message = f"请确认「{heading}」对应的样品状态，确认后保存下列 {len(cells)} 个已核对的原表值。"
+        opinions = reviews[ref, run_id, column]
+        if len(opinions) == 1 and opinions[0]["outcome"] == "verified":
+            state = opinions[0]["sample_state_id"]
+            if state in eligible and state in names:
+                message += f" 同列已有结果核实为「{names[state]}」，请核对剩余行是否适用。"
         facts["table_sample", ref, run_id, column] = {
             "kind": "conflict", "issue_type": "unresolved_table_sample", "run_id": run_id,
             "evidence_ids": [ref], "column": column, "sample_state_ids": sorted(eligible),
             "field": {"target": "observations", "name": heading},
             "table_values": [cells[row]["table_value"] for row in sorted(cells)],
-            "message": f"请确认「{heading}」对应的样品状态，确认后保存下列 {len(cells)} 个已核对的原表值。",
+            "message": message,
         }
 
 
@@ -420,6 +542,90 @@ def _opposite_figure_value(source, figure, names, value):
                     and Decimal(other[1].replace("−", "-")) == -Decimal(str(value["value"]))):
                 return raw
     return None
+
+
+def _review_position_notices(record, notices, sources, source_index):
+    """从正文量值提示中逐项扣除已解释的位置，保留原始扫描和独立的冲突、候选。"""
+    runs = {item["run_id"]: item for item in record["experiment_runs"]}
+    figures = defaultdict(set)
+    for series in record["series_sets"]:
+        figures[series["run_id"]].update(reported_figure_ids(series["source"].get("figure") or ""))
+
+    remaining = []
+    for notice in notices:
+        kind = notice[0]
+        if kind not in {"unclassified_source_values", "unassigned_source_positions"}:
+            remaining.append(notice)
+            continue
+        details = notice[2]
+        (ref,) = details["record"]["evidence_ids"]
+        page = source_index[ref]
+        owners = set(page.get("methods", ())) | set(page.get("results", ()))
+        run = runs.get(next(iter(owners))) if len(owners) == 1 else None
+        if page["origin"] != "text" or not run or ref not in run["evidence_ids"]:
+            remaining.append(notice)
+            continue
+        if kind == "unclassified_source_values":
+            keys = page.get("pending_spans", ())
+        else:
+            keys = [key for key, status in page["status"].items() if status == "unassigned"]
+        if not keys or any(key not in page["spans"] for key in keys):
+            remaining.append(notice)
+            continue
+        text = sources[ref]["quote"]
+        known_figures = reported_figure_ids(text) & figures[run["run_id"]]
+        pending = []
+        for key in keys:
+            left, right = page["spans"][key]
+            raw = text[left:right]
+            if page.get("status", {}).get(key) == "partial":
+                pending.append(raw)
+                continue
+            if compact_source(raw) in known_figures and re.search(r"(?:图|\bfig(?:ure)?\.?)\s*$", text[:left], re.I):
+                continue
+            if _registered_condition(run, ref, sources, left, right):
+                continue
+            pending.append(raw)
+        if len(pending) == len(keys):
+            remaining.append(notice)
+        elif pending:
+            message = f"原文中仍有 {len(pending)} 处量值用途待核对，包括{'、'.join(pending[:6])}。"
+            remaining.append((kind, message, details))
+    return remaining
+
+
+def _registered_condition(run, ref, sources, left, right):
+    """仅认同一子实验内能从原位回查的单个条件，不以相同数字推定用途。"""
+    source = sources[ref]
+    text = source["quote"]
+    raw = text[left:right]
+    value = read_reported_quantity(raw)
+    if not value or value["kind"] != "scalar" or not value["unit_raw"] or text.count(raw) != 1:
+        return False
+    start = source["start_char"] + left
+    for name, condition in run["conditions"].items():
+        literal = condition["raw_text"]
+        if (condition.get("value") != value["value"] or condition.get("operator") != value.get("operator")
+                or condition.get("uncertainty") is not None or condition.get("basis")
+                or not same_reported_unit(condition.get("unit_raw", condition.get("unit")), value["unit_raw"])
+                or not literal or text.count(literal) != 1 or literal.count(raw) != 1
+                or text.index(literal) + literal.index(raw) != left):
+            continue
+        proof = run.get("field_evidence", {}).get(field_pointer("conditions", name))
+        if proof:
+            if any(sources[key]["start_char"] <= start and start + len(raw) <= sources[key]["end_char"]
+                   for key in proof["evidence_ids"]):
+                return True
+            continue
+        # 未绑定摘录时只接受明确的投料短语，完整对象必须与条件名对应。
+        if literal != raw or len(run["sample_state_ids"]) != 1:
+            continue
+        label = re.fullmatch(r"(.{2,}?)(?:用量|投加量|添加量|体积|质量| dosage| volume| mass)", name, re.I)
+        if not label or not re.match(rf"\s*(?:of\s+)?{re.escape(label[1])}(?=$|[\s,，。；;、]|对|进行)", text[right:]):
+            continue
+        if re.search(r"(?:采用|取|加入|投加|使用|\busing|\bwith|(?:采用|使用)[^，。；,;\n]+对)\s*$", text[:left], re.I):
+            return True
+    return False
 
 
 def _review_findings(record, notices, sources, audit_facts, table_gaps, review_candidates=None):
@@ -467,9 +673,21 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             })
             if message not in issue["message"]:
                 issue["message"] += " " + message
+        elif kind == "unmatched_cycle_states" and refs:
+            facts.setdefault((kind, run_id, refs[0]), {
+                **finding, "kind": "gap", "field": {"target": "sample_states", "name": "实测轮次与样品状态"},
+            })
         elif kind == "unverified_shared_quantity" and refs:
             facts.setdefault((kind, candidate_id, message), {
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "配方与实验参数的原值"},
+            })
+        elif kind == "ambiguous_result_scope" and refs and details[0].get("comparison"):
+            comparison = details[0]["comparison"]
+            key = (kind, run_id, comparison["field"], comparison["name"],
+                   json.dumps(comparison["proposed"], ensure_ascii=False, sort_keys=True))
+            facts.setdefault(key, {
+                **finding, "kind": "gap", "comparison": comparison,
+                "field": {"target": "evidence", "name": comparison["name"]},
             })
         elif kind in {"unassigned_source_positions", "unclassified_source_values", "unassigned_experimental_sources",
                       "unresolved_experiment_results", "unread_figure_image", "incomplete_local_review",

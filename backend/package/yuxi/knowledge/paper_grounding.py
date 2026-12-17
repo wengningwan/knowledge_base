@@ -667,9 +667,22 @@ def _ground_prose(
                 relation = _parallel_metric_assignment(
                     text, spans, quote, span, anchor, observation, metric_mentions, baselines,
                 )
-            labels = [relation.label] if relation else metric_pattern.finditer(text, quote.start(), quote.end())
+            labels = [relation.label] if relation else list(metric_pattern.finditer(text, quote.start(), quote.end()))
+            action = None
+            if not labels and requested and not (fit_mentions or result.get("position") or result.get("fit_result")):
+                if action := _quantity_action(text, metric, quote, span, observation.get("conditions", {})):
+                    labels = [action]
             for label in labels:
-                group = [span] if relation else _prose_value_group(text, spans, label, span, end)
+                if (not relation and label.end() <= span.start
+                        and _unit_key(span.quantity["unit_raw"]) in _DURATION_UNITS | {"次"}
+                        and _excluded_action(text, label, span)):
+                    continue
+                group = [span] if relation or action else _prose_value_group(text, spans, label, span, end)
+                unpaired = False
+                if (not group and anchor.get("_reviewed") and subject and not entity_labels
+                        and _unpaired_values(text, spans, quote, label, span, observation, result, subject)):
+                    group = [span]
+                    unpaired = True
                 if (not group and anchor.get("_reviewed") and label.end() <= span.start
                         and sum(item.sentence == span.sentence for item in spans) == 1
                         and len(list(metric_pattern.finditer(text, start, end))) == 1
@@ -858,12 +871,14 @@ def _ground_prose(
                             text, quote.start(), quote.end(),
                         ):
                             quantity[field] = literal
-                matched[span.value_span_id] = quantity, reported_subject, process_level
+                matched[span.value_span_id] = quantity, reported_subject, process_level, unpaired
 
     if len(matched) != 1:
         return {}, reason if not matched else "引文同时命中多个原文数值位置。"
-    value_span_id, (quantity, reported_subject, process_level) = next(iter(matched.items()))
+    value_span_id, (quantity, reported_subject, process_level, unpaired) = next(iter(matched.items()))
     source_text = {**anchor, "value_span_id": value_span_id}
+    if unpaired:
+        source_text["_unpaired"] = True
     if process_level:
         source_text["_submitted_state"] = observation["sample_state_id"]
     if subject != reported_subject:
@@ -878,6 +893,78 @@ def _ground_prose(
     )
     return {"source_text": source_text, "metric_id": name, "value": quantity,
             **({"sample_state_id": None} if process_level else {})}, ""
+
+
+def _excluded_action(text, label, span):
+    """排除紧邻否定、假设或作为后续操作前提的时长和次数。"""
+    before = text[span.sentence[0]:label.start()]
+    after = text[span.end:span.sentence[1]]
+    return re.search(r"(?:不|未|无须|无需|禁止|建议|假设|若|\bnot|\bnever|\bif)\s*$", before, re.I) or re.match(
+        r"\s*(?:后|时|再|然后|之后|before\b|after\b)", after, re.I,
+    )
+
+
+def _quantity_action(text, metric, quote, span, conditions):
+    """量名省略次数或时长时，核实动作紧邻原值且单位和限定相符。"""
+    match = re.fullmatch(r"(.{2,}?)(次数|总时间|时长|耗时| duration| count)", metric.strip(), re.I)
+    if not match or span.quantity["kind"] != "scalar":
+        return None
+    unit = _unit_key(span.quantity["unit_raw"])
+    count = match[2].lower() in {"次数", " count"}
+    if unit not in ({"次"} if count else _DURATION_UNITS):
+        return None
+    if re.match(r"\s*[,、]?\s*(?:或|和|与|及|or\b|and\b)?\s*\d", text[span.end:span.sentence[1]], re.I):
+        return None
+    action = _prose_label(match[1])
+    for label in action.finditer(text, quote.start(), span.start):
+        if not re.fullmatch(r"\s*(?:为|达|用时|耗时)?\s*", text[label.end():span.start]):
+            continue
+        left = max(span.sentence[0], *(text.rfind(mark, span.sentence[0], label.start()) + 1 for mark in ",;"))
+        clause = text[left:label.end()]
+        if re.search(r"不|未|无须|无需|禁止|每次|分别|建议|假设|若|\b(?:not|never|each|if)\b", clause, re.I):
+            continue
+        if match[2] == "总时间" and not (
+            re.search(r"共计|累计|总计", clause) or any(
+                value.get("value") is not None and _unit_key(value.get("unit_raw", value.get("unit")))
+                in _DURATION_UNITS | {"a", "年", "月", "周", "yr", "year"}
+                and _prose_label(value["raw_text"]).search(text, left, label.start())
+                for value in conditions.values()
+            )
+        ):
+            continue
+        return label
+    return None
+
+
+def _unpaired_values(text, spans, quote, label, span, observation, result, subject):
+    """复核只确认同一对象的两项原值，不为未配对的分别陈述推算具体档位。"""
+    if (observation.get("sample_state_id") or observation.get("sample_state_ids")
+            or observation.get("series_set_id") or observation.get("entity_id")
+            or result.get("entity_id") or result.get("fit_result") or result.get("position")
+            or any(observation.get(key) for key in ("temperature", "loading", "pressure"))):
+        return False
+    pair = [item for item in spans if item.sentence == span.sentence]
+    if len(pair) != 2 or not quote.start() <= label.start() < label.end() <= pair[0].start or pair[1].end > quote.end():
+        return False
+    prefix = text[quote.start():label.end()]
+    conditions = observation["conditions"]
+    owner = _prose_label(subject)
+    adjacent = any(re.fullmatch(r"\s*的?\s*", text[match.end():label.start()])
+                   for match in owner.finditer(text, quote.start(), label.start()))
+    if (not conditions or not (owner.search(label[0]) or adjacent)
+            or re.search(r"并非|不是|可能|假设|预计|或许|分别", prefix)
+            or any(value.get("value") is not None or value.get("unit_raw", value.get("unit"))
+                   or value.get("kind") == "range"
+                   or not re.match(r"不同|various\b", value["raw_text"], re.I)
+                   or not _prose_label(value["raw_text"]).search(prefix) for value in conditions.values())):
+        return False
+    unit = _unit_key(pair[0].quantity["unit_raw"])
+    return bool(
+        unit and unit == _unit_key(pair[1].quantity["unit_raw"])
+        and all(item.quantity["kind"] == "scalar" and "operator" not in item.quantity for item in pair)
+        and re.fullmatch(r"\s*分别\s*为\s*", text[label.end():pair[0].start])
+        and re.fullmatch(r"\s*或\s*", text[pair[0].end:pair[1].start])
+    )
 
 
 def _same_prose_scope(peer, observation):

@@ -172,7 +172,7 @@ const saveReview = async (change) => {
     version: current.review?.version || 0
   })
   if (disposed || snapshot.value !== current) return null
-  const records = [...(current.review?.records || [])]
+  const records = result.records || [...(current.review?.records || [])]
   if (result.record) {
     const index = records.findIndex((record) => record.record_id === result.record.record_id)
     if (index === -1) records.push(result.record)

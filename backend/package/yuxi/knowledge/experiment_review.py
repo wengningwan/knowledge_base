@@ -39,7 +39,7 @@ class ExperimentReviewRequest(BaseModel):
     version: int = Field(ge=0)
     record_id: str | None = Field(default=None, max_length=64)
     fragment_id: str | None = Field(default=None, pattern=r"^f[1-9][0-9]*$", max_length=32)
-    action: Literal["save", "confirm", "exclude", "resolve"]
+    action: Literal["save", "confirm", "exclude", "resolve", "undo"]
     task_id: str | None = Field(default=None, min_length=1, max_length=256)
     sample_state_id: str | None = Field(default=None, min_length=1, max_length=256)
     resolution: Literal["unreported", "ignored", "checked"] | None = None

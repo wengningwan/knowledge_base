@@ -17,7 +17,11 @@ from yuxi.knowledge.adsorption_contract import (
     validate_shape,
 )
 from yuxi.knowledge.chunking.source import source_sha256
-from yuxi.knowledge.experiment_corrections import experiment_correction_tasks
+from yuxi.knowledge.experiment_corrections import (
+    experiment_correction_tasks,
+    record_review_action,
+    undo_review_action,
+)
 from yuxi.knowledge.experiment_review import (
     ExperimentReviewRequest,
     ExperimentReviewValidationError,
@@ -112,7 +116,7 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                     key: value for key, value in coverage.items()
                     if key not in {
                         "manual_review", "review_candidates", "canonical", "correction_tasks", "numeric_issue_candidates",
-                        "experiment_inventory", "parameter_edits", "stage_results", "fact_index",
+                        "experiment_inventory", "parameter_edits", "stage_results", "fact_index", "review_context",
                     }
                 },
                 "message": revision.error_message or "", "cards": [], "evidence": [],
@@ -265,12 +269,18 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
             cards, evidence = await repo.read_result(session, revision)
             records = experiment_review_records(cards, coverage)
             task = None
+            undo = change.action == "undo"
+            if undo and (coverage.get("review_source") != "canonical" or not change.task_id
+                         or any(value is not None for value in (
+                             change.record_id, change.fragment_id, change.resolution, change.fields, change.sample_state_id,
+                         ))):
+                raise ExperimentReviewValidationError("撤销只能指定当前草稿的一条校对任务")
             if change.task_id is not None:
                 task = next((item for item in experiment_correction_tasks(coverage, evidence, records)
                              if item["task_id"] == change.task_id), None)
                 if task is None:
                     raise ExperimentReviewValidationError("该校对任务不属于当前草稿")
-                if change.action not in {"save", "resolve"}:
+                if change.action not in {"save", "resolve", "undo"}:
                     raise ExperimentReviewValidationError("请选择保存校对结果或处理说明")
                 if change.record_id is not None and change.record_id != task.get("record_id"):
                     raise ExperimentReviewValidationError("校对任务与目标记录不一致")
@@ -299,7 +309,10 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                 raise ExperimentReviewValidationError("当前操作不能确认数表样品归属")
             record = None
             resolution_evidence = None
-            if column_save:
+            if undo:
+                if not task.get("can_undo"):
+                    raise ExperimentReviewValidationError("这条校对没有可撤销的提交")
+            elif column_save:
                 resolution_evidence = task["fields"]["evidence_ids"]
             elif change.action == "resolve":
                 if change.resolution is None:
@@ -373,21 +386,29 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                     if positions:
                         record["table_cells"] = positions
             version = change.version + 1
+            updated_at = utc_now().isoformat()
             items = dict(review.get("items", {}))
             if record is not None:
-                items[record["record_id"]] = {"record": record, "operator_id": uid, "updated_at": utc_now().isoformat()}
+                items[record["record_id"]] = {"record": record, "operator_id": uid, "updated_at": updated_at}
                 records[record["record_id"]] = record
             resolutions = dict(review.get("resolutions", {}))
-            if task is not None:
+            history = review.get("history", {})
+            if undo:
+                history = undo_review_action(review, task, items, resolutions, uid, updated_at)
+            elif task is not None:
                 resolutions[task["task_id"]] = {
                     "outcome": "saved" if change.action == "save" else change.resolution,
                     "record_id": record["record_id"] if record else task.get("record_id"),
                     "evidence_ids": resolution_evidence,
-                    "operator_id": uid, "updated_at": utc_now().isoformat(),
+                    "operator_id": uid, "updated_at": updated_at,
                     **({"sample_state_id": change.sample_state_id} if column_save else {}),
                 }
-            review = {"version": version, "items": items, "resolutions": resolutions}
+                if coverage.get("review_source") == "canonical":
+                    history = record_review_action(review, task, resolutions, uid, updated_at)
+            review = {"version": version, "items": items, "resolutions": resolutions, "history": history}
             reviewed_coverage = {**coverage, "manual_review": review}
+            if undo:
+                records = experiment_review_records(cards, reviewed_coverage)
             edits = coverage.get("parameter_edits")
             workspace = None
             if coverage.get("review_source") == "canonical":
@@ -395,7 +416,10 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
                 validate_shape(published, output_schema())
                 validate_references(published)
                 if edits:
-                    edits = retain_current_edits(published, edits)
+                    retained = retain_current_edits(published, edits)
+                    if undo and retained != edits:
+                        raise ExperimentReviewValidationError("撤销会影响已保存的参数修改，请先核对关联记录")
+                    edits = retained
                     _parameter_export(published, edits)
                     await repo.save_parameter_edits(session, revision, edits)
                 workspace = {**project_parameters(published, edits or {}), "editable": True}
@@ -406,6 +430,7 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
             tasks = experiment_correction_tasks(reviewed_coverage, evidence, records)
     return {
         "version": version, "record": record, "tasks": tasks,
+        **({"records": list(records.values())} if undo else {}),
         "table_observations": table_observations, "workspace": workspace,
     }
 
@@ -531,6 +556,7 @@ async def restructure_experiment_cards(kb_id, file_id, *, uid, model_spec, expec
 async def run_knowledge_structure(context):
     """从冻结正文分批抽取，只有有效 lease 可以保存草稿。"""
     from yuxi.knowledge.structure import extract_paper_record
+    from yuxi.services.paper_review_advice import prepare_review_advice
 
     repo = KnowledgeStructureRepository()
     file_repo = KnowledgeFileRepository()
@@ -572,6 +598,7 @@ async def run_knowledge_structure(context):
         result["coverage"]["source_check"]["initial_export"] = await asyncio.to_thread(
             _check_initial_export, result["canonical"],
         )
+        await prepare_review_advice(result, control)
         await control.check_cancelled()
         # 使用现有文件操作锁与 Task lease 事务，排除正文发布与迟到写入。
         async with file_repo.lock_file_operation(revision.kb_id, revision.file_id, control):

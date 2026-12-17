@@ -29,7 +29,7 @@ _NUMBER = (
     r"(?:[eE][+−-]?\d+)?"
 )
 _UNIT_TOKEN = r"[a-zA-ZµμΩÅÅ℃℉°%％‰]+(?:\^?[+−-]\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+)?"
-_UNIT = rf"{_UNIT_TOKEN}(?:(?:\s*[·⋅/×]\s*|\s+){_UNIT_TOKEN})*"
+_UNIT = rf"(?:次|{_UNIT_TOKEN}(?:(?:\s*[·⋅/×]\s*|\s+){_UNIT_TOKEN})*)"
 _HEADING = re.compile(rf"(.+?)\s*/\s*(?:[（(]\s*({_UNIT})\s*[）)]|({_UNIT}))")
 _QUANTITY = re.compile(rf"([<≤>≥≈~]?)[ ]*({_NUMBER})(?:\s*[~～–—至-]\s*({_NUMBER}))?\s*({_UNIT})?")
 _NUMERIC_CELL = re.compile(r"\s*(?:[<≤>≥≈~]\s*)?[+−-]?(?:\d|\.\d)")
@@ -836,6 +836,74 @@ def _table_mentions(table, refs, sources):
                 yield source["quote"]
 
 
+def cycle_table_levels(text, grid=None):
+    """从单一轮次列独立清点原表中明确列出的递增整数，不补中间缺号。"""
+    if grid is None:
+        grid = table_grid(text, 0, len(text))
+    if not grid or len(grid.rows) < grid.header_rows + 2:
+        return None
+    columns = [
+        (index, column) for index, column in enumerate(_table_headers(text, grid))
+        if not column.unit_conflict and column.unit in (None, "", "次")
+        and (_cycle_axis(column, []) or re.fullmatch(r".+次数", column.name))
+    ]
+    if len(columns) != 1:
+        return None
+    index, column = columns[0]
+    levels = []
+    for number, row in enumerate(grid.rows[grid.header_rows:], grid.header_rows):
+        if index >= len(row) or not _unmerged_cell(grid, number, index):
+            return None
+        left, right = row[index]
+        match = re.fullmatch(r"([1-9]\d{0,8})\s*次?", _cell(text[left:right]))
+        if not match or levels and int(match[1]) <= levels[-1]:
+            return None
+        levels.append(int(match[1]))
+    return {"column": index, "name": column.name, "levels": levels}
+
+
+def missing_cycle_states(record, axes, mappings):
+    """用表格实列轮次回查实验目录，不从推荐次数推断样品。"""
+    states = {item["sample_state_id"]: item for item in record["sample_states"]}
+    owners = _mappings_by_source(mappings)
+    for run in record["experiment_runs"]:
+        for ref in sorted(axes.keys() & set(run["evidence_ids"])):
+            axis = axes[ref]
+            options = owners.get(ref, [])
+            if len(options) > 1:
+                continue
+            mapping = options[0] if options else None
+            if mapping and (mapping["run_id"] != run["run_id"] or "result_rows" in mapping
+                            or not mapping["result_columns"]):
+                continue
+            declared = mapping and mapping.get("sample_state_by_condition_column") == axis["column"]
+            known = {level for _, level, _ in _cycle_labels(axis, (states[k] for k in run["sample_state_ids"]))}
+            if declared:
+                linked = defaultdict(set)
+                for obs in record["observations"]:
+                    if (obs["run_id"] == run["run_id"] and obs["observation_id"].startswith("obs:table:")
+                            and ref in obs["evidence_ids"] and obs.get("sample_state_id") in run["sample_state_ids"]
+                            and (condition := obs["conditions"].get(axis["name"]))):
+                        linked[obs["sample_state_id"]].add(condition.get("value"))
+                known.update(next(iter(levels)) for levels in linked.values() if len(levels) == 1)
+            missing = sorted(set(axis["levels"]) - known)
+            if missing and (declared or known.intersection(axis["levels"])):
+                yield {"run_id": run["run_id"], "evidence_ids": [ref], "name": axis["name"], "levels": missing}
+
+
+def shared_condition_mappings(proposals):
+    """只共享各实验声明一致、没有局部对象或行列绑定的条件表。"""
+    allowed = {"run_id", "evidence_ids", "condition_columns", "result_columns", "ignored_columns", "sample_scope"}
+    signatures = set()
+    for item in proposals:
+        if (item["result_columns"] or not item["condition_columns"] or item.get("sample_scope", "experiment") != "experiment"
+                or any(value is not None and value != [] for key, value in item.items() if key not in allowed)):
+            return False
+        signatures.add((tuple(item["evidence_ids"]), tuple(sorted(item["condition_columns"])),
+                        tuple(sorted(item.get("ignored_columns", ())))))
+    return len(signatures) == 1
+
+
 def project_table_observations(
     record: dict, sources: dict, mappings: list[dict], measurements: dict[str, list[Measurement]],
     notices: list, *, shared_tables: set[str],
@@ -878,16 +946,8 @@ def project_table_observations(
             item["run_id"] not in runs or ref not in runs[item["run_id"]]["evidence_ids"]
             for item in proposals
         )
-        condition_only = (
-            not mapping["result_columns"] and len(grid.rows) == grid.header_rows + 1
-            and mapping.get("sample_scope") == "experiment" and mapping.get("entity_id") is None
-            and all(
-                {key: value for key, value in item.items() if key != "run_id"}
-                == {key: value for key, value in mapping.items() if key != "run_id"}
-                for item in proposals
-            )
-        )
-        if len(proposals) > 1 and condition_only and not missing_run:
+        if (len(proposals) > 1 and not missing_run and len(grid.rows) == grid.header_rows + 1
+                and shared_condition_mappings(proposals)):
             for proposal in proposals:
                 owner = runs[proposal["run_id"]]
                 positions = _project_condition_table(proposal, text, grid, headers, owner)
@@ -1168,6 +1228,18 @@ def _project_table(
     sample_names, unclear_ordinal = _sample_factors(
         states, batches, [headers[column] for column in conditions], ref, mentions,
     )
+    cycle_template = None
+    if (len(conditions) == 1 and results and sample is None and metric is None
+            and state_column in (None, conditions[0])
+            and not (invalid or unmapped or split or row_bindings or mapping.get("column_states")
+                     or bindings or mapping.get("_axes") or row_condition or horizontal_rows)
+            and selected_rows == set(range(grid.header_rows, len(rows)))
+            and any(item["evidence_id"] == ref and item["provenance_scope"] == "this_work"
+                    for item in record["evidence"])
+            and (axis := cycle_table_levels(sources[ref]["quote"], grid)) and axis["column"] == conditions[0]):
+        cycle_template = _cycle_factors(axis, states, sample_names)
+        if cycle_template:
+            state_column, experiment_level = axis["column"], False
     distinct_axis = _has_state_axis(sample_names)
     column_states, unresolved_columns = {}, set()
     for column in results:
@@ -1349,7 +1421,7 @@ def _project_table(
         elif state_column is not None:
             sample_id = _condition_state(
                 state_column, conditions, headers, sample_names, row_conditions, record, run, states, ref, row_index,
-                suffix=f":{active[0]}" if split else "",
+                suffix=f":{active[0]}" if split else "", cycle_template=cycle_template,
             )
             if sample_id is None or context is not None and context[0] is not None and context[0] != sample_id:
                 row_error = "同行条件与声明的样品状态不一致。"
@@ -1592,6 +1664,9 @@ def _project_table(
         else:
             gaps.append(_table_gap(ref, "曲线未找到满足轴列、单位和样品归属的原表数据点。", run_id))
     used_states = split_states | {position[0] for position in positions.values() if position is not None}
+    if cycle_template and used_states - previous_states - {None}:
+        proof = run.setdefault("field_evidence", {}).setdefault("/sample_state_ids", {"evidence_ids": []})
+        proof["evidence_ids"] = list(dict.fromkeys([*proof["evidence_ids"], ref]))
     if recovered_state is not None:
         sample_id = recovered_state["sample_state_id"]
         if sample_id in used_states:
@@ -1836,6 +1911,46 @@ def _cycle_axis(heading, passages):
     return bool(re.search(r"循环次数|周期数|轮次|\bcycles?\b", heading.name, re.I)) or (
         heading.name.endswith("次数") and any("循环" in text for text in passages)
     )
+
+
+def _cycle_labels(axis, states):
+    """从登记名称读取与表头操作一致的轮次和保留原措辞的命名模板。"""
+    operation = _key(axis["name"]).removesuffix("次数") if axis["name"].endswith("次数") else ""
+    for state in states:
+        label = state["reported_name"]
+        if operation and operation != "循环":
+            if operation not in _key(label):
+                continue
+        elif not re.search(r"循环|第\s*\d+\s*(?:轮|周期)|\bcycle\b", label, re.I):
+            continue
+        matches = list(re.finditer(r"第\s*([1-9]\d{0,8})\s*(?:次|轮|周期)|\bcycle\s*(?:no\.?\s*)?([1-9]\d{0,8})\b",
+                                   label, re.I))
+        if len(matches) == 1:
+            match = matches[0]
+            start, end = match.span(match.lastindex)
+            yield state, int(label[start:end]), (label[:start], label[end:])
+
+
+def _cycle_factors(axis, states, samples):
+    """仅以同一批次、同一命名规则且已有至少两个原表取值的状态补齐轮次轴。"""
+    labels = list(_cycle_labels(axis, states.values()))
+    levels = {level for _, level, _ in labels}
+    if (len(levels) < 2 or len(levels) != len(states) or not levels.issubset(axis["levels"])
+            or len({state["sample_batch_id"] for state, _, _ in labels}) != 1
+            or len({template for _, _, template in labels}) != 1):
+        return None
+    key = _key(axis["name"])
+    additions = {}
+    for state, level, _ in labels:
+        sample_id = state["sample_state_id"]
+        value = {"value": level, "unit": None, "raw_text": state["reported_name"]}
+        factors = samples[sample_id][1]
+        if key in factors and not _same_parameter(factors[key], value, axis["name"]):
+            return None
+        additions[sample_id] = value
+    for sample_id, value in additions.items():
+        samples[sample_id][1][key] = value
+    return labels[0][2]
 
 
 def _experiment_condition_table(headers, rows, conditions, ignored, samples, passages, *, single_batch):
@@ -2531,7 +2646,8 @@ def _sample_factors(states, batches, columns, ref, mentions):
     return samples, unclear_ordinal
 
 
-def _condition_state(column, conditions, headers, samples, values, record, run, states, ref, row, *, suffix):
+def _condition_state(column, conditions, headers, samples, values, record, run, states, ref, row, *,
+                     suffix, cycle_template):
     """按已证实的状态轴解析原行取值，登记同批次的新取值。"""
     if column not in conditions:
         return None
@@ -2554,6 +2670,15 @@ def _condition_state(column, conditions, headers, samples, values, record, run, 
         return None
     sample_id = f"state:table:{ref}:{row}{suffix}"
     label = f'{name} {value["raw_text"]}'
+    if cycle_template:
+        prefix, suffix_text = cycle_template
+        label = f'{prefix}{int(value["value"])}{suffix_text}'
+        if any(_key(label) in _state_labels(item) for item in record["sample_states"]):
+            return None
+    elif _cycle_axis(headers[column], []) or name.endswith("次数"):
+        return None
+    if any(item["sample_state_id"] == sample_id for item in record["sample_states"]):
+        return None
     state = {
         "sample_state_id": sample_id, "sample_batch_id": batch_ids.pop(),
         "reported_name": label, "evidence_ids": [ref],
@@ -2607,8 +2732,10 @@ def _same_parameter(left, right, name=""):
     left_unit = _unit_key(left.get("unit", left.get("unit_raw")))
     right_unit = _unit_key(right.get("unit", right.get("unit_raw")))
     units = {left_unit, right_unit}
-    if len(units) > 1 and not (_key(name).endswith("次数") and units == {"次", ""}):
-        return False
+    if len(units) > 1:
+        ordinal = _key(name).endswith("次数") or re.search(r"轮次|周期数|\bcycles?\b", name, re.I)
+        if not ordinal or units != {"次", ""}:
+            return False
     if type(left.get("value")) in (int, float) and type(right.get("value")) in (int, float):
         return left["value"] == right["value"] and left.get("operator") == right.get("operator")
     if "minimum" in left and "minimum" in right:

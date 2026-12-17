@@ -206,9 +206,11 @@ def _redirect_observation_refs(record, aliases):
 
 
 def _merge_table_restatements(observations, measurements, sources, record, restatements):
-    """合并正文明确引用同表、同一实验条件和同一数据格的重复结果。"""
+    """核对正文复述的唯一原格，无表号时须有完整一致的对象、条件和量名。"""
     table_label = re.compile(r"(?:表|\btable)\s*([a-z]?\d+[a-z]?)(?!\w)", re.I | re.ASCII)
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
+    states = {state["sample_state_id"]: _parameter_name(state["reported_name"]) for state in record["sample_states"]}
+    local = {item["evidence_id"] for item in record["evidence"] if item["provenance_scope"] == "this_work"}
     axis_names = {series["series_set_id"]: _parameter_name(series["y"]["quantity"] or "").casefold()
                   for series in record["series_sets"] if series["source"]["data_availability"] == "reported_points"}
     grounded, tables = {}, defaultdict(list)
@@ -217,6 +219,8 @@ def _merge_table_restatements(observations, measurements, sources, record, resta
         if not key.startswith("obs:table:"):
             continue
         for member, proof in members:
+            if member.get("value", {}).get("kind") == "scalar" and len(proof[0][2]) == 1 and proof[0][2].keys() <= local:
+                tables[observation["run_id"], None, member["value"]["value"]].append((key, member, proof))
             for ref in proof[0][2]:
                 label = table_label.search(sources[ref]["location"])
                 if label and "value" in member:
@@ -227,7 +231,7 @@ def _merge_table_restatements(observations, measurements, sources, record, resta
         if key.startswith("obs:table:") or any(name in observation for name in (
             "series_set_id", "ordered_species_pair", "result_details", "composition_basis",
             "temperature", "pressure", "loading", "selectivity", "loading_domain",
-        )) or not observation["conditions"] or _CITED.search(observation.get("data_origin") or ""):
+        )) or _CITED.search(observation.get("data_origin") or ""):
             continue
         for index, (member, proof) in enumerate(grounded[key]):
             anchor = member.get("source_text")
@@ -238,7 +242,7 @@ def _merge_table_restatements(observations, measurements, sources, record, resta
                 continue
             report = sources[anchor["evidence_id"]]["quote"]
             labels = {label.casefold() for label in table_label.findall(report)}
-            if len(labels) != 1:
+            if len(labels) > 1:
                 continue
             metric = _parameter_name(anchor["metric"]).casefold()
             subject = _parameter_name(anchor.get("subject") or "").casefold()
@@ -248,8 +252,16 @@ def _merge_table_restatements(observations, measurements, sources, record, resta
             conditions = reported_conditions_key(observation["conditions"])
             value = _parameter_key(member["value"])
             matches = []
-            for destination, other, checks in tables[observation["run_id"], next(iter(labels))]:
+            implicit = not labels or not conditions
+            if implicit and (anchor["evidence_id"] not in local or not observation.get("sample_state_id")
+                             or member["value"]["kind"] != "scalar"):
+                continue
+            lookup = ((observation["run_id"], next(iter(labels))) if labels
+                      else (observation["run_id"], None, value["value"]))
+            for destination, other, checks in tables.get(lookup, ()):
                 table_row = observations[destination]
+                if implicit and not _same_table_context(observation, member, table_row, other, states, local):
+                    continue
                 actual = _parameter_name(other["metric_id"]).casefold()
                 axis = axis_names.get(table_row.get("series_set_id"))
                 if (member.get("entity_id") or observation.get("entity_id")) != (
@@ -264,7 +276,7 @@ def _merge_table_restatements(observations, measurements, sources, record, resta
                 scope = {**runs[observation["run_id"]]["conditions"], **table_row["conditions"]}
                 actual_conditions = reported_conditions_key(scope)
                 if (
-                    value == table_value and (actual in names or axis in names)
+                    value == table_value and (implicit or actual in names or axis in names)
                     and all(actual_conditions.get(k) == v for k, v in conditions.items())
                     and compatible_reported_scope(observation, table_row)
                 ):
@@ -282,6 +294,32 @@ def _merge_table_restatements(observations, measurements, sources, record, resta
             measurements[destination] = [check for _, proofs in grounded[destination] for check in proofs]
             removed[key][index] = destination
     return _remove_merged_members(observations, measurements, grounded, removed)
+
+
+def _same_table_context(observation, member, row, other, states, local):
+    """无明确表号或条件时，禁止跨档、跨曲线、跨实测和推算来源合并。"""
+    if (row.get("series_set_id") or other.get("fit_result") or not local.intersection(other["evidence_ids"])
+            or row.get("condition_context") != observation.get("condition_context")
+            or row.get("sample_state_ids") != observation.get("sample_state_ids")
+            or any(row.get(key) for key in ("temperature", "pressure", "loading", "composition_basis",
+                                             "ordered_species_pair", "selectivity", "loading_domain"))):
+        return False
+    for item in (row, observation):
+        if item.get("data_origin") and not re.fullmatch(
+            r"(?:本文)?(?:测量|测定|实测)(?:值|结果)?|measured|experimental", item["data_origin"], re.I,
+        ):
+            return False
+    if reported_conditions_key(observation["conditions"]) != reported_conditions_key(row["conditions"]):
+        return False
+    anchor = member["source_text"]
+    metric, actual = _parameter_name(anchor["metric"]), _parameter_name(other["metric_id"])
+    subject = _parameter_name(anchor.get("subject") or "")
+    sample = states[observation["sample_state_id"]]
+    if subject and subject != sample and subject + metric != actual:
+        return False
+    return actual in (metric, subject + metric) or (
+        metric.endswith(actual) and len(prefix := metric.removesuffix(actual)) >= 2 and sample.endswith(prefix)
+    )
 
 
 def _merge_anchored_prose(observations, measurements, sources):
@@ -558,7 +596,7 @@ def _parameter_key(parameter: dict) -> dict:
     """保存数量的值、单位和语义限定以比较原文归属。"""
     fields = ("value", "minimum", "maximum", "uncertainty", "operator", "basis", "range_semantics", "pressure_type")
     values = {name: parameter[name] for name in fields if name in parameter}
-    if "value" not in values and "minimum" not in values:
+    if values.get("value") is None and "minimum" not in values:
         values["value"] = _compact(parameter["raw_text"])
     if isinstance(values.get("value"), str):
         values["value"] = _compact(values["value"])
