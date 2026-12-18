@@ -142,14 +142,21 @@ def deduplicate_paper_observations(
         )
         if signature in seen:
             exact_aliases[observation_id] = seen[signature]
+            primary = observations[seen[signature]]
+            for target, (member, proof) in zip(
+                primary.get("results", [primary]), grounded_observation_members(item, measurements[observation_id]),
+                strict=True,
+            ):
+                _retain_prose_evidence(table_restatements, target, item, member, proof)
             del measurements[observation_id]
         else:
             seen[signature] = observation_id
             observations[observation_id] = item
 
     table_aliases = _merge_table_restatements(observations, measurements, sources, record, table_restatements)
-    prose_aliases = _merge_anchored_prose(observations, measurements, sources)
-    estimate_aliases = _merge_prose_estimates(record, observations, measurements, sources)
+    prose_aliases = _merge_anchored_prose(observations, measurements, sources, table_restatements)
+    estimate_aliases = _merge_prose_estimates(record, observations, measurements, sources, table_restatements)
+    reviewed_aliases = _merge_reviewed_results(observations, measurements, table_restatements)
     record["observations"] = list(observations.values())
 
     def aliases(ref):
@@ -158,7 +165,8 @@ def deduplicate_paper_observations(
         return [
             alias for table_match in table_aliases.get(ref, [ref])
             for proved in prose_aliases.get(table_match, [table_match])
-            for alias in estimate_aliases.get(proved, [proved])
+            for estimate in estimate_aliases.get(proved, [proved])
+            for alias in reviewed_aliases.get(estimate, [estimate])
         ]
 
     _redirect_observation_refs(record, aliases)
@@ -205,6 +213,15 @@ def _redirect_observation_refs(record, aliases):
         ))
 
 
+def _retain_prose_evidence(restatements, primary, observation, member, proof):
+    """将被合并的原句及其已关联的出处一并指向最终成员。"""
+    if not member.get("source_text"):
+        return
+    aliases = restatements.setdefault(id(primary), [])
+    aliases.append((observation, member, proof[0][1]))
+    aliases.extend(restatements.pop(id(member), ()))
+
+
 def _merge_table_restatements(observations, measurements, sources, record, restatements):
     """核对正文复述的唯一原格，无表号时须有完整一致的对象、条件和量名。"""
     table_label = re.compile(r"(?:表|\btable)\s*([a-z]?\d+[a-z]?)(?!\w)", re.I | re.ASCII)
@@ -235,7 +252,7 @@ def _merge_table_restatements(observations, measurements, sources, record, resta
             continue
         for index, (member, proof) in enumerate(grounded[key]):
             anchor = member.get("source_text")
-            if not anchor or "value" not in member or member.keys() & {
+            if not anchor or anchor.get("_merge_into") or "value" not in member or member.keys() & {
                 "result", "fit_result", "result_details", "sign_convention", "reported_order",
                 "author_interpretation", "reported_assignment",
             }:
@@ -284,7 +301,7 @@ def _merge_table_restatements(observations, measurements, sources, record, resta
             if len(matches) != 1:
                 continue
             destination, primary, checks = matches[0]
-            restatements.setdefault(id(primary), []).append((observation, member, proof[0][1]))
+            _retain_prose_evidence(restatements, primary, observation, member, proof)
             label, raw, cells, refs = checks[0]
             combined = list(dict.fromkeys([*refs, *proof[0][3]]))
             primary["evidence_ids"] = combined
@@ -322,7 +339,7 @@ def _same_table_context(observation, member, row, other, states, local):
     )
 
 
-def _merge_anchored_prose(observations, measurements, sources):
+def _merge_anchored_prose(observations, measurements, sources, restatements):
     """合并相同归属和条件下被重复引用的已核对原文陈述。"""
     groups = defaultdict(list)
     grounded, locations = {}, {}
@@ -336,7 +353,7 @@ def _merge_anchored_prose(observations, measurements, sources):
         scope.append(sorted(observation.get("sample_state_ids", [])))
         for index, (member, proof) in enumerate(members):
             anchor = member.get("source_text")
-            if not anchor or proof[0][2] or any(
+            if not anchor or anchor.get("_merge_into") or proof[0][2] or any(
                 name in member for name in ("result", "reported_order", "reported_assignment", "author_interpretation")
             ):
                 continue
@@ -409,12 +426,13 @@ def _merge_anchored_prose(observations, measurements, sources):
         ]))
         for ref, index in group:
             if (ref, index) != keeper:
+                _retain_prose_evidence(restatements, primary, observations[ref], *members[ref, index])
                 removed[ref][index] = keeper[0]
 
     return _remove_merged_members(observations, measurements, grounded, removed)
 
 
-def _merge_prose_estimates(record, observations, measurements, sources):
+def _merge_prose_estimates(record, observations, measurements, sources, restatements):
     """在同一推算原句中找重复项，并逐成员保留同组的其他结果。"""
     runs = {item["run_id"] for item in record["experiment_runs"] if _ESTIMATE.search(item["run_type"])}
     sample_names = {item["sample_state_id"]: item["reported_name"] for item in record["sample_states"]}
@@ -438,6 +456,8 @@ def _merge_prose_estimates(record, observations, measurements, sources):
                 continue
             position = (ref, index)
             anchor = member.get("source_text")
+            if anchor and anchor.get("_merge_into"):
+                continue
             authored = anchor is not None
             raw = _compact(anchor["quote"] if authored else value["raw_text"])
             sample = sample_names.get(observation.get("sample_state_id"), "")
@@ -510,8 +530,54 @@ def _merge_prose_estimates(record, observations, measurements, sources):
             parent["evidence_ids"] = list(dict.fromkeys([*parent["evidence_ids"], *refs]))
         for ref, index in group:
             if (ref, index) != keeper:
+                _retain_prose_evidence(restatements, primary, observations[ref], *members[ref, index])
                 removed[ref][index] = keeper[0]
 
+    return _remove_merged_members(observations, measurements, grounded, removed)
+
+
+def _merge_reviewed_results(observations, measurements, restatements):
+    """仅合并模型指向的唯一同范围同量值成员，把两个位置都留给最终回查。"""
+    if not any(member.get("source_text", {}).get("_merge_into")
+               for obs in observations.values() for member in obs.get("results", [obs])):
+        return {}
+    grounded = {oid: grounded_observation_members(obs, measurements[oid]) for oid, obs in observations.items()}
+    removed = defaultdict(dict)
+    scope = ("run_id", "sample_state_id", "sample_state_ids", "series_set_id", "ordered_species_pair",
+             "composition_basis", "temperature", "pressure", "loading", "loading_domain", "selectivity",
+             "condition_context", "sign_convention")
+    extra = {"fit_result", "result", "result_details", "reported_assignment", "peak_name", "position",
+             "assignment", "reported_order", "author_interpretation", "binding_energy_eV", "uncertainty_eV"}
+    for oid, obs in observations.items():
+        for index, (member, proof) in enumerate(grounded[oid]):
+            target = member.get("source_text", {}).get("_merge_into")
+            if not target or target == oid or target not in observations or "value" not in member:
+                continue
+            other = observations[target]
+            if (any(obs.get(k) != other.get(k) for k in scope)
+                    or reported_conditions_key(obs["conditions"]) != reported_conditions_key(other["conditions"])
+                    or any(extra.intersection(item) for item in (member, obs, other))
+                    or obs.get("data_origin") and other.get("data_origin") and obs["data_origin"] != other["data_origin"]):
+                continue
+            entity = member.get("entity_id") or obs.get("entity_id")
+            matches = [(item, checks) for item, checks in grounded[target]
+                       if "value" in item and not extra.intersection(item)
+                       and not item.get("source_text", {}).get("_merge_into")
+                       and item.get("sign_convention") == member.get("sign_convention")
+                       and (item.get("entity_id") or other.get("entity_id")) == entity
+                       and same_reported_unit(item["value"]["unit_raw"], member["value"]["unit_raw"])
+                       and _parameter_key(item["value"]) == _parameter_key(member["value"])]
+            if len(matches) != 1:
+                continue
+            primary, checks = matches[0]
+            _retain_prose_evidence(restatements, primary, obs, member, proof)
+            label, raw, cells, refs = checks[0]
+            combined = list(dict.fromkeys([*refs, *proof[0][3]]))
+            checks[0] = (label, raw, cells, combined)
+            primary["evidence_ids"] = combined
+            other["evidence_ids"] = list(dict.fromkeys([*other["evidence_ids"], *combined]))
+            measurements[target] = [check for _, proofs in grounded[target] for check in proofs]
+            removed[oid][index] = target
     return _remove_merged_members(observations, measurements, grounded, removed)
 
 

@@ -101,25 +101,32 @@ def reuse_candidate_reviews(audit_facts, pending, candidates, decisions, entries
         if review["outcome"] != "verified":
             status = {
                 "manual": "AI 建议人工判断", "reject": "AI 建议不采用",
+                "conflict": "AI 标记原文冲突，需人工判断",
                 "unverified": "AI 的建议未通过最终核验",
             }[review["outcome"]]
             notes[key] = f"{status}。{review['reason'].strip()}"
             continue
-        if len(published[key]) != 1 or len(inventory[key]) != 1:
+        if len(inventory[key]) != 1:
             continue
-        fact = published[key][0]
         original, current = inventory[key][0]
-        if (current["status"] != "accepted" or not _same_review_scope(candidate, fact)
+        destination = current["run_id"], current["evidence_id"], current["value_span_id"]
+        if len(published[destination]) != 1:
+            continue
+        fact = published[destination][0]
+        corrected = {**candidate, **{k: review[k] for k in ("sample_state_id", "entity_id", "conditions") if k in review}}
+        if (current["status"] != "accepted" or not _same_review_scope(corrected, fact)
                 or _raw_key(fact["raw_text"]) != _raw_key(current["raw_text"])):
             continue
-        # 旧称谓仅在 V19 用原清单完成同一处更正后才可复用。
+        # 只有同一候选实际发布后才能结清旧称谓对应的重复事项。
         previous = (original["metric"], original.get("subject"))
         accepted = (current["metric"], current.get("subject"))
         expected = tuple(review[field].strip() if field in review else candidate.get(field)
                          for field in ("metric", "subject"))
         if previous != (candidate["metric"], candidate.get("subject")) or accepted != expected:
             continue
-        resolved.update((key, pair, current["raw_text"]) for pair in (previous, accepted))
+        resolved.add((destination, accepted, current["raw_text"]))
+        if destination == key:
+            resolved.add((key, previous, current["raw_text"]))
 
     def duplicate(item):
         """仅核销同名同对象同原值的观测，字段缺失或其他栏目继续核对。"""

@@ -115,9 +115,19 @@ def reconcile_result_inventory(
         for item in final["chemical_entities"]
     }
 
+    corrected = _reviewed_expectations(accepted)
     outcomes = []
-    for entry in entries:
-        current = entry
+    for initial in entries:
+        entry = initial
+        if "value_span_id" in initial:
+            key = initial["run_id"], initial["evidence_id"], initial["value_span_id"], initial["metric"]
+            options = [anchor for anchor in corrected.get(key, ())
+                       if all(initial.get(k) == v for k, v in anchor["_correction"]["previous"].items())]
+            if len(options) == 1:
+                anchor = options[0]
+                entry = {**initial, **anchor["_correction"]["changes"]}
+                entry["raw_text"] = _value_span(entry["evidence_id"], entry["value_span_id"], sources, spans)["raw_text"]
+        current = initial
         position = _anchor_position(entry, sources, spans)
         status, reason = "missing", "结果提取未返回可定位到该原值的候选。"
         is_cell = "row" in entry
@@ -130,16 +140,13 @@ def reconcile_result_inventory(
                 table_metric = projected.get((entry["run_id"], *position)) if (
                     verified and is_cell and position is not None and observation["observation_id"].startswith("obs:table:")
                 ) else None
-                expected = entry
-                if verified and span and (anchor := member.get("source_text")) and anchor.get("_correction"):
-                    expected = _reviewed_expectation(entry, observation, member, anchor, sample_names, entity_names)
                 disagreement = _disagreement(
-                    expected, observation, member, raw_text, sample_names, entity_names, table_metric,
+                    entry, observation, member, raw_text, sample_names, entity_names, table_metric,
                     record=final, sentence=span["sentence"] if verified and span else "", rejected=bool(rejection),
                 )
                 if not disagreement:
                     if verified:
-                        current = expected
+                        current = entry
                     status = "accepted" if verified else "rejected"
                     reason = None if verified else rejection or "已提交候选，但未进入核对后的正式结果。"
                     break
@@ -180,8 +187,13 @@ def index_published_facts(record, measurements, restatements):
                 continue
             _, raw, cells, _ = checks[0]
             anchors = [{"evidence_id": ref, "row": row, "column": col} for ref, (row, col) in cells.items()]
+            seen = set()
             for item in [member, *(repeat for _, repeat, _ in restatements.get(id(member), ()))]:
                 if (anchor := item.get("source_text")) and "value_span_id" in anchor:
+                    position = anchor["evidence_id"], anchor["value_span_id"]
+                    if position in seen:
+                        continue
+                    seen.add(position)
                     anchors.append({key: anchor[key] for key in ("evidence_id", "value_span_id")})
             facts.append({
                 "observation_id": oid, "run_id": obs["run_id"], "metric": member["metric_id"], "raw_text": raw,
@@ -239,25 +251,20 @@ def _anchor_position(anchor, sources, spans) -> Position | None:
     return None
 
 
-def _reviewed_expectation(entry, observation, member, anchor, sample_names, entity_names):
-    """只替换最终核实的同一候选原称谓，原值、条件和编号继续独立对账。"""
-    correction = anchor["_correction"]
-    if (not anchor.get("_reviewed") or correction["series"] != observation.get("series_set_id")
-            or entry["run_id"] != observation["run_id"]
-            or any(entry[key] != anchor.get(key) for key in ("evidence_id", "value_span_id"))
-            or any(_label(entry.get(k)) != _label(v) for k, v in correction["previous"].items())
-            or any(_label(anchor.get(k)) != _label(v) for k, v in correction["changes"].items())):
-        return entry
-    if "subject" in correction["changes"]:
-        old = _label(entry.get("subject"))
-        for names, selected in (
-            (sample_names, observation.get("sample_state_id")),
-            (entity_names, member.get("entity_id") or observation.get("entity_id")),
-        ):
-            if old and any(key != selected and old in {_label(name) for name in labels}
-                           for key, labels in names.items()):
-                return entry
-    return {**entry, **correction["changes"]}
+def _reviewed_expectations(accepted):
+    """从存活的正文及合并证据逆查原候选，允许纠正实验归属和同段数值位置。"""
+    corrected = defaultdict(list)
+    for results in accepted.values():
+        for observation, member, _, _ in results:
+            anchor = member.get("source_text") or {}
+            correction = anchor.get("_correction")
+            if (not correction or not anchor.get("_reviewed")
+                    or correction["series"] != observation.get("series_set_id")):
+                continue
+            old = correction["previous"]
+            key = old["run_id"], anchor["evidence_id"], old["value_span_id"], old["metric"]
+            corrected[key].append(anchor)
+    return corrected
 
 
 def _disagreement(

@@ -288,10 +288,21 @@ def ground_paper_results(
             targets = _fit_condition_targets(observation, fit_curves_by_run[run_id], series_by_id)
             condition_targets[observation["observation_id"]] = targets
             fit_subjects_by_run[run_id].update(targets)
+    provenance = {item["evidence_id"]: item["provenance_scope"] for item in record["evidence"]}
+    state_names, chemical_names = defaultdict(set), defaultdict(set)
+    for key, item in states.items():
+        for name in (item["reported_name"], *item.get("source_aliases", ())):
+            state_names[_number_text(name).strip()].add(key)
+    for key, item in entities.items():
+        for field in ("reported_name", "canonical_name", "formula_ascii"):
+            if item.get(field):
+                chemical_names[_number_text(item[field]).strip()].add(key)
+    layouts = {}
     kept = []
     for observation in record["observations"]:
         run = runs[observation["run_id"]]
-        if observation["observation_type"] == "quantitative_measurement" and observation.get("source_text"):
+        if (observation["observation_type"] == "quantitative_measurement" and observation.get("source_text")
+                and not observation["source_text"].get("_adjudicated")):
             observation = _restore_qualitative_loss(observation, sources)
         grouped = "results" in observation
         results = observation["results"] if grouped else [observation]
@@ -314,6 +325,25 @@ def ground_paper_results(
                     subject_ref = anchor.get("subject_evidence_id")
                     if ref not in result["evidence_ids"] or (subject_ref and subject_ref not in result["evidence_ids"]):
                         reason = "所引正文位置不在候选事实的出处中。"
+                    elif provenance.get(ref) == "cited_work" or anchor.get("this_work") is False:
+                        reason = "引用研究的数值不能作为本文结果。"
+                    elif anchor.get("_blocked"):
+                        reason = anchor["_blocked"]
+                    elif provenance.get(ref) == "mixed" and anchor.get("this_work") is not True:
+                        reason = "混合出处需要单独确认该数值属于本文。"
+                    elif anchor.get("_adjudicated"):
+                        subject = _number_text(anchor.get("subject") or "").strip()
+                        state = observation.get("sample_state_id")
+                        entity = result.get("entity_id") or observation.get("entity_id")
+                        if ((state and subject in state_names and state not in state_names[subject])
+                                or (entity and subject in chemical_names and entity not in chemical_names[subject])):
+                            reason = "裁决对象的登记名称与所选编号矛盾。"
+                        else:
+                            if ref not in layouts:
+                                layouts[ref] = _prose_layout(sources[ref])
+                            grounded, reason = _adjudicated_value(anchor, result, observation, run, sources, layouts[ref])
+                            if grounded:
+                                result = {**result, **grounded}
                     else:
                         subject_source = sources[subject_ref] if subject_ref and subject_ref != ref else None
                         if fit:
@@ -351,7 +381,8 @@ def ground_paper_results(
                     checked, reason = _ground_result(result, observation, run, samples, sources, tables)
             except (InvalidOperation, OverflowError):
                 checked, reason = [], "所引数值格式超出可核对范围。"
-            if checked and fit and _fit_series_conflicts(anchor.get("subject"), observation, run, series_by_id, subjects):
+            if (checked and fit and not anchor.get("_adjudicated")
+                    and _fit_series_conflicts(anchor.get("subject"), observation, run, series_by_id, subjects)):
                 checked, reason = [], "正文拟合主体与所关联曲线的目标不一致。"
             if not checked:
                 rejected = {key: value for key, value in result.items() if key != "fit_result"}
@@ -415,6 +446,68 @@ def ground_paper_results(
     return measurements, notices
 
 
+def _adjudicated_value(anchor, result, observation, run, sources, layout):
+    """复核后的语义归属由模型确定，程序从指定原位重读数量并比对明示限定。"""
+    text, spans = layout
+    explicit = result.get("value")
+    selected = anchor.get("value_span_id")
+    quote = anchor["quote"].strip()
+    if not quote or not anchor["metric"].strip():
+        return {}, "缺少可定位的引文或量名。"
+    matches = []
+    for span in spans:
+        if selected and span.value_span_id != selected:
+            continue
+        if not selected and (not explicit or _quantity_numbers(explicit) != _quantity_numbers(span.quantity)):
+            continue
+        if quote == span.raw_sentence.strip() or any(
+            match.start() <= span.start and span.end <= match.end()
+            for match in _prose_quotes(_prose_label(quote), text, *span.sentence)
+        ):
+            matches.append(span)
+    if len(matches) != 1:
+        return {}, "裁决引文未唯一覆盖指定原值。"
+    span = matches[0]
+    quantity = dict(span.quantity)
+    if not quantity["unit_raw"]:
+        quantity["unit_raw"] = _shared_list_unit(text, spans, span, span.sentence[1])
+    if explicit:
+        raw = _compact(explicit["raw_text"])
+        original = _compact(quantity["raw_text"])
+        if quantity["unit_raw"] and not span.quantity["unit_raw"]:
+            original += _compact(quantity["unit_raw"])
+        if (explicit["kind"] != quantity["kind"] or _quantity_numbers(explicit) != _quantity_numbers(quantity)
+                or explicit["unit_raw"] and not same_reported_unit(explicit["unit_raw"], quantity["unit_raw"])
+                or "operator" in explicit and (
+                    _operator_key(explicit["operator"]) != _operator_key(quantity.get("operator", ""))
+                )
+                or not raw or raw != original and not (
+                    quantity["kind"] == "scalar" and _NUMBER.fullmatch(_number_text(explicit["raw_text"]).strip())
+                    and _numbers(explicit["raw_text"]) == _quantity_numbers(explicit)
+                )):
+            return {}, "裁决的数值、单位、误差或限定与指定原值冲突。"
+        for key in ("basis", "range_semantics"):
+            if literal := explicit.get(key):
+                if not any(_compact(literal) in _compact(sources[ref]["quote"]) for ref in result["evidence_ids"]):
+                    return {}, "裁决的计量基准或区间限定缺少原文证据。"
+                quantity[key] = literal
+    if position := result.get("position"):
+        if (position.get("value") != quantity.get("value")
+                or not same_reported_unit(position.get("unit", position.get("unit_raw")), quantity["unit_raw"])):
+            return {}, "峰位与裁决原值或单位不一致。"
+    if _contradicts_local_condition(text, spans, span.sentence[0], span.start, observation, run):
+        return {}, "明示条件与裁决条件矛盾。"
+    metric, subject = anchor["metric"], anchor.get("subject")
+    proof = {**anchor, "value_span_id": span.value_span_id, "quote": span.raw_sentence}
+    sentence = _prose_label(span.raw_sentence).search(text, *span.sentence)
+    label = _prose_label(metric).search(text, *span.sentence)
+    if (subject and sentence and label
+            and _unpaired_values(text, spans, sentence, label, span, observation, result, subject)):
+        proof["_unpaired"] = True
+    name = f"{subject} · {metric}" if subject and subject not in metric else metric
+    return {"source_text": proof, "metric_id": name, "value": quantity}, ""
+
+
 def _restore_qualitative_loss(observation, sources):
     """失重程度只用文字描述时保留原句，温度阈值只作为条件。"""
     anchor = observation["source_text"]
@@ -474,19 +567,34 @@ def _unsupported_point_condition(result, observation, run, sources, tables):
     """核对逐点数值条件，数表限定同行或表头，其他来源允许并列共用单位。"""
     cell = result.get("source_cell")
     direct = {key: observation[key] for key in ("temperature", "pressure", "loading") if key in observation}
+    anchor = result.get("source_text", {})
+    correction = anchor.get("_correction", {})
     for name, value in (*observation["conditions"].items(), *direct.items()):
-        if isinstance(value.get("value"), (int, float)):
-            numbers = (Decimal(str(value["value"])),)
-        elif value.get("kind") == "range":
+        refs = set(result["evidence_ids"]) | set(observation["evidence_ids"])
+        if name in run["conditions"] or name in run:
+            refs.update(run["evidence_ids"])
+        changed = (name in correction.get("changes", {}).get("conditions", {})
+                   and value != correction["previous"]["conditions"].get(name))
+        if value.get("kind") in {"scalar", "range"}:
             numbers = _quantity_numbers(value)
+        elif isinstance(value.get("value"), (int, float)):
+            numbers = (Decimal(str(value["value"])),)
         else:
+            if changed and not any(
+                _compact(value["raw_text"]) and _compact(value["raw_text"]) in _compact(sources[ref]["quote"])
+                and (not value["value"] or _compact(value["value"]) in _compact(value["raw_text"]))
+                for ref in refs
+            ):
+                return name
             continue
         if not numbers:
             return name
         unit = value.get("unit_raw", value.get("unit"))
-        refs = set(result["evidence_ids"]) | set(observation["evidence_ids"])
-        if name in run["conditions"] or name in run:
-            refs.update(run["evidence_ids"])
+        if changed:
+            raw_numbers, suffix = _numeric_cell(value["raw_text"])
+            if ((raw_numbers or _numbers(value["raw_text"])) != numbers
+                    or suffix and is_reported_unit(suffix) and unit and not same_reported_unit(suffix, unit)):
+                return name
         for ref in refs:
             source = sources[ref]
             if rows := tables.get(ref):
@@ -504,6 +612,13 @@ def _unsupported_point_condition(result, observation, run, sources, tables):
                 texts = [sentence for sentence, _ in _literal_sources(source)]
                 if source["origin"] == "figure":
                     texts.extend((source.get("figure_text", ""), source.get("figure_analysis", "")))
+            if changed and unit and source["origin"] == "text":
+                text, spans = _prose_layout(source)
+                if any(_quantity_numbers(span.quantity) == numbers and same_reported_unit(
+                    unit, span.quantity["unit_raw"] or _shared_list_unit(text, spans, span, span.sentence[1]),
+                ) for span in spans):
+                    break
+                continue
             if any(
                 set(numbers).issubset(actual := _numbers(text))
                 and (not unit or _number_unit_present(numbers, unit, text) or (
@@ -667,21 +782,12 @@ def _ground_prose(
             if not labels and requested and not (fit_mentions or result.get("position") or result.get("fit_result")):
                 if action := _quantity_action(text, metric, quote, span, observation.get("conditions", {})):
                     labels = [action]
-            reviewed = bool(anchor.get("_reviewed") and requested and not invalid_subject_source)
             for label in labels:
                 if (not relation and label.end() <= span.start
                         and _unit_key(span.quantity["unit_raw"]) in _DURATION_UNITS | {"次"}
                         and _excluded_action(text, label, span)):
                     continue
                 group = [span] if relation or action else _prose_value_group(text, spans, label, span, end)
-                unpaired = False
-                if (not group and anchor.get("_reviewed") and subject and not entity_labels
-                        and _unpaired_values(text, spans, quote, label, span, observation, result, subject)):
-                    group = [span]
-                    unpaired = True
-                if (not group and reviewed and not relation and not action
-                        and _reviewed_link(text, spans, quote, label, span)):
-                    group = [span]
                 comparison_owner = subject_name if relation else None
                 if not group and subject:
                     comparison_owner = _prose_comparison_subject(text, spans, quote, label, span, subject_name)
@@ -697,10 +803,6 @@ def _ground_prose(
                     continue
                 reason = "原文中的对象与所选数值无法唯一配对。"
                 owner = comparison_owner or _prose_subject(text, label, span, group, patterns, previous_text)
-                if (reviewed and len(group) == 1 and subject and not fit_mentions and not subject_source
-                        and _reviewed_subject(text, spans, quote, label, span, subject, own_names, other_names,
-                                              owner, entity_keys, patterns)):
-                    owner = subject_name
                 if own_keys and owner in other_keys - own_keys:
                     reason = "该量值对应另一登记样品，未写入候选样品。"
                     continue
@@ -829,9 +931,6 @@ def _ground_prose(
                     reason = "标准限值不能登记为实测值。"
                     continue
                 quantity = dict(span.quantity)
-                if (reviewed and not quantity["unit_raw"] and len(group) == 1 and not relation
-                        and _reviewed_link(text, spans, quote, label, span)):
-                    quantity["unit_raw"] = _shared_list_unit(text, spans, span, quote.end())
                 if relation and relation.shared_unit:
                     quantity["unit_raw"] = relation.shared_unit
                 if len(group) > 1 and not quantity["unit_raw"] and all(
@@ -870,14 +969,12 @@ def _ground_prose(
                             text, quote.start(), quote.end(),
                         ):
                             quantity[field] = literal
-                matched[span.value_span_id] = quantity, reported_subject, process_level, unpaired
+                matched[span.value_span_id] = quantity, reported_subject, process_level
 
     if len(matched) != 1:
         return {}, reason if not matched else "引文同时命中多个原文数值位置。"
-    value_span_id, (quantity, reported_subject, process_level, unpaired) = next(iter(matched.items()))
+    value_span_id, (quantity, reported_subject, process_level) = next(iter(matched.items()))
     source_text = {**anchor, "value_span_id": value_span_id}
-    if unpaired:
-        source_text["_unpaired"] = True
     if process_level:
         source_text["_submitted_state"] = observation["sample_state_id"]
     if subject != reported_subject:
@@ -892,62 +989,6 @@ def _ground_prose(
     )
     return {"source_text": source_text, "metric_id": name, "value": quantity,
             **({"sample_state_id": None} if process_level else {})}, ""
-
-
-def _reviewed_subject(text, spans, quote, label, span, subject, own_names, other_names, owner, entity_keys, patterns):
-    """复核同分句中的对象，区分多个样品共用一项结果与逐个配对。"""
-    if _RESPECTIVE.search(quote[0]) or not _reviewed_link(text, spans, quote, label, span):
-        return False
-    first, last = min(label.start(), span.start), max(label.end(), span.end)
-    start = max(quote.start(), text.rfind(",", quote.start(), first) + 1, text.rfind(";", quote.start(), first) + 1)
-    end = re.compile(r"[,;]").search(text, last, quote.end())
-    clause = text[start:end.start() if end else quote.end()]
-    if not mentions_reported_subject(clause, subject):
-        return False
-    if not own_names:
-        return (owner is None and not entity_keys
-                and not any(pattern.search(clause) for key, pattern in patterns.items()
-                            if key != _name(subject, case_sensitive=True)))
-    if not any(mentions_reported_subject(subject, name) for name in own_names):
-        return False
-    if owner in entity_keys and not patterns[owner].search(label[0]):
-        return False
-    if not any(mentions_reported_subject(clause, name) for name in other_names):
-        return owner in entity_keys
-    # 多样品共享同一读数须有整体陈述，不能把前后两个测点合并。
-    prefix = text[start:label.start()]
-    return (not entity_keys and label.end() <= span.start and mentions_reported_subject(prefix, subject)
-            and re.search(r"均|共同|全部|都|[两二三四五六七八九十\d]+\s*(?:种|个|组)|\b(?:all|both)\b", prefix, re.I)
-            and not re.search(r"相比|高于|低于|不同于|而|\b(?:versus|than|compared)\b", clause, re.I)
-            and sum(label.end() <= item.start < quote.end() for item in spans) == 1)
-
-
-def _reviewed_link(text, spans, quote, label, span):
-    """由复核确认同句措辞，保留否定、跨分句、列表配对和相邻其他读数的约束。"""
-    if _RESPECTIVE.search(quote[0]) or not label[0].strip():
-        return False
-    before = label.end() <= span.start
-    left, right = (label.end(), span.start) if before else (span.end, label.start())
-    if left > right:
-        return False
-    between = [item for item in spans if left <= item.start < item.end <= right]
-    if between:
-        items = [*between, span] if before else [span, *between]
-        if (not all(_PROSE_CONJUNCTION.fullmatch(text[a.end:b.start]) for a, b in zip(items, items[1:]))
-                or any(item.quantity["kind"] != "scalar" for item in items)
-                or len({_unit_key(item.quantity["unit_raw"]) for item in items if item.quantity["unit_raw"]}) != 1):
-            return False
-        if before:
-            right = items[0].start
-        else:
-            left = items[-1].end
-    prefix = text[quote.start():min(label.start(), span.start)]
-    if re.search(r"(?:未|并非|不|无|假设|\bnot|\bno|\bassuming)\s*$", prefix, re.I):
-        return False
-    return not re.search(
-        r"[,，;；。!?、]|并非|未|不|假设|而|但|相比|和|与|及|\b(?:not|never|assuming|whereas|but|instead|versus|and)\b",
-        text[left:right], re.I,
-    )
 
 
 def _shared_list_unit(text, spans, selected, end):

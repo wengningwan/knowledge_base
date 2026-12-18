@@ -77,7 +77,6 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
     names = spec["column_factor"].strip(), spec["row_factor"].strip()
     text = sources[definition]["quote"]
     if (template not in text or len(set(symbols)) != 2 or not all(names) or names[0] == names[1]
-            or not re.search(r"制备|所制|合成|制得|制成|热解|prepared|synthesi[sz]", text, re.I)
             or any(template.count(ch) != 1 for ch in symbols)):
         return None
     parts = re.split(rf"(?<![A-Za-z])([{''.join(symbols)}])(?![A-Za-z])", text.replace(template, ""))
@@ -121,7 +120,8 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
             if (grid.origins[i][col] != (i, col) or not read_reported_quantity(raw)
                     or any(grid.origins[r][c] == (i, col) for r, c in ((i + 1, col), (i, col + 1))
                            if r < len(grid.rows) and c < len(grid.rows[i]))):
-                return None
+                cells[i, col] = None
+                continue
             label = template.replace(symbols[0], str(horizontal["value"])).replace(symbols[1], str(vertical["value"]))
             key = _label(label)
             if key in labels:
@@ -133,17 +133,20 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
             named = [s for s in shared["sample_states"] if s["sample_state_id"] in original_targets
                      and mentions_reported_subject(s["reported_name"], label)]
             if len(named) > 1 or len(known[key]) > 1:
-                return None
+                cells[i, col] = None
+                continue
             if named or known[key]:
                 if named:
                     state = named[0]
                     batch_id = state["sample_batch_id"]
                     if known[key] - {batch_id}:
-                        return None
+                        cells[i, col] = None
+                        continue
                 else:
                     batch_id = next(iter(known[key]))
                     if len(states[batch_id]) != 1:
-                        return None
+                        cells[i, col] = None
+                        continue
                     state = states[batch_id][0]
                 batch = batches.get(batch_id)
                 if (not batch or batch["material_id"] != material or state["sample_state_id"] in cells.values()
@@ -151,30 +154,26 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
                             state["sample_state_id"] in other["target_sample_state_ids"]
                             for other in shared["synthesis_routes"] if other is not route
                         )):
-                    return None
+                    cells[i, col] = None
+                    continue
                 separate = len(states[batch_id]) > 1
-                for name, value in factors.items():
-                    prior = state.get("state_factors", {}).get(name)
-                    common = batch["factor_assignments"].get(name)
-                    if (separate or not known[key]) and not (prior or common):
-                        return None
-                    for param in (prior, common):
-                        if not param:
-                            continue
-                        if not same_reported_unit(param.get("unit"), value["unit"]):
-                            return None
-                        if param.get("value") != value["value"] and not (
-                            separate and param is common and prior and isinstance(param.get("value"), str)
-                            and str(value["value"]) in re.findall(r"(?<![\d.])\d+(?:\.\d+)?", param["value"])
-                        ):
-                            return None
+                # 已经登记的完整代号可直接与命名公式交叉核对，显式的配方冲突只影响当前格。
+                if not _matrix_factors_agree(state, batch, factors, separate):
+                    cells[i, col] = None
+                    continue
                 if separate:
                     new_id = f"batch:grid:{ref}:{i}:{col}"
-                    if new_id in used or set(batch["factor_assignments"]) - factors.keys():
-                        return None
+                    if new_id in used:
+                        cells[i, col] = None
+                        continue
                     split_batches.add(batch_id)
-                    batch = {**batch, "sample_batch_id": new_id, "reported_name": label, "factor_assignments": factors}
-                    batch.pop("field_evidence", None)
+                    batch = {**batch, "sample_batch_id": new_id, "reported_name": label,
+                             "factor_assignments": {**batch["factor_assignments"], **factors}}
+                    if "field_evidence" in batch:
+                        replaced = {field_pointer("factor_assignments", name) for name in names}
+                        batch["field_evidence"] = {
+                            path: proof for path, proof in batch["field_evidence"].items() if path not in replaced
+                        }
                     shared["sample_batches"].append(batch)
                     state["sample_batch_id"] = new_id
                 else:
@@ -185,7 +184,8 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
             else:
                 batch_id, state_id = f"batch:grid:{ref}:{i}:{col}", f"state:grid:{ref}:{i}:{col}"
                 if used.intersection({batch_id, state_id}):
-                    return None
+                    cells[i, col] = None
+                    continue
                 batch = {"sample_batch_id": batch_id, "material_id": material, "reported_name": label,
                          "factor_assignments": factors, "evidence_ids": [ref, definition]}
                 state = {"sample_state_id": state_id, "sample_batch_id": batch_id, "reported_name": label,
@@ -209,7 +209,9 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
             if state["sample_state_id"] not in route["target_sample_state_ids"]:
                 route["target_sample_state_ids"].append(state["sample_state_id"])
             cells[i, col] = state["sample_state_id"]
-    if confirmed < 2 or not (original_targets.intersection(cells.values()) or route_refs.intersection({ref, definition})):
+    if not any(cells.values()) or not (
+        original_targets.intersection(cells.values()) or confirmed >= 2 and route_refs.intersection({ref, definition})
+    ):
         return None
     unused = split_batches - {s["sample_batch_id"] for s in shared["sample_states"]}
     shared["sample_batches"] = [b for b in shared["sample_batches"] if b["sample_batch_id"] not in unused]
@@ -219,6 +221,24 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
                 and (operation["conditions"].get("temperature_factor") in names or operation is route["operations"][-1])):
             operation["output_sample_state_ids"] = list(route["target_sample_state_ids"])
     return cells
+
+
+def _matrix_factors_agree(state, batch, factors, separate):
+    """优先核实已有单值，系列范围只能在拆分批次时按原格取值。"""
+    for name, value in factors.items():
+        prior = state.get("state_factors", {}).get(name)
+        common = batch["factor_assignments"].get(name)
+        for param in (prior, common):
+            if not param:
+                continue
+            if not same_reported_unit(param.get("unit"), value["unit"]):
+                return False
+            if param.get("value") == value["value"]:
+                continue
+            if not (separate and param is common and isinstance(param.get("value"), str)
+                    and str(value["value"]) in re.findall(r"(?<![\d.])\d+(?:\.\d+)?", param["value"])):
+                return False
+    return True
 
 
 def apply_sample_tables(shared, axes, notices, reserved):

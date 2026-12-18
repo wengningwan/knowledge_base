@@ -35,7 +35,6 @@ _QUANTITY = re.compile(rf"([<≤>≥≈~]?)[ ]*({_NUMBER})(?:\s*[~～–—至-]
 _NUMERIC_CELL = re.compile(r"\s*(?:[<≤>≥≈~]\s*)?[+−-]?(?:\d|\.\d)")
 _POWER_OF_TEN = r"10(?:\s*\^\s*(?:\{\s*[+−-]?\d{1,2}\s*\}|[+−-]?\d{1,2})|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})"
 _RELATIVE_CHANGE_LABEL = re.compile(r"变化率|变动率|增减率|\b(?:percent(?:age)?\s+change|relative\s+change)\b", re.I)
-_STATE_LIMIT = re.compile(r"未|无|非|不|前|后|\b(?:before|after|without|untreated|unmodified|non|not)\b", re.I)
 _SAMPLE_AXIS_LABEL = re.compile(
     r"样品|样本|试样|标本|试件|材料|批次|组别|试验组|对照组|编号|"
     r"\b(?:samples?|specimens?|batches?|materials?|groups?|cohorts?|subjects?|replicates?|ids?)\b", re.I,
@@ -120,6 +119,11 @@ def bind_value_axes(mapping, sources, catalog, notices):
                 values = []
         elif role in identities:
             ids = [identities[role][_key(label)] for label in labels]
+            if layout == "columns" and role == "species":
+                for index, (column, label) in enumerate(zip(columns, labels)):
+                    if (not ids[index] and 0 <= column < len(headers)
+                            and _key(label) == _key(headers[column].pieces[-1] if headers[column].pieces else "")):
+                        ids[index] = _heading_species(headers[column].name, identities[role])[0]
             if all(len(matches) == 1 for matches in ids):
                 values = [next(iter(matches)) for matches in ids]
                 if len(set(values)) != len(labels):
@@ -137,9 +141,14 @@ def bind_value_axes(mapping, sources, catalog, notices):
                 h = headers[column]
                 calibrated = False
                 if layout == "columns":
-                    if len(h.pieces) < 2 or _key(h.pieces[-1]) != _key(labels[index]):
+                    if len(h.pieces) == 1 and role == "species":
+                        matched, metric = _heading_species(h.name, identities[role])
+                        if matched != {values[index]}:
+                            break
+                    elif len(h.pieces) >= 2 and _key(h.pieces[-1]) == _key(labels[index]):
+                        metric = " | ".join(h.names[:-1]).strip()
+                    else:
                         break
-                    metric = " | ".join(h.names[:-1]).strip()
                     selected = [values[index]]
                 else:
                     metric = _axis_metric(h, labels)
@@ -167,6 +176,23 @@ def bind_value_axes(mapping, sources, catalog, notices):
             axes.update(dict.fromkeys(columns))
         else:
             axes.update(region)
+
+
+def _heading_species(heading, registry):
+    """拆出单层列名里的独立物种词，避免短名称命中另一物种的子串。"""
+    text = unicodedata.normalize("NFKC", heading)
+    matches = []
+    for label, ids in registry.items():
+        if not label or not ids:
+            continue
+        pattern = rf"(?<![A-Za-z0-9]){re.escape(label)}(?![A-Za-z0-9])"
+        for match in re.finditer(pattern, text):
+            matches.append((match, ids))
+    if len(matches) != 1:
+        return set(), ""
+    match, ids = matches[0]
+    metric = (text[:match.start()] + text[match.end():]).strip(" _-()[]（）")
+    return ids, metric
 
 
 def confirm_component_orders(record, sources, grids, planned_runs):
@@ -463,6 +489,7 @@ def table_inventory_entries(mappings: list[dict], sources: dict) -> list[dict]:
             state_columns = {item["column"]: item["sample_state_id"] for item in mapping.get("column_states", ())}
             state_rows = {item["row"]: item.get("sample_state_id") for item in mapping.get("row_states", ())}
             condition_columns = set(mapping["condition_columns"]) - set(mapping["result_columns"])
+            common = {key: value for key, (value, _) in _common_conditions(mapping, sources).items()}
             for row, column in sorted(positions):
                 header, raw = headers[column], rows[row][column]
                 metric = header.name
@@ -476,7 +503,7 @@ def table_inventory_entries(mappings: list[dict], sources: dict) -> list[dict]:
                 if not parts and (not metric or read_reported_quantity(raw) is None):
                     continue
                 state = state_columns.get(column) if column in state_columns else state_rows.get(row)
-                conditions = {}
+                conditions = dict(common)
                 if row in row_labels:
                     _, _, label, (name, value) = row_labels[row]
                     if row in comparisons:
@@ -826,6 +853,10 @@ def _sample_baseline_cells(text, factors, state_labels, *, vertical):
                     continue
                 leaf = _key(header.names[-1]).rstrip("*")
                 candidates = []
+                # 表头分组、单位和基准可出现在复合键中。原格数量和指标词必须同时唯一。
+                matching = [name for name, _, quantity, literal in ready
+                            if not literal and _same_parameter(value, quantity)
+                            and any(_key(token) == leaf for token in re.split(r"[_\s/()]+", name))]
                 for name, key, quantity, literal in ready:
                     if literal or not leaf or not _same_parameter(value, quantity):
                         continue
@@ -839,6 +870,10 @@ def _sample_baseline_cells(text, factors, state_labels, *, vertical):
                         candidates.append((name, value, row_index, column))
                 if len(candidates) == 1:
                     yield candidates[0]
+                elif not candidates and leaf and len(matching) == 1 and sum(
+                    _key(other.names[-1]).rstrip("*") == leaf for other in headers[1:]
+                ) == 1:
+                    yield matching[0], value, row_index, column
             continue
         if not vertical:
             continue
@@ -1159,6 +1194,20 @@ def _disjoint_result_regions(regions):
     return all(regions) and sum(map(len, regions)) == len(set().union(*regions))
 
 
+def _common_conditions(mapping, sources):
+    """按映射的原文短语绑定当前结果列共用的条件，保留原样表述。"""
+    result = {}
+    for item in mapping.get("common_conditions", ()):
+        ref = item["evidence_ids"][0]
+        quote = item["quote"].strip()
+        if (quote and sources[ref]["origin"] == "text" and quote in sources[ref]["quote"]
+                and mentions_reported_subject(sources[ref]["quote"], quote)):
+            result[item["name"]] = (read_reported_quantity(quote) or {
+                "raw_text": quote, "value": quote, "unit": None,
+            }, ref)
+    return result
+
+
 def _project_condition_table(mapping, text, grid, headers, run):
     """把已归属的单行运行参数按原表字段和证据写入实验。"""
     row = grid.header_rows
@@ -1221,6 +1270,8 @@ def _project_table(
             _write_cell_parts(record, measurements, run_id, ref, row, column, parts, None, None, {}, {})
             positions[run_id, ref, (row, column)] = (parts[0][2], None, {}, parts[0][0])
         return gaps, positions
+    common = _common_conditions(mapping, sources)
+    common_invalid = len(common) != len(mapping.get("common_conditions", ()))
     entity_id = mapping.get("entity_id")
     condition_columns = mapping["condition_columns"]
     result_columns = mapping["result_columns"]
@@ -1346,7 +1397,7 @@ def _project_table(
                 gaps.append(_table_gap(ref, "分量轴与按列登记的样品状态不一致。", run_id))
             continue
         candidates = [sample_id for sample_id, state in states.items() if label in _state_labels(state)]
-        if (not candidates and len(declared) == 1 and declared[0] in states
+        if (len(declared) == 1 and declared[0] in states and (not candidates or declared[0] in candidates)
                 and mapping.get("_reviewed_states", {}).get(column) == declared[0]):
             column_states[column] = declared[0]
         elif len(declared) == 1 and declared[0] in states and not candidates:
@@ -1588,6 +1639,14 @@ def _project_table(
             else:
                 row_conditions[name] = value
                 condition_evidence[field_pointer("conditions", name)] = {"evidence_ids": [note_ref]}
+        if common_invalid:
+            row_error = "公共条件引文无法定位或条件名重复。"
+        for key, (value, condition_ref) in common.items():
+            if key in row_conditions and not _same_parameter(row_conditions[key], value):
+                row_error = "公共条件与同行条件取值不同。"
+            elif key not in row_conditions:
+                row_conditions[key] = value
+                condition_evidence[field_pointer("conditions", key)] = {"evidence_ids": [condition_ref]}
         for column in active:
             header = headers[column]
             state_id = column_states.get(column, sample_id)
@@ -1604,9 +1663,12 @@ def _project_table(
                 axis_name = headers[metric].name
                 if column not in axis_values or _key(name) == _key(axis_name):
                     reason = "原表分段的结果格缺少同列且单位一致的条件。"
+                elif axis_name in cell_conditions and not _same_parameter(cell_conditions[axis_name], axis_values[column]):
+                    reason = "公共条件与分段表头条件冲突。"
                 else:
-                    cell_conditions = {axis_name: axis_values[column]}
+                    cell_conditions = {**cell_conditions, axis_name: axis_values[column]}
                     cell_evidence = {
+                        **cell_evidence,
                         field_pointer("conditions", axis_name): {"evidence_ids": [ref], "table_cells": {ref: [axis_row, column]}},
                     }
                     basis = None
@@ -1732,8 +1794,9 @@ def _project_table(
             }
             if cell_evidence:
                 observation["field_evidence"] = cell_evidence
-                if row_index in row_notes:
-                    observation["evidence_ids"].append(row_notes[row_index][0])
+                observation["evidence_ids"] = list(dict.fromkeys([
+                    ref, *(source for proof in cell_evidence.values() for source in proof["evidence_ids"]),
+                ]))
             if comparison_row and baseline:
                 baseline_label = rows[baseline[1]][row_labels[baseline[1]][1]]
                 observation["condition_context"] = f"相对{baseline_label}"
@@ -2617,13 +2680,12 @@ def _row_matches_state(factors, conditions):
 
 
 def reviewed_column_state(review, mapping, registry, source):
-    """只在已提交的单列关系上核对表头、唯一登记用语及数字限定。"""
+    """按原表列位置和登记状态核对复核关系，允许纠正首轮样品编号。"""
     column, state = review["column"], review["sample_state_id"]
     bindings = mapping.get("column_states", ())
     if (column not in mapping["result_columns"] or column in mapping.get("_axes", {})
             or column in mapping["condition_columns"] or mapping.get("sample_scope") == "experiment"
-            or [item["sample_state_id"] for item in bindings if item["column"] == column] != [state]
-            or any(item["sample_state_id"] == state and item["column"] != column for item in bindings)):
+            or sum(item["column"] == column for item in bindings) != 1):
         return False
     text = source["quote"]
     grid = table_grid(text, 0, len(text))
@@ -2632,74 +2694,19 @@ def reviewed_column_state(review, mapping, registry, source):
         return False
     heading = headers[column].names[-1]
     label = _key(heading)
-    if (not label or not review["reason"].strip() or _note_heading(heading) or _RELATIVE_CHANGE_LABEL.search(heading)
-            or re.search(r"差值|比率|比值|增幅|变化量|\b(?:ratio|difference|change|delta)\b", heading, re.I)
-            or review["header"].strip() not in (heading.strip(), headers[column].pieces[-1].strip())
-            or sum(bool(item.names) and _key(item.names[-1]) == label for item in headers) != 1):
+    if (not label or not review["reason"].strip()
+            or review["header"].strip() not in (heading.strip(), headers[column].pieces[-1].strip())):
         return False
-    term = review["state_label"].strip()
+    term = _key(review["state_label"])
     identified = {item["sample_state_id"] for item in registry if label in _state_labels(item)}
-    if identified:
-        return identified == {state} and any(
-            item["sample_state_id"] == state and _key(term) in _state_labels(item) for item in registry
-        )
-    # 别称仅在本表本列生效，不能替换其他已知状态，不能改变轮次、温度等数字限定。
-    digits = re.findall(_NUMBER, label)
-    if len(_key(term)) < 2 or digits != re.findall(_NUMBER, _key(term)):
+    matches = {item["sample_state_id"] for item in registry if term in _state_labels(item)}
+    if not term or state not in matches or identified and state not in identified:
         return False
-    matches = {item["sample_state_id"] for item in registry if _key(term) in _state_labels(item)}
-    if matches != {state}:
+    header_value = read_reported_quantity(heading)
+    state_value = read_reported_quantity(review["state_label"])
+    if header_value and state_value and not _same_parameter(header_value, state_value):
         return False
-    target = next(item for item in registry if item["sample_state_id"] == state)
-    if _STATE_LIMIT.findall(heading.casefold()) != _STATE_LIMIT.findall(term.casefold()):
-        return False
-    name, term = _key(target["reported_name"]), _key(term)
-    if any(numbers and numbers != digits for numbers in (
-        re.findall(_NUMBER, name), re.findall(_NUMBER, _key(target.get("state") or "")),
-    )):
-        return False
-    # 表头可把状态和材料合写。材料名须在登记名称中完整出现，状态限定不能靠同一材料通称推断。
-    for split in range(1, len(label) - 1):
-        modifier, material = label[:split], label[split:]
-        if not name.endswith(material):
-            continue
-        suffix = term.removeprefix(modifier)
-        if term == modifier or (suffix != term and material.endswith(suffix) and not digits):
-            return True
-        # 状态有不同表述时，还需本表多个指标的独立登记与唯一原列相符。
-        if (review["evidence_ids"][0] in target["evidence_ids"] and not digits
-                and any(modifier[:i] in term and term.endswith(modifier[i:])
-                        and term.index(modifier[:i]) + i <= len(term) - len(modifier[i:])
-                        for i in range(2, len(modifier) - 1))
-                and _registered_column_values(target, mapping, column, grid, text)):
-            return True
-    return False
-
-
-def _registered_column_values(state, mapping, column, grid, text):
-    """用登记时保留的“行名 | 原值”逐行比对，排除同一行多列相同或跨列冲突。"""
-    metric = mapping.get("metric_column")
-    if not isinstance(metric, int) or metric >= len(grid.rows[0]):
-        return False
-    pairs = set()
-    for factor in state.get("state_factors", {}).values():
-        parts = factor["raw_text"].split("|")
-        if len(parts) == 2 and all(part.strip() for part in parts):
-            pairs.add(tuple(_key(part) for part in parts))
-    confirmed = set()
-    for index, row in enumerate(grid.rows[grid.header_rows:], grid.header_rows):
-        if "result_rows" in mapping and index not in mapping["result_rows"]:
-            continue
-        cells = [_key(_cell(text[left:right])) for left, right in row]
-        if not cells[metric] or not _unmerged_cell(grid, index, column):
-            continue
-        matches = [col for col, raw in enumerate(cells) if col != metric
-                   and (cells[metric], raw) in pairs and read_reported_quantity(raw)]
-        if len(matches) == 1:
-            if matches[0] != column:
-                return False
-            confirmed.add(cells[metric])
-    return len(confirmed) >= 2
+    return (matches & identified if identified else matches) == {state}
 
 
 def _state_labels(state):

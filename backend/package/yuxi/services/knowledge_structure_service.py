@@ -598,7 +598,7 @@ async def run_knowledge_structure(context):
         result["coverage"]["source_check"]["initial_export"] = await asyncio.to_thread(
             _check_initial_export, result["canonical"],
         )
-        await prepare_review_advice(result, control)
+        prepare_review_advice(result)
         await control.check_cancelled()
         # 使用现有文件操作锁与 Task lease 事务，排除正文发布与迟到写入。
         async with file_repo.lock_file_operation(revision.kb_id, revision.file_id, control):

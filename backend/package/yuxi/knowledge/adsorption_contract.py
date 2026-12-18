@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v20"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v21"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -32,7 +32,7 @@ REGISTRIES = {
 _BATCH_MAPS = {"temperature_by_sample", "per_sample_values"}
 _DYNAMIC_MAPS = _BATCH_MAPS | {
     # 表格分量按整数列号索引，已绑定的轴值不参与批次编号重绑或引用遍历。
-    "_axes",
+    "_axes", "_correction",
     "pdf_page_to_printed_page", "factor_assignments", "parameter_definitions", "model_parameters",
     "reported_background_values", "fit_quality_summary", "result_details", "baseline_measurements",
 }
@@ -119,8 +119,13 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
             "properties": {
                 "candidate_id": nonempty_text, "run_id": record_id_ref,
                 "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
-                "action": {"enum": ["confirm", "correct", "reject", "manual"]},
+                "action": {"enum": ["confirm", "correct", "merge", "reject", "conflict", "manual"]},
                 "metric": nonempty_text, "subject": nonempty_text, "reason": nonempty_text,
+                "sample_state_id": {"anyOf": [record_id_ref, {"type": "null"}]},
+                "entity_id": {"anyOf": [record_id_ref, {"type": "null"}]},
+                "conditions": {"$ref": "#/$defs/paper_conditions"},
+                "target_run_id": record_id_ref, "value_span_id": nonempty_text,
+                "merge_into": record_id_ref, "this_work": {"type": "boolean"},
             },
         },
         "column_reviews": {
@@ -226,6 +231,11 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
                 "sample_scope": {"enum": ["experiment", "state"]},
                 "condition_columns": table_indices, "result_columns": table_indices,
+                "common_conditions": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False, "required": ["name", "quote", "evidence_ids"],
+                    "properties": {"name": nonempty_text, "quote": nonempty_text,
+                                   "evidence_ids": {**evidence_ids_ref, "maxItems": 1}},
+                }},
                 "value_axes": {"type": "array", "items": {
                     "type": "object", "additionalProperties": False,
                     "required": ["columns", "layout", "role", "labels"],
@@ -303,7 +313,8 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
     source_text = {
         "type": "object", "required": ["evidence_id"], "additionalProperties": False,
         "properties": {"evidence_id": record_id_ref, "metric": nonempty_text, "quote": nonempty_text,
-                       "subject": nonempty_text, "value_span_id": nonempty_text, "subject_evidence_id": record_id_ref},
+                       "subject": nonempty_text, "this_work": {"type": "boolean"},
+                       "value_span_id": nonempty_text, "subject_evidence_id": record_id_ref},
         "dependentRequired": {"subject_evidence_id": ["subject"]},
         "oneOf": [
             {"required": ["metric", "quote"]},
@@ -452,11 +463,19 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                 notices.append(("invalid_entity_field", f"{location}包含模板以外的物质字段，已忽略多余字段。"))
             if name in {"sample_batches", "sample_states"} and isinstance(item, dict) and "field_sources" in item:
                 item = _filter_sample_field_sources(item, name, sample_source_validator, source_ids, notices, location)
+            if (name == "observations" and isinstance(item, dict)
+                    and item.get("observation_type") == "quantitative_measurement"
+                    and "author_interpretation" in item):
+                # 作者解释属于文字结果，保留独立的量值与证据供后续核对。
+                notices.append(("unsupported_interpretation", f"{location}的附带解释不属于定量字段，保留量值。",
+                                {"collection": name, "record": item}))
+                item = {key: field for key, field in item.items() if key != "author_interpretation"}
             if name == "observations" and isinstance(item, dict) and item.get("observation_type") == "reported_result":
                 anchor = item.get("source_text")
                 refs = item.get("evidence_ids")
                 if (
-                    isinstance(anchor, dict) and anchor.keys() == {"evidence_id", "metric", "quote"}
+                    isinstance(anchor, dict) and anchor.keys() <= {"evidence_id", "metric", "quote", "subject"}
+                    and {"evidence_id", "quote"} <= anchor.keys()
                     and isinstance(refs, list) and anchor["evidence_id"] in refs
                     and anchor["quote"] == item.get("result")
                 ):
@@ -481,6 +500,18 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                 if validator.is_valid({**item, child_field: []}):
                     kept = []
                     for member_index, member in enumerate(item[child_field], 1):
+                        if name == "synthesis_routes" and isinstance(member, dict):
+                            conditions = member.get("conditions")
+                            if isinstance(conditions, dict):
+                                fields = schema["$defs"]["paper_operation_conditions"]["properties"]
+                                qualifiers = {}
+                                for key, param in conditions.items():
+                                    if (isinstance(param, dict) and param.keys() <= {"value", "unit", "raw_text"}
+                                            and isinstance(fields.get(key), dict) and fields[key].get("type") == "string"
+                                            and isinstance(param.get("raw_text"), str) and param["raw_text"].strip()):
+                                        qualifiers[key] = param["raw_text"]
+                                if qualifiers:
+                                    member = {**member, "conditions": {**conditions, **qualifiers}}
                         if name == "synthesis_routes" and isinstance(member, dict) and "atmosphere_streams" in member:
                             conditions = member.get("conditions")
                             if isinstance(conditions, dict) and "atmosphere_streams" not in conditions:
