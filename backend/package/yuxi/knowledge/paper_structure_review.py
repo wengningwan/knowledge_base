@@ -78,7 +78,8 @@ def reuse_candidate_reviews(audit_facts, pending, candidates, decisions, entries
             opinions[cid].append(decision)
     by_position = defaultdict(list)
     for candidate in candidates.values():
-        by_position[position(candidate)].append(candidate)
+        if candidate.get("value_span_id"):
+            by_position[position(candidate)].append(candidate)
     inventory = defaultdict(list)
     for original, current in zip(entries, comparisons, strict=True):
         if "value_span_id" in original:
@@ -315,7 +316,7 @@ def add_result_disagreements(facts, record):
     })
     for obs in record["observations"]:
         scope = {k: obs[k] for k in (
-            "sample_state_id", "sample_state_ids", "ordered_species_pair", "condition_context",
+            "sample_state_id", "sample_state_ids", "ordered_species_pair", "condition_context", "series_set_id",
             "data_origin", "composition_basis", "loading_domain", "selectivity",
         ) if k in obs}
         direct = {key: obs[key] for key in ("temperature", "pressure", "loading") if key in obs}
@@ -695,6 +696,10 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             facts.setdefault(key, {
                 **finding, "kind": "gap", "comparison": comparison,
                 "field": {"target": "evidence", "name": comparison["name"]},
+            })
+        elif kind == "unresolved_candidate_review" and refs:
+            facts.setdefault((kind, run_id, tuple(refs), message), {
+                **finding, "kind": "gap", "field": {"target": "evidence", "name": "候选与原文的对应关系"},
             })
         elif kind in {"unassigned_source_positions", "unclassified_source_values", "unassigned_experimental_sources",
                       "unresolved_experiment_results", "unread_figure_image", "incomplete_local_review",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from copy import deepcopy
 from functools import cache
@@ -13,7 +14,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v21"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v22"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -122,6 +123,8 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "action": {"enum": ["confirm", "correct", "merge", "reject", "conflict", "manual"]},
                 "metric": nonempty_text, "subject": nonempty_text, "reason": nonempty_text,
                 "sample_state_id": {"anyOf": [record_id_ref, {"type": "null"}]},
+                "sample_state_ids": {"$ref": "#/$defs/record_identifiers"},
+                "quote": nonempty_text, "direct_label": {"type": "boolean"},
                 "entity_id": {"anyOf": [record_id_ref, {"type": "null"}]},
                 "conditions": {"$ref": "#/$defs/paper_conditions"},
                 "target_run_id": record_id_ref, "value_span_id": nonempty_text,
@@ -291,7 +294,6 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
     definitions = {}
     derived_fields = {
         "paper_document": {"field_evidence"},
-        "paper_state": {"baseline_measurements"},
         "paper_run": {"series_set_ids", "model_parameters", "fit_quality_summary"},
         "paper_series": {"observation_ids"},
         "paper_series_source": {"data_availability"},
@@ -314,6 +316,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         "type": "object", "required": ["evidence_id"], "additionalProperties": False,
         "properties": {"evidence_id": record_id_ref, "metric": nonempty_text, "quote": nonempty_text,
                        "subject": nonempty_text, "this_work": {"type": "boolean"},
+                       "direct_label": {"type": "boolean"},
                        "value_span_id": nonempty_text, "subject_evidence_id": record_id_ref},
         "dependentRequired": {"subject_evidence_id": ["subject"]},
         "oneOf": [
@@ -411,7 +414,8 @@ def validate_shape(value: dict, schema: dict) -> None:
         raise ValueError(f"规范 JSON 校验失败（{error.json_path}，{error.validator}）")
 
 
-def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[str]) -> tuple[dict, list[Notice]]:
+def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[str],
+                         *, scoped_refs: dict) -> tuple[dict, list[Notice]]:
     """保留合格候选，题录错误仍由调用方重试。"""
     if not isinstance(value, dict):
         raise ValueError("模型响应须为 JSON 对象")
@@ -501,9 +505,16 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                     kept = []
                     for member_index, member in enumerate(item[child_field], 1):
                         if name == "synthesis_routes" and isinstance(member, dict):
-                            conditions = member.get("conditions")
+                            conditions = member.get("conditions", {})
                             if isinstance(conditions, dict):
                                 fields = schema["$defs"]["paper_operation_conditions"]["properties"]
+                                # 只移入契约唯一指定的层级，两个位置相互矛盾时保留原样交给校验。
+                                moved = {key: member[key] for key in fields.keys() & member.keys()
+                                         if key not in conditions or member[key] == conditions[key]}
+                                if moved:
+                                    member = {key: value for key, value in member.items() if key not in moved}
+                                    conditions = {**conditions, **moved}
+                                    member["conditions"] = conditions
                                 qualifiers = {}
                                 for key, param in conditions.items():
                                     if (isinstance(param, dict) and param.keys() <= {"value", "unit", "raw_text"}
@@ -512,13 +523,6 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                                         qualifiers[key] = param["raw_text"]
                                 if qualifiers:
                                     member = {**member, "conditions": {**conditions, **qualifiers}}
-                        if name == "synthesis_routes" and isinstance(member, dict) and "atmosphere_streams" in member:
-                            conditions = member.get("conditions")
-                            if isinstance(conditions, dict) and "atmosphere_streams" not in conditions:
-                                member = {
-                                    **{key: field for key, field in member.items() if key != "atmosphere_streams"},
-                                    "conditions": {**conditions, "atmosphere_streams": member["atmosphere_streams"]},
-                                }
                         if validator.is_valid({**item, child_field: [member]}) and not (
                             evidence_references(member) - source_ids
                         ):
@@ -540,6 +544,14 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                         kept_refs = [ref for member in kept for ref in member["evidence_ids"]]
                         item = {**item, "evidence_ids": list(dict.fromkeys([*context, *kept_refs]))}
                     item = {**item, child_field: kept}
+            if name == "run_details" and validator.is_valid(item) and item["run_id"] in scoped_refs:
+                allowed = scoped_refs[item["run_id"]]
+                if evidence_references(item) - allowed:
+                    notices.append(("invalid_experiment_scope", f"{location}含跨实验出处，仅保留可独立定位的字段。",
+                                    {"collection": name, "record": item}))
+                    item = _scoped_run_detail(item, allowed)
+                    if not item:
+                        continue
             if not validator.is_valid(item):
                 notices.append(("invalid_record_shape", f"{location}缺少字段、含多余字段或类型错误。",
                                 {"collection": name, "record": item}))
@@ -563,6 +575,26 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                             _normalize_table_indices(member["source_cell"])
                 result[name].append(item)
     return result, notices
+
+
+def _scoped_run_detail(item, allowed):
+    """隔离越界引用，仅保留模型逐字段指定了本实验独立证据的参数。"""
+    fields = {}
+    proofs = []
+    for hint in item.get("field_sources", ()):
+        ref = hint["evidence_id"]
+        if ref not in allowed or ref not in item["evidence_ids"]:
+            continue
+        path = re.sub(r"^/run_details/\d+/", "/", hint["path"])
+        for field in ("conditions", "calculation_settings", "parameter_definitions"):
+            for name, value in item.get(field, {}).items():
+                if path == field_pointer(field, name):
+                    fields.setdefault(field, {})[name] = value
+                    proofs.append({**hint, "path": path})
+    if not proofs:
+        return None
+    return {"run_id": item["run_id"], "evidence_ids": list(dict.fromkeys(p["evidence_id"] for p in proofs)),
+            "field_sources": proofs, **fields}
 
 
 def _normalize_table_indices(value):
@@ -888,7 +920,7 @@ def _fields(value):
                 # 原文参数名属于论文内容，不按名称解释为编号引用。
                 continue
             yield key, child
-            if key not in _DYNAMIC_MAPS:
+            if key not in _DYNAMIC_MAPS and key != "_correction":
                 yield from _fields(child)
     elif isinstance(value, list):
         for child in value:

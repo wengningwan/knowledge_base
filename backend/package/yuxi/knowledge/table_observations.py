@@ -18,6 +18,7 @@ from yuxi.knowledge.paper_grounding import (
     audit_prose_value,
     is_reported_unit,
     mentions_reported_subject,
+    reported_field_quantity_matches,
     source_value_spans,
 )
 from yuxi.knowledge.paper_observation_merge import discard_wrong_table_scopes
@@ -584,13 +585,25 @@ def matching_reported_materials(entity, materials):
     }
 
 
-def project_sample_baselines(record: dict, sources: dict, shared_tables: set[str]) -> None:
-    """将共用资料中样品唯一归属的基线值按已核对的原格保存。"""
-    eligible = shared_tables - {item["evidence_id"] for item in record["evidence"]
-                                if item["provenance_scope"] in {"mixed", "cited_work"}}
+def project_sample_baselines(record: dict, sources: dict, shared_tables: set[str], notices: list) -> None:
+    """按模型声明的样品基线核对正文原值，表格基线另按唯一原格绑定。"""
+    excluded = {item["evidence_id"] for item in record["evidence"]
+                if item["provenance_scope"] in {"mixed", "cited_work"}}
+    eligible = shared_tables - excluded
     owners = Counter(ref for state in record["sample_states"] for ref in state["evidence_ids"] if ref in eligible)
     state_labels = Counter(label for state in record["sample_states"] for label in _state_labels(state))
     for state in record["sample_states"]:
+        for name, value in state.pop("baseline_measurements", {}).items():
+            refs = [ref for ref in state["evidence_ids"] if ref not in excluded and sources[ref]["origin"] == "text"
+                    and mentions_reported_subject(sources[ref]["quote"], value["raw_text"])
+                    and reported_field_quantity_matches(value, value["raw_text"])]
+            if not refs:
+                notices.append(("unverified_shared_quantity", f"样品基线「{name}」的报告值或单位未定位到本文原句。",
+                                {"collection": "sample_states", "record": state}))
+                continue
+            state.setdefault("baseline_measurements", {})[name] = value
+            path = field_pointer("baseline_measurements", name)
+            state.setdefault("field_evidence", {})[path] = {"evidence_ids": refs}
         matches = defaultdict(list)
         factors = state.get("state_factors", {})
         if not factors:
@@ -606,6 +619,11 @@ def project_sample_baselines(record: dict, sources: dict, shared_tables: set[str
         for name, candidates in matches.items():
             if len(candidates) == 1:
                 value, ref, row, column = candidates[0]
+                previous = state.get("baseline_measurements", {}).get(name)
+                if previous is not None and not _same_parameter(previous, value):
+                    notices.append(("unverified_shared_quantity", f"样品基线「{name}」的正文与表格读数冲突，请核对。",
+                                    {"collection": "sample_states", "record": state}))
+                    continue
                 state.setdefault("baseline_measurements", {})[name] = value
                 path = field_pointer("baseline_measurements", name)
                 state.setdefault("field_evidence", {})[path] = {
@@ -2699,14 +2717,14 @@ def reviewed_column_state(review, mapping, registry, source):
         return False
     term = _key(review["state_label"])
     identified = {item["sample_state_id"] for item in registry if label in _state_labels(item)}
-    matches = {item["sample_state_id"] for item in registry if term in _state_labels(item)}
-    if not term or state not in matches or identified and state not in identified:
+    registered = {item["sample_state_id"] for item in registry}
+    if not term or state not in registered or identified and state not in identified:
         return False
     header_value = read_reported_quantity(heading)
     state_value = read_reported_quantity(review["state_label"])
     if header_value and state_value and not _same_parameter(header_value, state_value):
         return False
-    return (matches & identified if identified else matches) == {state}
+    return True
 
 
 def _state_labels(state):

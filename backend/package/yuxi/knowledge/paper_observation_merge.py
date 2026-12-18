@@ -46,9 +46,10 @@ def discard_wrong_table_scopes(
         remaining, destinations = [], []
         for member, proof in members:
             positions = [(item["run_id"], ref, position) for ref, position in proof[0][2].items()]
-            if not any(position in resolved_cells for position in positions):
+            if "value" not in member or not any(position in resolved_cells for position in positions):
                 remaining.append((member, proof))
                 continue
+            matched = False
             for position in positions:
                 scope = resolved_cells.get(position)
                 if not scope or position not in compiled:
@@ -58,15 +59,24 @@ def discard_wrong_table_scopes(
                 if (
                     item.get("sample_state_id") != sample_id
                     or (member.get("entity_id") or item.get("entity_id")) != entity_id
-                    or _parameter_name(member["metric_id"]) != _parameter_name(metric)
+                    or (not member.get("_review", {}).get("_reviewed")
+                        and _parameter_name(member["metric_id"]) != _parameter_name(metric))
                     or reported_conditions_key(item["conditions"]) != reported_conditions_key(conditions)
                     or _parameter_key(member["value"]) != _parameter_key(primary["value"])
                 ):
                     continue
+                matched = True
                 destinations.append(destination)
                 details[position].append((item, member))
                 if "fit_result" in member:
                     fit_roles[position].append((member["fit_result"], member["source_cell"]))
+            if not matched:
+                if member.get("_review", {}).get("_reviewed") and not any(key in compiled for key in positions):
+                    remaining.append((member, proof))
+                    continue
+                candidate = {**item, "results": [member]} if "results" in item else member
+                notices.append(("unverified_observation", "原格的归属与映射未能共同确认。",
+                                {"collection": "observations", "record": candidate}))
             if len(proof) == 2:
                 text = {key: value for key, value in member.items()
                         if key not in {"value", "sign_convention", "source_cell", "fit_result"}}
@@ -103,6 +113,8 @@ def _carry_cell_details(primary, candidates, notices):
     }
     extras, attributes = defaultdict(list), defaultdict(list)
     for observation, member in candidates:
+        # 投影后原观测编号不再存活，保留同格同义提交供最终回查。
+        primary.setdefault("_cell_submissions", []).append((observation["observation_id"], member))
         refs = member["evidence_ids"]
         primary["evidence_ids"] = list(dict.fromkeys([*primary["evidence_ids"], *refs]))
         if hints := member.get("field_sources"):
@@ -390,6 +402,7 @@ def _merge_anchored_prose(observations, measurements, sources, restatements):
                     "observation_id", "observation_type", "run_id", "series_set_id", "sample_state_id", "sample_state_ids",
                     "entity_id", "ordered_species_pair", "data_origin", "metric_id", "conditions", "condition_context",
                     "sign_convention", "value", "evidence_ids", "source_text", "source_cell", "fit_result", "field_sources",
+                    "_review", "_member_index",
                 }},
                 observation.get("result_details"),
             ), ensure_ascii=False, sort_keys=True)

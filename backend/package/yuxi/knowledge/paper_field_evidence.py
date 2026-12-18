@@ -16,7 +16,7 @@ from yuxi.knowledge.table_observations import read_reported_quantity
 
 _INTERNAL = {
     "evidence_ids", "field_evidence", "field_sources", "source_cell", "source_text", "source_aliases",
-    "fit_result", "data_points",
+    "fit_result", "data_points", "_review", "_member_index", "_cell_submissions",
 }
 _QUANTITY_KEYS = {"raw_text", "kind", "value", "unit_raw", "unit", "minimum", "maximum", "operator", "normalized_value",
                   "unit_canonical"}
@@ -78,7 +78,9 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
             exact_rows[ref].add(position[0])
         for field, (_, raw, cells, checked_refs) in zip((name for name in ("value", "result") if name in item), proofs):
             qualified = []
-            anchor = item.get("source_text", {}) if field == "value" else {}
+            anchor = item.get("source_text") or item.get("_review", {})
+            if field == "result" and "value" in item:
+                anchor = {}
             for ref, position in cells.items():
                 exact_rows[ref].add(position[0])
             if cells:
@@ -100,6 +102,8 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                 binding = {"evidence_ids": qualified}
                 if cells:
                     binding["table_cells"] = {ref: list(position) for ref, position in cells.items()}
+                elif anchor.get("_direct_label") and sources[anchor["evidence_id"]]["origin"] == "figure":
+                    binding["source_type"] = "figure_analysis"
                 links[field_pointer(field)] = binding
                 links.setdefault("/metric_id", binding)
                 if anchor and field == "value" and item["value"]["kind"] == "scalar":

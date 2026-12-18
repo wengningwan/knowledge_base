@@ -13,6 +13,34 @@ from yuxi.models.providers.cache import model_cache
 from yuxi.services.pdf_model_execution import InvalidPdfModelResponse, run_pdf_workers
 
 
+def link_figure_panels(runs, sources):
+    """按相邻的图片、分图标签与总图注补齐同一图组的阅读范围。"""
+    panels = []
+    for ref, source in sources.items():
+        text = source["quote"].strip()
+        if source["origin"] == "figure" and text.startswith(("![", "<img")):
+            panels.append(ref)
+            continue
+        if panels and _panel_label(text):
+            panels.append(ref)
+            continue
+        if panels and source["origin"] == "figure" and source["location"].startswith("Figure "):
+            group = [*panels, ref]
+            pages = {sources[key]["page"] for key in group} - {None}
+            if len(pages) <= 1 and all(
+                not sources[key]["location"].startswith("Figure ") or sources[key]["location"] == source["location"]
+                for key in panels
+            ):
+                for run in runs:
+                    scope = run["results"]["evidence_ids"]
+                    if ref in scope or any(key in scope and sources[key]["origin"] == "figure" for key in panels):
+                        scope.extend(key for key in group if key not in scope and (
+                            key == ref or sources[key]["origin"] == "text" or sources[key].get("figure_text")
+                            or sources[key].get("figure_analysis")
+                        ))
+        panels = []
+
+
 async def read_embedded_figures(executor, control, sources, refs, source_hash, reuse_batches):
     """每组原图最多读取一次，复用已有图像分析并显式保留未读原因。"""
     info = model_cache.get_model_info(executor.model_spec)
@@ -23,7 +51,7 @@ async def read_embedded_figures(executor, control, sources, refs, source_hash, r
         if source["origin"] == "figure" and text.startswith(("![", "<img")):
             panels.append(source)
             continue
-        if panels and re.fullmatch(r"\([a-zA-Z]\)(?:[ \t]+[^\n]{1,60})?", text):
+        if panels and _panel_label(text):
             continue
         if ref in refs and source["origin"] == "figure" and source.get("figure_analysis"):
             report[ref] = "existing"
@@ -106,6 +134,11 @@ async def read_embedded_figures(executor, control, sources, refs, source_hash, r
 
     await run_pdf_workers(jobs, read, executor.concurrency)
     return report
+
+
+def _panel_label(text):
+    """识别中英文分图编号与同一行的简短说明。"""
+    return re.fullmatch(r"[（(][a-zA-Z][）)][^\n]{0,100}", text)
 
 
 def _inline_image(quote):

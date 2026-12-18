@@ -302,7 +302,8 @@ def ground_paper_results(
     for observation in record["observations"]:
         run = runs[observation["run_id"]]
         if (observation["observation_type"] == "quantitative_measurement" and observation.get("source_text")
-                and not observation["source_text"].get("_adjudicated")):
+                and not observation["source_text"].get("_adjudicated")
+                and not observation["source_text"].get("_pending_review")):
             observation = _restore_qualitative_loss(observation, sources)
         grouped = "results" in observation
         results = observation["results"] if grouped else [observation]
@@ -318,8 +319,14 @@ def ground_paper_results(
                 subjects = subjects | (subjects_by_run or {}).get(run["run_id"], set())
             try:
                 checked, reason = [], ""
-                if anchor.get("_pending_review"):
+                review = result.get("_review", {})
+                if anchor.get("_pending_review") or review.get("_pending_review"):
                     reason = "首轮候选未获独立确认，保留原文位置待核。"
+                elif review.get("_blocked"):
+                    reason = review["_blocked"]
+                elif review and (review.get("evidence_id") not in result["evidence_ids"]
+                                 or provenance.get(review["evidence_id"]) == "cited_work"):
+                    reason = "裁决的证据不属于本文候选。"
                 elif anchor:
                     ref = anchor["evidence_id"]
                     subject_ref = anchor.get("subject_evidence_id")
@@ -446,6 +453,72 @@ def ground_paper_results(
     return measurements, notices
 
 
+def _literal_evidence(source, quote, *, direct_label=False):
+    """只查找送审的连续引文，图片地址和未经确认的图像描述不算原文。"""
+    literal = _number_text(quote)
+    if not literal:
+        return ""
+    texts = []
+    if source["origin"] != "table" and not source["quote"].lstrip().startswith(("![", "<img")):
+        texts.append(source["quote"])
+    if direct_label:
+        texts.extend((source.get("figure_text", ""), source.get("figure_analysis", "")[:4500]))
+    pattern = r"\s*".join(re.escape(part) for part in literal.split())
+    if literal[0].isdigit() or literal[0] == ".":
+        pattern = r"(?<![\d.+<>≤≥≈~-])" + pattern
+    if literal[-1].isdigit():
+        pattern += r"(?!\d|\.\d|[eE][+-]?\d|\s*±)"
+    elif literal[-1].isascii() and literal[-1].isalpha():
+        pattern += r"(?![a-zA-Z0-9/^])"
+    for text in texts:
+        normalized = _number_text(text)
+        for match in re.finditer(pattern, normalized):
+            prefix = normalized[:match.start()]
+            if literal[0].isdigit() and re.search(r"(?:[+≥≤≈~-]|[<>]=?|\d\s)\s*$", prefix):
+                continue
+            return match.group()
+    return ""
+
+
+def _quoted_quantity(anchor, result, source):
+    """无正文编号时，在已裁决引文内核实明示数字、符号、单位和限定。"""
+    value = result["value"]
+    quote = _literal_evidence(source, anchor["quote"], direct_label=anchor.get("_direct_label"))
+    expected = _quantity_numbers(value)
+    raw, suffix = _numeric_cell(value["raw_text"])
+    unit = value["unit_raw"]
+    if (not quote or not expected or raw != expected
+            or suffix and is_reported_unit(suffix) and not same_reported_unit(unit, suffix)):
+        return False
+    if any(_compact(value[key]) not in _compact(quote) for key in ("basis", "operator") if value.get(key)):
+        return False
+    if len(expected) > 1:
+        pattern = _literal_pattern(value["raw_text"])
+        return (pattern is not None and pattern.search(_compact(quote)) is not None
+                and ("±" in value["raw_text"]) == ("uncertainty" in value)
+                and (not unit or _number_unit_present(expected, unit, quote)))
+    # 方程的系数可紧邻变量；仅在模型确认符号约定后接受负项的正参数。
+    for match in _NUMBER.finditer(quote):
+        number = _decimal(match.group())
+        if (number != expected[0] and not (
+            result.get("fit_result") and result.get("sign_convention") and anchor.get("_reviewed")
+            and number < 0 and number == -expected[0]
+        )):
+            continue
+        prefix = quote[:match.start()].rstrip()
+        if prefix.endswith("-") and number > 0:
+            continue
+        operator = re.search(r"(?:<=|>=|[<>≤≥≈~≃])$", prefix)
+        if _operator_key(operator[0] if operator else "") != _operator_key(value.get("operator", "")):
+            continue
+        if re.match(r"\s*±", quote[match.end():]):
+            continue
+        if unit and not _number_unit_present((number,), unit, quote[match.start():], before=len(match.group())):
+            continue
+        return True
+    return False
+
+
 def _adjudicated_value(anchor, result, observation, run, sources, layout):
     """复核后的语义归属由模型确定，程序从指定原位重读数量并比对明示限定。"""
     text, spans = layout
@@ -465,6 +538,18 @@ def _adjudicated_value(anchor, result, observation, run, sources, layout):
             for match in _prose_quotes(_prose_label(quote), text, *span.sentence)
         ):
             matches.append(span)
+    if not selected and explicit and not matches:
+        source = sources[anchor["evidence_id"]]
+        if not _quoted_quantity(anchor, result, source):
+            return {}, "裁决引文、图中直接标注或报告值无法与送审出处对应。"
+        position = result.get("position")
+        if position and (position.get("value") != explicit.get("value") or not same_reported_unit(
+            position.get("unit", position.get("unit_raw")), explicit["unit_raw"],
+        )):
+            return {}, "峰位与裁决原值或单位不一致。"
+        metric, subject = anchor["metric"], anchor.get("subject")
+        name = f"{subject} · {metric}" if subject and subject not in metric else metric
+        return {"source_text": anchor, "metric_id": name, "value": explicit}, ""
     if len(matches) != 1:
         return {}, "裁决引文未唯一覆盖指定原值。"
     span = matches[0]
@@ -567,11 +652,11 @@ def _unsupported_point_condition(result, observation, run, sources, tables):
     """核对逐点数值条件，数表限定同行或表头，其他来源允许并列共用单位。"""
     cell = result.get("source_cell")
     direct = {key: observation[key] for key in ("temperature", "pressure", "loading") if key in observation}
-    anchor = result.get("source_text", {})
+    anchor = result.get("source_text") or result.get("_review", {})
     correction = anchor.get("_correction", {})
     for name, value in (*observation["conditions"].items(), *direct.items()):
         refs = set(result["evidence_ids"]) | set(observation["evidence_ids"])
-        if name in run["conditions"] or name in run:
+        if name in run["conditions"] or name in run or anchor.get("_adjudicated"):
             refs.update(run["evidence_ids"])
         changed = (name in correction.get("changes", {}).get("conditions", {})
                    and value != correction["previous"]["conditions"].get(name))
@@ -611,14 +696,15 @@ def _unsupported_point_condition(result, observation, run, sources, tables):
             else:
                 texts = [sentence for sentence, _ in _literal_sources(source)]
                 if source["origin"] == "figure":
-                    texts.extend((source.get("figure_text", ""), source.get("figure_analysis", "")))
+                    texts.extend((source.get("figure_text", ""), source.get("figure_analysis", "")[:4500]))
             if changed and unit and source["origin"] == "text":
                 text, spans = _prose_layout(source)
                 if any(_quantity_numbers(span.quantity) == numbers and same_reported_unit(
                     unit, span.quantity["unit_raw"] or _shared_list_unit(text, spans, span, span.sentence[1]),
                 ) for span in spans):
                     break
-                continue
+                if not anchor.get("_adjudicated"):
+                    continue
             if any(
                 set(numbers).issubset(actual := _numbers(text))
                 and (not unit or _number_unit_present(numbers, unit, text) or (
@@ -686,7 +772,14 @@ def _ground_result(result, observation, run, samples, sources, tables) -> tuple[
         checked.append((label, raw_text, {}, proved))
 
     if (phrase := result.get("result")) and (value or "source_cell" not in result):
-        proved = _prose_references(phrase, None, None, None, observation, run, samples, refs, sources, tables)
+        review = result.get("_review") or result.get("source_text", {})
+        if review.get("_adjudicated"):
+            targets = refs if value else [review["evidence_id"]]
+            proved = [ref for ref in targets if _literal_evidence(
+                sources[ref], phrase, direct_label=review.get("_direct_label"),
+            )]
+        else:
+            proved = _prose_references(phrase, None, None, None, observation, run, samples, refs, sources, tables)
         if not proved:
             return [], "所引原文未直接包含报告结果。"
         checked.append((metric, phrase, {}, proved))
@@ -2039,20 +2132,30 @@ def _table_result_matches(result, observation, run, samples, rows, row_index, co
     own_labels = {_name(name) for name in (names, batch.get("reported_name", ""), *batch.get("source_aliases", ()))
                   if name}
     by_sample_column = row_metric is not None and _name(header[column]) in own_labels
-    if not (by_column or by_row or by_sample_column):
+    reviewed = result.get("_review", {}).get("_reviewed")
+    if not reviewed and not (by_column or by_row or by_sample_column):
         return False
-    if basis and row_metric is not None and not by_column and not by_sample_column:
+    if not reviewed and basis and row_metric is not None and not by_column and not by_sample_column:
         if not _heading_matches(header[column], basis, unit):
             return False
 
     unit_labels = [row[index] for index, title in enumerate(headings) if title in {"单位", "unit", "units"}]
     unit_labels.extend(_heading_units(header[column], metric if by_column else basis or header[column], unit))
+    if reviewed and not by_column:
+        heading = _number_text(header[column])
+        if bracket := re.search(r"\(([^()]+)\)\s*$", heading):
+            if is_reported_unit(bracket[1]) or same_reported_unit(bracket[1], unit):
+                unit_labels.append(bracket[1])
+        elif heading.endswith("%"):
+            unit_labels.append("%")
     if row_metric is not None:
         unit_labels.extend(_heading_units(row_metric, metric, unit))
     if value and not _table_value_matches(value, cell, unit_labels, exact_raw=True):
         return False
     if not value and _compact(result["result"]) != _compact(cell):
         return False
+    if reviewed:
+        return True
 
     conditions = {**run["conditions"], **observation["conditions"]}
     factors = batch.get("factor_assignments", {})

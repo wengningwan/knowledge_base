@@ -94,10 +94,9 @@ def reconcile_result_inventory(
     for gap in table_gaps:
         if gap.get("role") in {"result", "unclassified"} and "row" in gap:
             gaps[gap.get("run_id"), gap["evidence_id"], gap["row"], gap["column"]] = gap
-    projected = {
-        (item["run_id"], item["evidence_id"], item["row"], item["column"]): item["metric"]
-        for item in table_candidates
-    }
+    projected = defaultdict(list)
+    for item in table_candidates:
+        projected[item["run_id"], item["evidence_id"], item["row"], item["column"]].append(item)
     alternate_fields = defaultdict(list)
     for run in final["experiment_runs"]:
         alternate_fields[run["run_id"]].extend(
@@ -137,16 +136,24 @@ def reconcile_result_inventory(
             if not candidates:
                 continue
             for observation, member, raw_text, rejection in candidates:
-                table_metric = projected.get((entry["run_id"], *position)) if (
-                    verified and is_cell and position is not None and observation["observation_id"].startswith("obs:table:")
-                ) else None
+                expected = entry
+                table_metric = None
+                if verified and is_cell and position is not None and observation["observation_id"].startswith("obs:table:"):
+                    options = [item for item in projected.get((entry["run_id"], *position), ())
+                               if item["metric"] == entry["metric"] and item["raw_text"] == entry["raw_text"]]
+                    if len(options) == 1:
+                        # 同一格的复核映射已实际生成结果，沿用该版条件，仍须逐项核对正式观测。
+                        table_metric = options[0]["metric"]
+                        conditions = options[0].get("conditions", {})
+                        if entry.get("conditions", {}).keys() <= conditions.keys():
+                            expected = {**entry, "conditions": conditions}
                 disagreement = _disagreement(
-                    entry, observation, member, raw_text, sample_names, entity_names, table_metric,
+                    expected, observation, member, raw_text, sample_names, entity_names, table_metric,
                     record=final, sentence=span["sentence"] if verified and span else "", rejected=bool(rejection),
                 )
                 if not disagreement:
                     if verified:
-                        current = entry
+                        current = expected
                     status = "accepted" if verified else "rejected"
                     reason = None if verified else rejection or "已提交候选，但未进入核对后的正式结果。"
                     break
@@ -195,6 +202,8 @@ def index_published_facts(record, measurements, restatements):
                         continue
                     seen.add(position)
                     anchors.append({key: anchor[key] for key in ("evidence_id", "value_span_id")})
+                elif anchor and anchor.get("_adjudicated") and anchor.get("quote"):
+                    anchors.append({"evidence_id": anchor["evidence_id"], "quote": anchor["quote"]})
             facts.append({
                 "observation_id": oid, "run_id": obs["run_id"], "metric": member["metric_id"], "raw_text": raw,
                 "sample_state_id": obs.get("sample_state_id"),

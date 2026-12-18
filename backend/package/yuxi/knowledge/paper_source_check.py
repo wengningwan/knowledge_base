@@ -129,6 +129,8 @@ def reconcile_source_positions(index, groups, facts, comparisons, report, table_
             source = index[ref]
             if "row" in anchor:
                 locations.add((ref, anchor["row"], anchor["column"]))
+            elif "quote" in anchor:
+                locations.add((ref, anchor["quote"]))
             elif offsets := source.get("spans", {}).get(anchor["value_span_id"]):
                 locations.add(("", *(source["start"] + offset for offset in offsets)))
             source.setdefault("facts", []).append(number)

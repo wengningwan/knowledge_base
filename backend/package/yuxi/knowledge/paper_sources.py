@@ -24,7 +24,7 @@ _CAPTION = re.compile(
 )
 _CAPTION_PROSE = re.compile(
     r"^(?:shows?|provides?|lists?|compares?|presents?|indicates?|illustrates?|depicts?|"
-    r"reveals?|displays?|demonstrates?|summari[sz]es|is|was)\b|^显示|^表明|^给出|^中|^为", re.I,
+    r"reveals?|displays?|demonstrates?|summari[sz]es|is|was)\b|^所示|^可见|^可以看出|^中的|^显示|^表明|^给出|^中|^为", re.I,
 )
 _FIGURE_REFERENCE = re.compile(
     r"(?:图|\bfig(?:ure)?\.?)\s*(\d+(?:[.-]\d+)*[a-z]?(?:\s*\([a-z]\))?)"
