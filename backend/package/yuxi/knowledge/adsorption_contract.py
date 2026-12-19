@@ -14,7 +14,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v25"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v26"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -33,7 +33,7 @@ REGISTRIES = {
 _BATCH_MAPS = {"temperature_by_sample", "per_sample_values"}
 _DYNAMIC_MAPS = _BATCH_MAPS | {
     # 表格分量按整数列号索引，已绑定的轴值不参与批次编号重绑或引用遍历。
-    "_axes", "_correction",
+    "_correction",
     "pdf_page_to_printed_page", "factor_assignments", "parameter_definitions", "model_parameters",
     "reported_background_values", "fit_quality_summary", "result_details", "baseline_measurements",
 }
@@ -136,12 +136,14 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         },
         "sample_updates": {
             "type": "object", "additionalProperties": False, "required": ["evidence_ids"],
-            "oneOf": [{"required": ["sample_batch_id", "factor_assignments"]},
-                      {"required": ["sample_state_id", "baseline_measurements"]}],
-            "maxProperties": 3,
+            "oneOf": [{"required": ["sample_batch_id", "factor_assignments"],
+                       "properties": {"sample_state_id": False, "baseline_measurements": False}},
+                      {"required": ["sample_state_id", "baseline_measurements"],
+                       "properties": {"sample_batch_id": False, "factor_assignments": False}}],
             "properties": {
                 "evidence_ids": evidence_ids_ref, "sample_batch_id": record_id_ref, "sample_state_id": record_id_ref,
                 "factor_assignments": {"$ref": "#/$defs/reported_parameters"},
+                "field_sources": field_sources,
                 "baseline_measurements": schema["$defs"]["paper_state"]["properties"]["baseline_measurements"],
             },
         },
@@ -334,10 +336,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                        "direct_label": {"type": "boolean"},
                        "value_span_id": nonempty_text, "subject_evidence_id": record_id_ref},
         "dependentRequired": {"subject_evidence_id": ["subject"]},
-        "oneOf": [
-            {"required": ["metric", "quote"]},
-            {"required": ["value_span_id"], "not": {"required": ["quote"]}},
-        ],
+        "anyOf": [{"required": ["quote"]}, {"required": ["value_span_id"]}],
     }
     quantity_options = [{"required": ["value"]}, {
         "required": ["source_text"], "properties": {"source_text": {"required": ["value_span_id"]}},
@@ -356,7 +355,6 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
     internal_items["candidate_reviews"]["not"] = {"required": ["value_span_id", "source_cell"]}
     result_fields = {"source_cell": source_cell, "source_text": source_text, "fit_result": fit_result}
     stage_fields = {
-        "paper_state": {"state_factors": {"$ref": "#/$defs/reported_parameters"}},
         "paper_operation_conditions": {"temperature_factor": nonempty_text},
         "paper_reagent_ratio": {"sample_factor": nonempty_text},
         "observations_result_group": {"results": {"type": "array", "items": {"$ref": "#/$defs/paper_observation_member"}}},
@@ -376,6 +374,8 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                     omitted = derived_fields.get(name, set()) | (
                         properties.keys() & {"field_evidence", "review_status", "sample_reported", "custom_parameters"}
                     )
+                    if name in {"paper_entity", "paper_state"}:
+                        omitted.discard("custom_parameters")
                     if "review_status" in properties and "method_reported" in properties:
                         omitted.add("method_reported")
                     fields_to_add = stage_fields.get(name, {})
@@ -402,10 +402,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                                 "required": [key for key in shape["required"] if key != "value"],
                                 "anyOf": [*quantity_options, *([{"required": ["result"]}]
                                           if name == "paper_observation_member" else [])],
-                                "dependentSchemas": {
-                                    "source_text": {"anyOf": quantity_options},
-                                    "fit_result": {"anyOf": quantity_options},
-                                },
+                                "dependentSchemas": {"fit_result": {"anyOf": quantity_options}},
                                 "not": {"required": ["source_cell", "source_text"]},
                                 "if": {"required": ["fit_result"]},
                                 "then": {"anyOf": [{"required": ["source_cell"]}, {"required": ["source_text"]}]},
@@ -501,17 +498,6 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                 notices.append(("unsupported_interpretation", f"{location}的附带解释不属于定量字段，保留量值。",
                                 {"collection": name, "record": item}))
                 item = {key: field for key, field in item.items() if key != "author_interpretation"}
-            if name == "observations" and isinstance(item, dict) and item.get("observation_type") == "reported_result":
-                anchor = item.get("source_text")
-                refs = item.get("evidence_ids")
-                if (
-                    isinstance(anchor, dict) and anchor.keys() <= {"evidence_id", "metric", "quote", "subject"}
-                    and {"evidence_id", "quote"} <= anchor.keys()
-                    and isinstance(refs, list) and anchor["evidence_id"] in refs
-                    and anchor["quote"] == item.get("result")
-                ):
-                    # 定性结果的原句仍由正文核对，数值锚点不能用于此分支。
-                    item = {key: field for key, field in item.items() if key != "source_text"}
             if name == "series_sets" and isinstance(item, dict):
                 item = dict(item)
                 for key in ("x", "y", "x_axis_reported_in_figure", "x_axis_described_in_text_and_model"):
@@ -760,11 +746,9 @@ def field_pointer(*parts: str) -> str:
 
 def _filter_sample_field_sources(item, collection, validator, source_ids, notices, location):
     """修正可唯一定位的参数路径并独立隔离错误出处。"""
-    field = "state_factors" if collection == "sample_states" else "factor_assignments"
-    factors = item.get(field)
-    paths = {}
-    if isinstance(factors, dict):
-        paths = {f"/{field}/{name}": field_pointer(field, name) for name in factors}
+    field = "baseline_measurements" if collection == "sample_states" else "factor_assignments"
+    factors = item.get(field, {})
+    paths = {f"/{field}/{name}": field_pointer(field, name) for name in factors} if isinstance(factors, dict) else {}
     known_paths = {field_pointer(name) for name in item.keys() - {"evidence_ids", "field_sources", field}}
     known_paths.update(paths.values())
 

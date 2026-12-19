@@ -6,19 +6,13 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
-from decimal import Decimal
 from hashlib import sha256
 from itertools import chain
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, UNRESOLVED_TABLE_METRIC, Notice, field_pointer
-from yuxi.knowledge.paper_grounding import (
-    audit_prose_value,
-    mentions_reported_subject,
-    same_reported_unit,
-    source_value_spans,
-)
+from yuxi.knowledge.paper_grounding import same_reported_unit, source_value_spans
 from yuxi.knowledge.paper_observation_merge import reported_conditions_key
-from yuxi.knowledge.paper_sources import compact_source, reported_figure_ids, reported_sample_names
+from yuxi.knowledge.paper_sources import compact_source, reported_figure_ids
 from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import read_reported_quantity, table_rows
 
@@ -143,9 +137,6 @@ def paper_validation_issues(
     valid_ids = {record["record_id"], *(item[key] for name, key in REGISTRIES.items() for item in record[name])}
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
     add_reported_conflicts(facts, runs, sources, reported_conflicts)
-    add_result_disagreements(facts, record)
-    add_figure_sign_questions(facts, record, sources)
-    add_table_label_questions(facts, record, sources, runs)
     missing = {item["missing_id"]: item for item in record["missing_information"]}
     issues, tasks = [], []
     for index, (identity, finding) in enumerate(chain(facts.items(), ((None, item) for item in diagnostics)), 1):
@@ -265,193 +256,6 @@ def add_reported_conflicts(facts, runs, sources, conflicts):
             })
 
 
-def add_result_disagreements(facts, record):
-    """把同一实验对象、条件和指标下来自不同位置的矛盾标量归为一次来源复核。"""
-    groups = defaultdict(list)
-    batches = {s["sample_state_id"]: s["sample_batch_id"] for s in record["sample_states"]}
-    single_batch = {run["run_id"] for run in record["experiment_runs"]
-                    if len({batches[key] for key in run["sample_state_ids"]}) == 1}
-    aliases = {s["sample_state_id"]: {_raw_key(label) for label in reported_sample_names(s)}
-               for s in record["sample_states"]}
-    aliases.update({
-        item["entity_id"]: {_raw_key(item[k]) for k in ("canonical_name", "reported_name", "formula_ascii")
-                            if item.get(k)} for item in record["chemical_entities"]
-    })
-    for obs in record["observations"]:
-        scope = {k: obs[k] for k in (
-            "sample_state_id", "sample_state_ids", "ordered_species_pair", "condition_context", "series_set_id",
-            "data_origin", "composition_basis", "loading_domain", "selectivity",
-        ) if k in obs}
-        direct = {key: obs[key] for key in ("temperature", "pressure", "loading") if key in obs}
-        scope["conditions"] = reported_conditions_key({**obs["conditions"], **direct})
-        if re.fullmatch(r"(?:本文)?(?:测量|测定|实测)(?:值|结果)?|measured|experimental", scope.get("data_origin") or "", re.I):
-            scope.pop("data_origin")
-        for member in obs.get("results", [obs]):
-            value = member.get("value", {})
-            metric = (member.get("source_text") or {}).get("metric") or member.get("metric_id")
-            if (not metric or not metric.strip() or value.get("kind") != "scalar"
-                    or "operator" in value or "uncertainty" in value):
-                continue
-            subject = (member.get("source_text") or {}).get("subject")
-            entity = member.get("entity_id") or obs.get("entity_id")
-            if subject and any(_raw_key(subject) in aliases.get(key, ())
-                               for key in (scope.get("sample_state_id"), entity)):
-                subject = None
-            if not (entity or subject or scope.get("sample_state_id") or scope.get("sample_state_ids")
-                    or obs["run_id"] in single_batch and scope["conditions"]):
-                continue
-            if not _raw_key(metric):
-                continue
-            key = (obs["run_id"], json.dumps(scope, sort_keys=True), entity, subject, _raw_key(metric), value.get("basis"))
-            groups[key].append((member, value))
-    for key, values in groups.items():
-        if len(values) < 2:
-            continue
-        anchors = [member.get("source_text") or {} for member, _ in values]
-        if (len(anchors) == 2 and all(anchor.get("_unpaired") for anchor in anchors)
-                and len({(a["evidence_id"], a["quote"]) for a in anchors}) == 1
-                and anchors[0]["value_span_id"] != anchors[1]["value_span_id"]):
-            continue
-        _, base = values[0]
-        if all(q["value"] == base["value"] and same_reported_unit(q["unit_raw"], base["unit_raw"])
-               for _, q in values[1:]):
-            continue
-        refs = list(dict.fromkeys(ref for member, _ in values for ref in member["evidence_ids"]))
-        if not refs or any(
-            issue["field"]["target"] == "reported_conflict" and issue.get("run_id") == key[0]
-            and _metric_key(issue["field"]["name"]) == _metric_key(key[4])
-            and set(issue["evidence_ids"]).issubset(refs) for issue in facts.values()
-        ):
-            continue
-        raw = " / ".join(dict.fromkeys(f"{q['value']} {q['unit_raw'] or ''}".strip() for _, q in values))
-        facts["result_disagreement", *key] = {
-            "kind": "conflict", "issue_type": "possible_result_disagreement", "run_id": key[0],
-            "evidence_ids": refs, "message": f"同一登记范围的 {key[4]} 有不同报告值或单位（{raw}），请核对重复测量或条件。",
-            "field": {"target": "reported_conflict", "name": key[4], "raw_text": raw},
-        }
-
-
-def add_table_label_questions(facts, record, sources, runs):
-    """用同一实验的样品和压力定位图中直接标注，仅提示超出显示精度的差异。"""
-    states = {state["sample_state_id"]: state["reported_name"] for state in record["sample_states"]}
-    for obs in record["observations"]:
-        if not obs["observation_id"].startswith("obs:table:"):
-            continue
-        run_id = obs["run_id"]
-        run = runs[run_id]
-        pressures = [q for k, q in obs["conditions"].items() if _metric_key(k) in {"pressure", "压力"}]
-        if (len(pressures) != 1 or pressures[0].get("kind") != "scalar" or not pressures[0].get("unit_raw")
-                or "operator" in pressures[0] or "uncertainty" in pressures[0]):
-            continue
-        pressure = pressures[0]
-        state = obs.get("sample_state_id")
-        if not state and len(run["sample_state_ids"]) == 1:
-            state = run["sample_state_ids"][0]
-        sample = states.get(state)
-        if not sample:
-            continue
-        for member in obs["results"]:
-            metric, quantity = member["metric_id"], member["value"]
-            symbol = re.search(r"[（(]([A-Za-zμ])[\)）]$", metric)
-            if not symbol or quantity["kind"] != "scalar" or quantity.get("unit_raw") or "operator" in quantity:
-                continue
-            cells = member.get("field_evidence", {}).get("/value", {}).get("table_cells", {})
-            if len(cells) != 1:
-                continue
-            table, (row, col) = next(iter(cells.items()))
-            for ref in run["evidence_ids"]:
-                source = sources[ref]
-                if source["origin"] != "figure" or not source.get("figure_analysis"):
-                    continue
-                labels = source["quote"] + "\n" + source["figure_analysis"]
-                if {key for key, name in states.items() if mentions_reported_subject(labels, name)} != {state}:
-                    continue
-                if not _figure_temperature_matches(labels, obs, run):
-                    continue
-                for line in source.get("figure_analysis", "").splitlines():
-                    if "直接标注" not in line:
-                        continue
-                    statement = unicodedata.normalize("NFKC", line)
-                    values = re.findall(rf"(?<![\w.]){symbol[1]}\s*[:=]\s*([+-]?\d+(?:\.\d+)?)(?![\w.])", statement)
-                    points = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*((?:[kMGm]?Pa|bar|atm))\b", statement, re.ASCII)
-                    if (len(points) != 1 or len(values) != 1 or points[0][1] != pressure["unit_raw"]
-                            or re.search(r"[<>≤≥≈~]\s*\d", statement)
-                            or Decimal(points[0][0]) != Decimal(str(pressure["value"]))):
-                        continue
-                    direct = Decimal(values[0])
-                    if abs(direct - Decimal(str(quantity["value"]))) <= Decimal("0.5").scaleb(direct.as_tuple().exponent):
-                        continue
-                    pair = f'{quantity["raw_text"]} / {values[0]}'
-                    facts.setdefault(("figure_table", run_id, ref, table, row, col), {
-                        "kind": "conflict", "issue_type": "possible_figure_table_conflict",
-                        "run_id": run_id, "evidence_ids": [table, ref], "row": row, "column": col,
-                        "field": {"target": "reported_conflict", "name": metric, "subject": sample, "raw_text": pair},
-                        "message": f'{sample} 在 {pressure["value"]} {pressure["unit_raw"]} 下表值与图中直接标注可能不一致'
-                                   f'（{pair}），请核对原图。已保留原表值。',
-                    })
-
-
-def _figure_temperature_matches(labels, obs, run):
-    """明确分温度报告时，图表两端必须能辨认同一温度。"""
-    shown = {(Decimal(value), unit) for value, unit in re.findall(
-        r"(?<![\d.])([+-]?\d+(?:\.\d+)?)\s*(°C|K)(?![a-zA-Z])",
-        unicodedata.normalize("NFKC", labels).replace("−", "-"),
-    )}
-    for item in (obs, run):
-        temperatures = [q for k, q in item["conditions"].items() if _metric_key(k) in {"temperature", "温度", "t"}]
-        if not temperatures:
-            continue
-        if not shown:
-            return item is run
-        if len(temperatures) != 1 or len(shown) != 1:
-            return False
-        q = temperatures[0]
-        value, unit = next(iter(shown))
-        return (isinstance(q.get("value"), (float, int)) and "operator" not in q
-                and value == Decimal(str(q["value"])) and same_reported_unit(unit, q.get("unit_raw", q.get("unit"))))
-    return not shown
-
-
-def add_figure_sign_questions(facts, record, sources):
-    """只对同实验图中直接标注和正文同量纲同绝对值的异号读数提出核对。"""
-    series = {item["series_set_id"]: item for item in record["series_sets"]}
-    entities = {item["entity_id"]: item for item in record["chemical_entities"]}
-    run_refs = {item["run_id"]: item["evidence_ids"] for item in record["experiment_runs"]}
-    for observation in record["observations"]:
-        run_id = observation["run_id"]
-        curve = series.get(observation.get("series_set_id"))
-        if curve and curve["run_id"] != run_id:
-            continue
-        for member in observation.get("results", [observation]):
-            value = member.get("value", {})
-            anchor = member.get("source_text")
-            if not anchor or not value.get("value") or not value.get("unit_raw"):
-                continue
-            figures = reported_figure_ids(curve["source"].get("figure") or "") if curve else set()
-            if not figures:
-                figures = reported_figure_ids(anchor["quote"])
-            if len(figures) != 1:
-                continue
-            figure = figures.pop()
-            entity = entities.get(member.get("entity_id") or observation.get("entity_id"), {})
-            names = [anchor.get("subject"), entity.get("reported_name"), entity.get("canonical_name"),
-                     entity.get("formula_ascii")]
-            refs = curve["evidence_ids"] if curve else run_refs[run_id]
-            for ref in refs:
-                source = sources[ref]
-                if source["origin"] != "figure" or not source.get("figure_analysis"):
-                    continue
-                if raw := _opposite_figure_value(source, figure, names, value):
-                    evidence = [anchor["evidence_id"], ref]
-                    pair = f'{value["raw_text"]} / {raw}'
-                    facts.setdefault(("figure_sign", observation["observation_id"], member["metric_id"], *evidence, pair), {
-                        "kind": "conflict", "issue_type": "possible_figure_sign_conflict",
-                        "run_id": run_id, "evidence_ids": evidence,
-                        "field": {"target": "reported_conflict", "name": member["metric_id"], "raw_text": pair},
-                        "message": f'正文与{source["location"]}图像识别值符号相反（{pair}），请核对对象与符号约定。',
-                    })
-
-
 def group_table_sample_questions(facts, table_gaps, decisions, states):
     """把由同一列样品归属决定的已核实表值合为一次确认。"""
     reviews = defaultdict(list)
@@ -487,32 +291,6 @@ def group_table_sample_questions(facts, table_gaps, decisions, states):
             "table_values": [cells[row]["table_value"] for row in sorted(cells)],
             "message": message,
         }
-
-
-def _opposite_figure_value(source, figure, names, value):
-    """限定同图和同一标注中的对象，分图编号必须显式出现。"""
-    ids = reported_figure_ids(source["location"])
-    panel = None
-    if figure not in ids:
-        match = re.fullmatch(r"(\d+(?:[.-]\d+)*)\(?([a-z])\)?", figure)
-        if not match or match[1] not in ids:
-            return None
-        panel = f"({match[2]})"
-    for line in source["figure_analysis"].splitlines():
-        for label in re.split("[;；]", line.partition("直接标注")[2]):
-            if not label or panel and panel not in label.casefold():
-                continue
-            if not any(name and mentions_reported_subject(label, name) for name in names):
-                continue
-            spans = source_value_spans({"origin": "text", "quote": label}, measured_only=True)
-            if len(spans) != 1:
-                continue
-            raw = spans[0]["raw_text"]
-            other = re.fullmatch(r"([+−-]?\d+(?:\.\d+)?)\s*(.+)", raw)
-            if (other and same_reported_unit(other[2], value["unit_raw"])
-                    and Decimal(other[1].replace("−", "-")) == -Decimal(str(value["value"]))):
-                return raw
-    return None
 
 
 def _review_position_notices(record, notices, sources, source_index):
@@ -588,14 +366,6 @@ def _registered_condition(run, ref, sources, left, right):
                    for key in proof["evidence_ids"]):
                 return True
             continue
-        # 未绑定摘录时只接受明确的投料短语，完整对象必须与条件名对应。
-        if literal != raw or len(run["sample_state_ids"]) != 1:
-            continue
-        label = re.fullmatch(r"(.{2,}?)(?:用量|投加量|添加量|体积|质量| dosage| volume| mass)", name, re.I)
-        if not label or not re.match(rf"\s*(?:of\s+)?{re.escape(label[1])}(?=$|[\s,，。；;、]|对|进行)", text[right:]):
-            continue
-        if re.search(r"(?:采用|取|加入|投加|使用|\busing|\bwith|(?:采用|使用)[^，。；,;\n]+对)\s*$", text[:left], re.I):
-            return True
     return False
 
 
@@ -606,13 +376,9 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
     entries = _published_fields(record, sources, source_spans)
     facts, diagnostics = {}, {}
     audit_owners = defaultdict(dict)
-    subjects_by_ref = defaultdict(set)
     sources_by_page = defaultdict(list)
     for ref, source in sources.items():
         sources_by_page[source["page"]].append((ref, source))
-    for item in audit_facts:
-        if subject := item.get("subject"):
-            subjects_by_ref[item["evidence_ids"][0]].add(subject)
 
     def diagnostic(finding):
         """相同位置和原因只记一条技术说明。"""
@@ -622,7 +388,6 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
         )
         diagnostics.setdefault(key, finding)
 
-    fit_conflicts = []
     for kind, message, *details in notices:
         if kind in {"unverified_printed_pages", "printed_page_conflict"}:
             continue
@@ -652,38 +417,15 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             facts.setdefault((kind, candidate_id, message), {
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "配方与实验参数的原值"},
             })
-        elif kind == "ambiguous_result_scope" and refs and details[0].get("comparison"):
-            comparison = details[0]["comparison"]
-            key = (kind, run_id, comparison["field"], comparison["name"],
-                   json.dumps(comparison["proposed"], ensure_ascii=False, sort_keys=True))
-            facts.setdefault(key, {
-                **finding, "kind": "gap", "comparison": comparison,
-                "field": {"target": "evidence", "name": comparison["name"]},
-            })
         elif kind == "unresolved_candidate_review" and refs:
             facts.setdefault((kind, run_id, tuple(refs), message), {
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "候选与原文的对应关系"},
             })
         elif kind in {"unassigned_source_positions", "unclassified_source_values", "unassigned_experimental_sources",
-                      "unresolved_experiment_results", "unread_figure_image", "incomplete_local_review",
-                      "unverified_table_axis", "ambiguous_result_scope"} and refs:
+                      "unresolved_experiment_results", "unread_figure_image", "incomplete_local_review"} and refs:
             facts.setdefault((kind, run_id, tuple(refs)), {
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "原文归属与覆盖"},
             })
-        elif kind == "unverified_method_species" and refs:
-            facts.setdefault(("method_species", run_id), {
-                **finding, "kind": "conflict", "field": {"target": "experiment_runs", "name": "测试气体"},
-            })
-        elif (
-            kind == "ambiguous_fit_parameter" and refs and candidate.get("fit_target")
-            and (name := candidate.get("metric"))
-        ):
-            field = {
-                "target": candidate["fit_target"], "name": name,
-                **({"subject": candidate["subject"]} if candidate.get("subject") else {}),
-                "raw_text": " / ".join(candidate.get("values", [])),
-            }
-            fit_conflicts.append({**finding, "kind": "conflict", "field": field})
         else:
             diagnostic(finding)
 
@@ -692,11 +434,11 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
         source = sources[ref]
         if source["origin"] == "table":
             continue
-        located = _audit_location(item, source, sources, source_spans, subjects_by_ref[ref])
+        located = _audit_location(item, source, source_spans)
         if located is None:
             diagnostic({
                 "kind": "diagnostic", "issue_type": "unverified_audit_reference", "evidence_ids": [ref],
-                "message": "独立查漏提交的原文短句、量名、主体或取值无法一同定位。",
+                "message": "独立查漏提交的原文短句或取值无法唯一定位。",
             })
             continue
         left, right, raw = located
@@ -711,14 +453,6 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             if entry["start_char"] <= start < end <= entry["end_char"]
         ]
         if _published(field, run_id, matching_refs, entries, None if visual else (start, end)):
-            continue
-        if any(
-            (run_id is None or conflict.get("run_id") == run_id) and conflict["field"]["target"] == target
-            and _metric_key(conflict["field"]["name"]) == _metric_key(item["name"])
-            and _metric_key(conflict["field"].get("subject", "")) == _metric_key(item.get("subject", ""))
-            and set(matching_refs).intersection(conflict["evidence_ids"])
-            for conflict in fit_conflicts
-        ):
             continue
         identity = (
             ref if visual else "text", source["page"], start, end, target,
@@ -743,14 +477,6 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             if common:
                 finding["evidence_ids"] = list(dict.fromkeys([*finding["evidence_ids"], *common["evidence_ids"]]))
             facts[(*identity, run_id)] = finding
-
-    for finding in fit_conflicts:
-        field = finding["field"]
-        identity = (
-            "fit", finding.get("run_id"), field["target"], _metric_key(field["name"]),
-            _metric_key(field.get("subject", "")), tuple(sorted(finding["evidence_ids"])),
-        )
-        facts.setdefault(identity, finding)
 
     # 保留覆盖索引中的逐格坐标，校对时只解决一次共同的整表归属问题。
     unmapped = {gap["evidence_id"]: gap for gap in table_gaps if gap.get("unmapped")}
@@ -950,14 +676,14 @@ def _link_missing_fields(record, sources, entries, facts, diagnostic):
                     ids.append(missing["missing_id"])
 
 
-def _audit_location(item, source, sources, source_spans, subjects):
+def _audit_location(item, source, source_spans):
     """定位独立读出的实际字面陈述，拒绝仅有出处编号的猜测。"""
     ref = item["evidence_ids"][0]
     quote = item["quote"]
     text = source["quote"] + (f'\n{source["figure_text"]}' if source.get("figure_text") else "")
     quoted = _literal_occurrences(quote, text)
     name = _metric_key(item["name"])
-    if not quoted or not name or name not in _metric_key(quote):
+    if not quoted or not name:
         return None
     raw = item.get("raw_text", "")
     if value_span_id := item.get("value_span_id"):
@@ -978,33 +704,8 @@ def _audit_location(item, source, sources, source_spans, subjects):
         if len(selected) != 1:
             return None
         left, right = selected[0]
-    if subject := item.get("subject"):
-        if subject_ref := item.get("subject_evidence_id"):
-            context = sources.get(subject_ref)
-            if context is None or context["page"] != source["page"] or (
-                subject_ref != ref and not 0 <= source["start_char"] - context["end_char"] <= 4
-            ):
-                return None
-            subject_text = context["quote"]
-        else:
-            subject_text = text[:end]
-        if not (name := _metric_key(subject)) or name not in _metric_key(subject_text):
-            return None
     if raw:
         start, end = left, right
-        if source["origin"] == "text" and item["target"] in {"observations", *_FIT_TARGETS} and re.search(r"\d", raw):
-            if not value_span_id:
-                value_span_id = next((
-                    key for key, span in _value_spans(ref, source, source_spans).items()
-                    if (span["start"], span["end"]) == (start, end)
-                ), None)
-            subject_ref = item.get("subject_evidence_id")
-            if value_span_id is None or not audit_prose_value(
-                source, metric=item["name"], quote=quote, value_span_id=value_span_id,
-                subject=item.get("subject"), subjects=subjects,
-                subject_source=sources[subject_ref] if subject_ref and subject_ref != ref else None,
-            ):
-                return None
     return start, end, raw
 
 

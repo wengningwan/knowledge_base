@@ -8,9 +8,7 @@ from collections import Counter, defaultdict
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, field_pointer
 from yuxi.knowledge.paper_grounding import (
-    mentions_reported_subject,
     reported_field_quantity_matches,
-    reported_temperature_unit,
     same_reported_unit,
 )
 from yuxi.knowledge.paper_sources import reported_sample_names
@@ -18,15 +16,15 @@ from yuxi.knowledge.structure_tables import TableGrid, table_grid
 from yuxi.knowledge.table_observations import read_reported_quantity, table_columns, table_rows
 
 
-def sample_axis(text: str, grid: TableGrid) -> dict | None:
-    """按明确的样品列头收集全部行标签，不把普通条件列当成配方。"""
+def sample_axis(text: str, grid: TableGrid, column: int | None = None) -> dict | None:
+    """优先采用模型指定列，未指定时只提供可能的样品标签供核对。"""
     columns = table_columns(text, grid)
-    indices = [col["id"] for col in columns if col["header"] and re.fullmatch(
+    indices = [column] if column is not None else [col["id"] for col in columns if col["header"] and re.fullmatch(
         r"(?:样品|样本|试样|试件|配方|批次|材料)(?:编号|名称|代号|号|名)?|"
         r"(?:samples?|specimens?|formulations?|batches|batch|materials?)(?:id|no\.?|name|code|number)?",
         _label(col["header"][-1]), re.I,
     )]
-    if len(indices) != 1:
+    if len(indices) != 1 or not 0 <= indices[0] < len(columns):
         return None
     column = indices[0]
     rows = table_rows(text, grid)
@@ -57,7 +55,7 @@ def matrix_axes(text):
         return None
     if len(y) < 2 or any(len({q["value"] for q in axis}) != len(axis) for axis in (x, y)):
         return None
-    if len({q["unit_raw"] for q in x}) != 1 or same_reported_unit(x[0]["unit_raw"], y[0]["unit_raw"]):
+    if len({q["unit_raw"] for q in x}) != 1:
         return None
     return rows, grid, x, y
 
@@ -79,28 +77,10 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
     if (template not in text or len(set(symbols)) != 2 or not all(names) or names[0] == names[1]
             or any(template.count(ch) != 1 for ch in symbols)):
         return None
-    parts = re.split(rf"(?<![A-Za-z])([{''.join(symbols)}])(?![A-Za-z])", text.replace(template, ""))
-    temperatures = {item["conditions"].get("temperature_factor") for item in route["operations"]}
-    for symbol, name, axis in zip(symbols, names, (x, y), strict=True):
-        unit = axis[0]["unit_raw"]
-        if (name in temperatures or re.search(r"温度|temperature", name, re.I)) and not reported_temperature_unit(unit):
-            return None
-        if re.search(r"时间|时长|time|duration", name, re.I) and unit not in {"s", "min", "h", "d"}:
-            return None
-        descriptions = [s for key, s in zip(parts[1::2], parts[2::2], strict=True) if key == symbol]
-        if len(descriptions) != 1 or not re.search(
-            rf"(?<![A-Za-z]){re.escape(_label(unit))}(?![A-Za-z])", _label(descriptions[0]),
-        ):
-            return None
-        numbers = re.findall(r"(?<![\d.])\d+(?:\.\d+)?", descriptions[0])
-        if any(str(q["value"]) not in numbers for q in axis):
-            return None
 
     material = spec["material_id"]
     original_targets = set(route["target_sample_state_ids"])
     batches = {b["sample_batch_id"]: b for b in shared["sample_batches"]}
-    route_refs = set(route["evidence_ids"])
-    route_refs.update(key for op in route["operations"] for key in op["evidence_ids"])
     states = defaultdict(list)
     for state in shared["sample_states"]:
         if (state["sample_state_id"] in original_targets
@@ -109,7 +89,7 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
         states[state["sample_batch_id"]].append(state)
     known = _sample_index(shared)
     used = reserved | {item[REGISTRIES[k]] for k in shared.keys() & REGISTRIES.keys() for item in shared[k]}
-    cells, labels, confirmed = {}, set(), 0
+    cells, labels = {}, set()
     split_batches = set()
     for row, vertical in zip(rows, y, strict=True):
         i = row["id"]
@@ -131,7 +111,7 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
                        for name, q in zip(names, (horizontal, vertical), strict=True)}
             # 系列中已点名的状态拥有稳定编号。仅当同一路线、完整代号和两轴原值吻合时拆出独立配方。
             named = [s for s in shared["sample_states"] if s["sample_state_id"] in original_targets
-                     and mentions_reported_subject(s["reported_name"], label)]
+                     and _label(s["reported_name"]) == key]
             if len(named) > 1 or len(known[key]) > 1:
                 cells[i, col] = None
                 continue
@@ -158,7 +138,7 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
                     continue
                 separate = len(states[batch_id]) > 1
                 # 已经登记的完整代号可直接与命名公式交叉核对，显式的配方冲突只影响当前格。
-                if not _matrix_factors_agree(state, batch, factors, separate):
+                if not _matrix_factors_agree(batch, factors, separate):
                     cells[i, col] = None
                     continue
                 if separate:
@@ -192,13 +172,6 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
                          "evidence_ids": [ref, definition]}
                 shared["sample_batches"].append(batch)
                 shared["sample_states"].append(state)
-            if confirmed < 2 and any(
-                mentions_reported_subject(value, label)
-                for s in sources.values() if s["origin"] in {"text", "figure"}
-                for value in (s["quote"], s.get("figure_analysis", ""), s.get("figure_text", ""))
-                if value and not value.lstrip().startswith(("![", "<img"))
-            ):
-                confirmed += 1
             state["preparation_route_id"] = spec["route_id"]
             for item in (state, batch):
                 item["evidence_ids"] = list(dict.fromkeys([*item["evidence_ids"], ref, definition]))
@@ -209,9 +182,7 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
             if state["sample_state_id"] not in route["target_sample_state_ids"]:
                 route["target_sample_state_ids"].append(state["sample_state_id"])
             cells[i, col] = state["sample_state_id"]
-    if not any(cells.values()) or not (
-        original_targets.intersection(cells.values()) or confirmed >= 2 and route_refs.intersection({ref, definition})
-    ):
+    if not any(cells.values()):
         return None
     unused = split_batches - {s["sample_batch_id"] for s in shared["sample_states"]}
     shared["sample_batches"] = [b for b in shared["sample_batches"] if b["sample_batch_id"] not in unused]
@@ -223,25 +194,20 @@ def expand_sample_matrix(shared, spec, axes, sources, reserved):
     return cells
 
 
-def _matrix_factors_agree(state, batch, factors, separate):
+def _matrix_factors_agree(batch, factors, separate):
     """优先核实已有单值，系列范围只能在拆分批次时按原格取值。"""
     for name, value in factors.items():
-        prior = state.get("state_factors", {}).get(name)
         common = batch["factor_assignments"].get(name)
-        for param in (prior, common):
-            if not param:
-                continue
-            if not same_reported_unit(param.get("unit"), value["unit"]):
-                return False
-            if param.get("value") == value["value"]:
-                continue
-            if not (separate and param is common and isinstance(param.get("value"), str)
-                    and str(value["value"]) in re.findall(r"(?<![\d.])\d+(?:\.\d+)?", param["value"])):
-                return False
+        if not common:
+            continue
+        if common.get("unit") and value["unit"] and not same_reported_unit(common["unit"], value["unit"]):
+            return False
+        if not separate and isinstance(common.get("value"), (float, int)) and common["value"] != value["value"]:
+            return False
     return True
 
 
-def apply_sample_tables(shared, axes, notices, reserved):
+def apply_sample_tables(shared, axes, sources, notices, reserved):
     """仅按模型确认的单一材料独立配方表补登记，已知身份不重复创建。"""
     mappings = shared["sample_tables"]
     recipes = {}
@@ -251,22 +217,24 @@ def apply_sample_tables(shared, axes, notices, reserved):
     used = reserved | {item[REGISTRIES[name]] for name in shared.keys() & REGISTRIES.keys() for item in shared[name]}
     for mapping in mappings:
         ref = mapping["evidence_ids"][0]
-        axis = axes.get(ref)
+        text = sources[ref]["quote"]
+        grid = table_grid(text, 0, len(text)) if sources[ref]["origin"] == "table" else None
+        axis = sample_axis(text, grid, mapping["sample_column"]) if grid and grid.rows else None
         route = routes.get(mapping.get("route_id"))
         material = mapping["material_id"]
         if (not axis or refs[ref] != 1 or material not in materials or "route_id" in mapping and not route
-                or mapping["sample_column"] != axis["column"]
-                or {item["provenance_scope"] for item in shared["evidence_attributions"]
-                    if item["evidence_id"] == ref} != {"this_work"}):
+                or any(item["provenance_scope"] in {"mixed", "cited_work"} for item in shared["evidence_attributions"]
+                       if item["evidence_id"] == ref)):
             notices.append(("unverified_sample_table", "样品表的来源、材料或列归属无法确认，未自动展开。",
                             {"record": mapping}))
             continue
         known = _sample_index(shared)
-        rows = [] if _horizontal(axis, known) else _recipe_rows(axis, mapping["factor_columns"])
+        rows = _recipe_rows(axis, mapping["factor_columns"])
         if not rows:
             notices.append(("unverified_sample_table", "配方表有重复标签、合并格或无法确认的变量，未自动展开。",
                             {"record": mapping}))
             continue
+        axes[ref] = axis
         recipes[ref] = mapping
         batches = {item["sample_batch_id"]: item for item in shared["sample_batches"]}
         with_state = {item["sample_batch_id"] for item in shared["sample_states"]}
@@ -308,7 +276,7 @@ def apply_sample_tables(shared, axes, notices, reserved):
 
 
 def check_batch_factors(shared, axes, recipes, notices):
-    """在制备投影前剔除与明确样品行相矛盾的配方量值。"""
+    """为原表一致的配方绑定坐标，冲突只提示核对。"""
     for batch in shared["sample_batches"]:
         tables = [ref for ref in batch["evidence_ids"] if ref in axes]
         mapped = [ref for ref in tables if ref in recipes and recipes[ref]["material_id"] == batch["material_id"]]
@@ -354,11 +322,9 @@ def check_batch_factors(shared, axes, recipes, notices):
                     not unit or not quantity["unit_raw"] or same_reported_unit(quantity["unit_raw"], unit)
                 ):
                     continue
-                links.pop(path, None)
-                del batch["factor_assignments"][name]
                 notices.append(("conflicting_sample_factor",
                                 f"样品「{batch['reported_name']}」的 {name} 报为 {value['raw_text']}，"
-                                f"与原表第 {row + 1} 行的 {raw} 不一致，已隔离。",
+                                f"与原表第 {row + 1} 行的 {raw} 不一致，请核对。",
                                 {"collection": "sample_batches", "record": {
                                     "sample_batch_id": batch["sample_batch_id"], "evidence_ids": [ref],
                                 }}))
@@ -378,11 +344,9 @@ def bind_sample_aliases(record, aliases, sources, notices):
         ref, key = item["evidence_ids"][0], item["sample_state_id"]
         source, label, quote = sources[ref], item["alias"].strip(), item["quote"].strip()
         state = states.get(key)
-        name = state["reported_name"] if state else ""
         if (state and label and quote and source["origin"] == "text" and quote in source["quote"]
                 and not batch_names[_label(label)] - {state["sample_batch_id"]}
-                and proposed[_label(label)] | names[_label(label)] == {key}
-                and mentions_reported_subject(quote, label) and mentions_reported_subject(quote, name)):
+                and proposed[_label(label)] | names[_label(label)] == {key}):
             state["source_aliases"] = list(dict.fromkeys([*state.get("source_aliases", ()), label]))
             state["evidence_ids"] = list(dict.fromkeys([*state["evidence_ids"], ref]))
         else:
@@ -432,18 +396,13 @@ def _horizontal(axis, known):
 
 
 def _recipe_rows(axis, indices):
-    """先逐行证实整表布局及标量，再允许展开同一套配方变量。"""
+    """按模型指定的列展开各行，保留非标量原值。"""
     labels = axis["labels"]
     if (len(labels) != len(axis["rows"]) or len({_label(label) for label in labels.values()}) != len(labels)
             or axis["column"] in indices or max(indices) >= len(axis["columns"])):
         return []
-    if len(labels) > 30 and len(indices) + 1 != len(axis["columns"]):
-        return []
-    if any(re.search(r"文献|来源|引用|^(?:ref\.?|references?|sources?|citations?)$", name, re.I)
-           for col in axis["columns"] for name in col["header"]):
-        return []
     columns = [axis["columns"][int(index)] for index in indices]
-    if any(len(col["header"]) != 1 for col in columns):
+    if any(not col["header"] for col in columns):
         return []
     names = [_factor_name(col) for col in columns]
     if not all(names) or len({_label(name) for name in names}) != len(names):
@@ -451,19 +410,19 @@ def _recipe_rows(axis, indices):
     rows = []
     for row in axis["rows"]:
         number = row["id"]
-        if (_summary_label(labels[number]) or re.search(r"\[\s*\d+", labels[number])
-                or any(origin != (number, col) for col, origin in enumerate(axis["grid"].origins[number]))):
+        if any(axis["grid"].origins[number][col] != (number, col) for col in indices):
             return []
         factors = {}
         for name, col in zip(names, columns, strict=True):
             index = col["id"]
             raw = row["cells"][index]
             quantity = read_reported_quantity(raw, col["unit"])
-            if not quantity or quantity["kind"] != "scalar" or "operator" in quantity:
-                return []
-            if not reported_field_quantity_matches(quantity, raw, headings=col["header"], name=name):
-                return []
-            factors[name] = {"value": quantity["value"], "unit": quantity["unit_raw"], "raw_text": raw}
+            if raw in {"", "-", "—", "–", "−"}:
+                continue
+            if quantity and quantity["kind"] == "scalar" and not quantity.keys() & {"operator", "uncertainty"}:
+                factors[name] = {"value": quantity["value"], "unit": quantity["unit_raw"], "raw_text": raw}
+            else:
+                factors[name] = {"value": raw, "unit": col["unit"], "raw_text": raw}
         rows.append((number, labels[number], factors))
     return rows
 

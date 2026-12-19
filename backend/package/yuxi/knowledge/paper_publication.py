@@ -1,11 +1,13 @@
-"""将正式裁决直接写入已装配的草稿，按 V5 落点回读。"""
+"""按模型声明的原文位置写入首轮和复核结果，回读 V5 落点。"""
 
+import json
 from collections import Counter, defaultdict
 from copy import deepcopy
 from decimal import InvalidOperation
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, field_pointer, output_schema
 from yuxi.knowledge.paper_grounding import (
+    quoted_position,
     reviewed_measurement,
     same_observation_reading,
     same_reported_unit,
@@ -16,7 +18,7 @@ from yuxi.knowledge.table_observations import read_reported_quantity, table_colu
 
 
 class ReviewWriter:
-    """只有本次草稿和同版出处可作为写入目标，首轮装配不参与复核。"""
+    """所有阶段共用原格展开、正文定位、引用检查和字段回读。"""
 
     def __init__(self, final, measurements, restatements, sources, notices, submissions):
         """建立正式目录和本轮写入凭据。"""
@@ -25,6 +27,10 @@ class ReviewWriter:
         self.registry = {name: {obj[key]: obj for obj in final.get(name, ())} for name, key in REGISTRIES.items()}
         self.runs = self.registry["experiment_runs"]
         self.tables = {}
+        self.projected = {}
+        self.pending_mappings = defaultdict(dict)
+        self.resolved_cells = set()
+        self.curves = {}
         self.failures = {}
         self.expected = defaultdict(list)
         self.verdicts = {}
@@ -36,14 +42,8 @@ class ReviewWriter:
         self.original_offsets = {}
         self.original_cells = defaultdict(list)
         self.table_owners = {}
-        for obs in final["observations"]:
-            oid = obs["observation_id"]
-            for index, (member, proofs) in enumerate(grounded_observation_members(obs, measurements[oid])):
-                self.original_offsets[id(member)] = index
-                if oid.startswith("obs:table:"):
-                    self.table_owners[id(member)] = obs, proofs
-                    for ref, cell in proofs[0][2].items():
-                        self.original_cells[obs["run_id"], ref, cell].append(member)
+        self.inventory = []
+        self.initial = True
         self.changed = {}
         self.updates = {}
         self.written_cells = defaultdict(list)
@@ -56,13 +56,61 @@ class ReviewWriter:
                 self.sample_names[compact_source(label)].add(uid)
         self.complete_scopes = {}
         self.reported_samples = defaultdict(dict)
-        self.rebound = set()
         self.used_ids = {uid for objects in self.registry.values() for uid in objects}
         self.used_ids.update((final["record_id"], final["document"]["document_id"]))
         for route in final["synthesis_routes"]:
             for op in route["operations"]:
                 self.used_ids.update((op["operation_id"], op.get("output_intermediate_id")))
                 self.used_ids.update(use["reagent_use_id"] for use in op.get("reagent_uses", ()))
+
+    def extract(self, observations, mappings, run_details, covered, gaps):
+        """首次写入保留模型提交身份和原表位置，待复核项不丢原始输入。"""
+        for detail in run_details:
+            self._update(self.keys[id(detail)], "experiment_runs", deepcopy(detail))
+        self.base_mappings = tuple(mappings)
+        for i, mapping in enumerate(self.base_mappings):
+            key = self.keys.get(id(mapping), f"matrix/{i}")
+            self._table(key, mapping, [], covered, gaps)
+        for obs in observations:
+            start = len(self.final["observations"])
+            for index, member in enumerate(obs.get("results", [obs])):
+                self._observation(obs, index, {}, {}, None, member.get("source_cell"))
+            written = self.final["observations"][start:]
+            if len(written) > 1:
+                for claim in self.final["mechanism_claims"]:
+                    ids = claim["supported_by_observation_ids"]
+                    if obs["observation_id"] in ids:
+                        ids.extend(item["observation_id"] for item in written[1:])
+        self._settle_cells(gaps)
+        self.changed.clear()
+        self.written_cells.clear()
+        self.condition_cells.clear()
+        self.finish()
+
+    def start_review(self, notices, submissions):
+        """冻结送审时的原格和成员编号，所有增量都以同一版为基准。"""
+        self.projected.clear()
+        self.updates.clear()
+        self.complete_scopes.clear()
+        self.reported_samples.clear()
+        self.initial = False
+        self.initial_entries = defaultdict(list)
+        self.revised_fields = defaultdict(dict)
+        for records in self.expected.values():
+            for obj, _, entry in records:
+                self.initial_entries[id(obj)].append(entry)
+        self.notices = notices
+        self.keys.update({id(obj): f"{batch}/{name}/{i}" for (batch, name, i), obj in submissions.links.items()})
+        for name, key in REGISTRIES.items():
+            self.registry[name] = {item[key]: item for item in self.final[name]}
+        for obs in self.final["observations"]:
+            oid = obs["observation_id"]
+            for index, (member, proofs) in enumerate(grounded_observation_members(obs, self.measurements[oid])):
+                self.original_offsets[id(member)] = index
+                if oid.startswith("obs:table:"):
+                    self.table_owners[id(member)] = obs, proofs
+                    for ref, cell in proofs[0][2].items():
+                        self.original_cells[obs["run_id"], ref, cell].append(member)
 
     def publish(self, answer, corrections, columns, originals, mappings, covered, gaps, target_refs):
         """同批的局部映射与整列修正按行互补，合并等待全部原格落定。"""
@@ -76,9 +124,10 @@ class ReviewWriter:
             (r["run_id"], r["evidence_ids"][0], r["column"]): r["sample_state_id"] for r in columns
         }
         corrected = defaultdict(list)
-        initial = list(mappings) if columns else ()
+        initial = self.base_mappings if columns else ()
         for mapping in answer.get("table_mappings", ()):
             key = self.keys[id(mapping)]
+            self._inherit_mapping(mapping)
             for col in mapping["result_columns"]:
                 coordinate = mapping["run_id"], mapping["evidence_ids"][0], col
                 if coordinate in corrections_by_column:
@@ -141,12 +190,34 @@ class ReviewWriter:
                 self._observation(obs, index, {}, {}, None, member.get("source_cell"))
         if self.changed:
             self._replace_cells()
+            self._settle_cells(gaps)
             self.changed.clear()
 
-    def finish(self):
+    def finish(self, candidates=None, decisions=(), originals=None):
         """按送审时的成员编号落实合并，再更新双向引用。"""
         for args in self.merges:
             self._observation(*args)
+        for decision in decisions:
+            cid = decision.get("candidate_id")
+            item = candidates.get(cid) if candidates else None
+            if not item or not decision["eligible"]:
+                continue
+            if decision["action"] == "reject" or self.complete(cid):
+                original = originals[item["observation_id"]]
+                key = original.get("results", [original])[item["member"]]["_submission_key"]
+                self.failures.pop(key, None)
+            if item.get("current_id") and (decision["action"] == "reject" or any(
+                "observation_id" in obj for obj, _, _ in self.expected.get(cid, ())
+            )):
+                self._retire(item["current_id"], cid)
+        if not self.initial:
+            for obs in self.final["observations"]:
+                for binding, key, ref, row in self.curves.get(obs["observation_id"], ()):
+                    if obs.get("series_set_id") != binding["series_set_id"]:
+                        continue
+                    rows, headers = self._grid(ref)
+                    result = obs.get("results", [obs])[0]
+                    self._point(key, binding, obs, rows[row], headers, row, result["value"], ref)
         members = defaultdict(list)
         required = defaultdict(set)
         for obs in self.final["observations"]:
@@ -154,10 +225,7 @@ class ReviewWriter:
                 members[series].append(obs["observation_id"])
             required[obs["run_id"]].update(obs.get("sample_state_ids", [obs.get("sample_state_id")]))
         for series in self.final["series_sets"]:
-            series["observation_ids"] = list(dict.fromkeys([
-                *(oid for oid in series["observation_ids"] if oid in self.registry["observations"] and oid not in self.rebound),
-                *members[series["series_set_id"]],
-            ]))
+            series["observation_ids"] = members[series["series_set_id"]]
             required[series["run_id"]].update(m["sample_state_id"] for m in series["series_members"])
         for run_id, (key, requested, refs) in self.complete_scopes.items():
             combined = list(dict.fromkeys([*requested, *self.reported_samples[run_id]]))
@@ -167,6 +235,21 @@ class ReviewWriter:
             else:
                 self.runs[run_id]["sample_state_ids"] = combined
 
+    def _settle_cells(self, gaps):
+        """同一实验原格的分量全部补齐，才结清首轮映射失败。"""
+        resolved = set()
+        for key, pending in list(self.pending_mappings.items()):
+            for pos, count in list(pending.items()):
+                choices = self.written_cells.get(pos, ())
+                if pos in self.condition_cells or sum("value" in m for _, m in choices) >= count:
+                    resolved.add(pos)
+                    del pending[pos]
+            if not pending:
+                del self.pending_mappings[key]
+                self.failures.pop(key, None)
+        self.resolved_cells.update(resolved)
+        gaps[:] = [g for g in gaps if (g["run_id"], g["evidence_id"], (g["row"], g["column"])) not in resolved]
+
     def reconcile_cells(self, comparisons):
         """只用同一实验、同一原格的正式分量结清首轮清单或明确的角色变更。"""
         for item in comparisons:
@@ -174,6 +257,10 @@ class ReviewWriter:
                 continue
             pos = item["run_id"], item["evidence_id"], (item["row"], item["column"])
             choices = self.written_cells.get(pos, ())
+            if choices and item.get("unsplit") and pos in self.resolved_cells:
+                item.update(status="accepted", found=True, destination_role="components")
+                item.pop("reason", None)
+                continue
             if not choices and pos in self.condition_cells:
                 item.update(status="accepted", found=True, destination_role="condition")
                 item.pop("reason", None)
@@ -207,6 +294,8 @@ class ReviewWriter:
         missing = 0
         for key, records in self.expected.items():
             for obj, wanted, entry in records:
+                if entry["status"] == "superseded":
+                    continue
                 if "destination" in entry:
                     if entry["status"] == "partial":
                         self.failures[key] = "列的部分原格未落实"
@@ -224,6 +313,14 @@ class ReviewWriter:
                     if entry.get("numeric") and "value" not in obj:
                         fields.append("/value")
                     fields = list(dict.fromkeys(fields))
+                if fields and path and entry in self.initial_entries.get(id(obj), ()):
+                    replaced = {
+                        field: by for field in fields for prefix, by in self.revised_fields[id(obj)].items()
+                        if field == prefix or field.startswith(prefix + "/")
+                    }
+                    if replaced:
+                        entry["replaced_fields"] = replaced
+                        fields = [field for field in fields if field not in replaced]
                 if fields:
                     missing += len(fields)
                     entry.update(status="partial", missing=fields)
@@ -256,6 +353,29 @@ class ReviewWriter:
                     row["review_outcome"] = "unverified"
                 row["status"] = "partial" if self.expected.get(key) else "manual"
                 row["reason"] = self.failures[key]
+
+    def _retire(self, oid, cid):
+        """只撤换 AI 明确排除或已成功改判的首轮独立成员，同步依赖和回读记录。"""
+        obj = self.registry["observations"].get(oid)
+        if obj is None:
+            return
+        target = next((row["observation_id"] for row, _, _ in self.expected.get(cid, ())
+                       if "observation_id" in row and row is not obj), None)
+        for claim in self.final["mechanism_claims"]:
+            ids = claim["supported_by_observation_ids"]
+            if oid in ids:
+                claim["supported_by_observation_ids"] = list(dict.fromkeys(
+                    target if key == oid else key for key in ids if key != oid or target
+                ))
+        for row in self.final["missing_information"]:
+            if row["record_id"] == oid:
+                row["record_id"] = target or obj["run_id"]
+        self.final["observations"].remove(obj)
+        del self.registry["observations"][oid]
+        del self.measurements[oid]
+        for part in [obj, *obj.get("results", ())]:
+            for entry in self.initial_entries.pop(id(part), ()):
+                entry.update(status="superseded", replaced_by=cid)
 
     def _expect_observation(self, key, obs, member, shared, specific, **location):
         """从写入前的候选和裁决覆盖预期，清空、整组替换和位置读数单独回查。"""
@@ -322,6 +442,8 @@ class ReviewWriter:
         wanted = {k: deepcopy(v) for k, v in fields.items() if not k.startswith("_") and k not in {
             "results", "field_sources", "source_text", "source_cell", "fit_result", "observation_id", "observation_type",
         }}
+        if not wanted.get("field_evidence"):
+            wanted.pop("field_evidence", None)
         entry = {"key": key, "fields": list(wanted), "status": "written", **location}
         if "observation_id" in obj:
             entry["observation_id"] = obj["observation_id"]
@@ -332,6 +454,8 @@ class ReviewWriter:
         """保留未写入的实际原因和原位。"""
         self.failures[key] = reason
         self.log.append({"key": key, "status": "manual", "reason": reason, "evidence_ids": refs, **location})
+        if self.initial:
+            return
         if not isinstance(key, str) or "/" in key:
             self.notices.append(("unresolved_candidate_review", f"复核项 {key} 未落实。{reason}",
                                  {"record": {"evidence_ids": refs}}))
@@ -371,6 +495,8 @@ class ReviewWriter:
                     self._fail(key, "同一字段收到不同复核值", refs, field=path)
                     continue
                 fields = obj.setdefault(name, {})
+                if not self.initial:
+                    self.revised_fields[id(obj)][path] = key
                 if fields.get(label) != value:
                     obj.get("field_evidence", {}).pop(path, None)
                 if name == "factor_assignments" and label in fields:
@@ -387,8 +513,13 @@ class ReviewWriter:
                 if obj.get("equation_reported") != previous:
                     obj.get("field_evidence", {}).pop("/equation_reported", None)
                 obj["equation_reported"] = previous
+                if not self.initial:
+                    self.revised_fields[id(obj)]["/equation_reported"] = key
         if detail.get("field_sources"):
-            obj.setdefault("field_sources", []).extend(detail["field_sources"])
+            if self.initial:
+                obj.setdefault("field_sources", []).extend(detail["field_sources"])
+            else:
+                self._bind_sources(key, obj, obj, detail["field_sources"])
         obj["evidence_ids"] = list(dict.fromkeys([*obj["evidence_ids"], *refs]))
 
     def _observation(self, original, index, review, candidate, span, cell):
@@ -457,7 +588,7 @@ class ReviewWriter:
                 anchor["value_span_id"] = span["value_span_id"]
             else:
                 anchor.pop("value_span_id", None)
-        metric = review.get("metric") or anchor.get("metric") or member["metric_id"]
+        metric = review.get("metric") or member["metric_id"]
         subject = review.get("subject", anchor.get("subject"))
         member["metric_id"] = f"{subject} · {metric}" if subject and subject not in metric else metric
         quote = review.get("quote") or (anchor.get("quote") if anchor.get("evidence_id") == ref else None)
@@ -477,9 +608,14 @@ class ReviewWriter:
                       _direct_label=review.get("direct_label", anchor.get("direct_label")) is True)
         if subject:
             anchor["subject"] = subject
+        matched_refs = [ref]
+        if quote and not cell and len(refs) > 1:
+            match = quoted_position([ref, *(item for item in refs if item != ref)], self.sources, quote)
+            if match and len(match[1]) > 1:
+                anchor["_excerpt"], matched_refs = match
         evidence = self.registry["evidence"].get(ref)
         if not evidence or anchor.get("this_work") is False:
-            self._fail(key, "本文证据编号不存在或属于引用研究", refs)
+            self._fail(key, "本文证据编号不存在或模型标明属于引用研究", refs)
             return
         if evidence["provenance_scope"] in {"mixed", "cited_work"} and not (
             review.get("this_work") is True or not review and (anchor.get("this_work") or cell)
@@ -525,7 +661,7 @@ class ReviewWriter:
             for label, data in list(owner.get(name, {}).items()):
                 if _quantity_conflict(data):
                     self._fail(key, "字段原值与数值或单位矛盾", refs, field=field_pointer(name, label))
-                    owner[name] = {k: v for k, v in owner[name].items() if k != label}
+                    return
         member["source_text" if not cell and "value" in member else "_review"] = anchor
         member["evidence_ids"] = list(dict.fromkeys([ref, *refs, *member["evidence_ids"]]))
         obs["evidence_ids"] = list(dict.fromkeys([*obs["evidence_ids"], *member["evidence_ids"]]))
@@ -534,9 +670,9 @@ class ReviewWriter:
             label = member["metric_id"]
             if value["unit_raw"]:
                 label += f" ({value['unit_raw']})"
-            proofs.append((label, value["raw_text"], cells, [ref]))
+            proofs.append((label, value["raw_text"], cells, matched_refs))
         if "result" in member:
-            proofs.append((member["metric_id"], member["result"], cells, member["evidence_ids"]))
+            proofs.append((member["metric_id"], member["result"], cells, matched_refs if quote else member["evidence_ids"]))
         if not self._write(key, obs, member, proofs, review):
             return
         if evidence["provenance_scope"] == "cited_work":
@@ -559,10 +695,11 @@ class ReviewWriter:
             return False
         if sid := obs.get("series_set_id"):
             if not self._series_matches(sid, obs["run_id"], samples):
-                self._fail(key, "曲线编号与实验或成员编号矛盾", refs, **location)
                 if not review or "series_set_id" in review:
+                    self._fail(key, "曲线编号与实验或成员编号矛盾", refs, **location)
                     return False
                 obs.pop("series_set_id")
+                self._fail(key, "改判后原曲线不再匹配，已保留观测，曲线关联待核", refs, **location)
         merge = review and review.get("merge_into")
         if merge:
             offset = review.get("merge_member")
@@ -633,10 +770,13 @@ class ReviewWriter:
 
     def _append(self, obs, proofs):
         """登记独立观测及与其成员同序的证据。"""
-        self.sequence += 1
-        while f"obs:review:{self.sequence}" in self.used_ids:
+        oid = obs.get("observation_id") if self.initial else None
+        if not oid or oid in self.used_ids:
+            prefix = "table" if self.initial and "observation_id" not in obs else "review"
             self.sequence += 1
-        oid = f"obs:review:{self.sequence}"
+            while f"obs:{prefix}:{self.sequence}" in self.used_ids:
+                self.sequence += 1
+            oid = f"obs:{prefix}:{self.sequence}"
         self.used_ids.add(oid)
         obs["observation_id"] = oid
         self.final["observations"].append(obs)
@@ -698,7 +838,6 @@ class ReviewWriter:
                     extra = specific.get(name, {})
                     specific[name] = {**base, **extra} if name == "result_details" else [*base, *extra]
         updates = []
-        separate = False
         for obj, fields in ((target, shared), (other, specific)):
             definition = "observations_" + target["observation_type"] if obj is target else "paper_observation_member"
             allowed = output_schema()["$defs"][definition]["properties"]
@@ -721,35 +860,16 @@ class ReviewWriter:
                     or _different_amount(current, data)
                 ):
                     return False
-                if obj is target and len(pairs) > 1 and name != "evidence_ids" and data != current:
-                    separate = True
                 updates.append((obj is target, name, data))
-        if len(pairs) > 1 and target.get("result_details", {}).keys() & review.get("result_details", {}).keys():
-            separate = True
-        if separate:
-            # 只拆出被裁决的成员。后续合并仍使用模型看到的原组和原下标。
-            pairs.pop(int(offset))
-            target["results"] = [m for m, _ in pairs]
-            self.measurements[oid] = [proof for _, group in pairs for proof in group]
-            for index, (m, _) in enumerate(pairs):
-                self.relocated[oid, self.original_offsets[id(m)]] = oid, index
-            target = deepcopy({k: v for k, v in target.items() if k != "results"})
-            target["results"] = [other]
-            new_id = self._append(target, checks)
-            self.relocated[oid, self.original_offsets[id(other)]] = new_id, 0
-            for claim in self.final["mechanism_claims"]:
-                if oid in claim["supported_by_observation_ids"]:
-                    claim["supported_by_observation_ids"].append(new_id)
-            oid, pairs = new_id, [(other, checks)]
         self._expect_observation(review["candidate_id"], target, other, shared, specific, merged=True)
         for is_group, name, data in updates:
             obj = target if is_group else other
+            if name in review or name == "metric_id" and ("metric" in review or "subject" in review):
+                self.revised_fields[id(obj)][field_pointer(name)] = review["candidate_id"]
             if data is None and (name == "series_set_id" or name == "entity_id" and obj is not target):
                 obj.pop(name, None)
             else:
                 obj[name] = data
-        if "series_set_id" in shared:
-            self.rebound.add(oid)
         if target is not other:
             for label in review.get("result_details", {}):
                 target.get("result_details", {}).pop(label, None)
@@ -822,12 +942,38 @@ class ReviewWriter:
             self.tables[ref] = {row["id"]: row["cells"] for row in table_rows(text)}, table_columns(text)
         return self.tables[ref]
 
+    def _inherit_mapping(self, patch):
+        """同一实验、原表和行列范围只有一份底稿时补齐省略项，显式空数组可清除。"""
+        ref = patch["evidence_ids"][0]
+        columns = set(patch["result_columns"])
+        rows = set(patch.get("result_rows", ()))
+        bases = [m for m in self.base_mappings
+                 if m["run_id"] == patch["run_id"] and m["evidence_ids"][0] == ref
+                 and columns and columns <= set(m["result_columns"])
+                 and (not rows or "result_rows" not in m or rows <= set(m["result_rows"]))]
+        if not bases or any(m != bases[0] for m in bases[1:]):
+            return
+        base = bases[0]
+        for field, value in base.items():
+            if not field.startswith("_") and field not in {"result_columns", "condition_columns"}:
+                patch.setdefault(field, deepcopy(value))
+        for field, index in (("row_states", "row"), ("column_states", "column"),
+                             ("curve_bindings", "y_column"), ("common_conditions", "name")):
+            if not patch.get(field):
+                continue
+            merged = {item[index]: item for item in base.get(field, ())}
+            merged.update({item[index]: item for item in patch[field]})
+            patch[field] = list(merged.values())
+
     def _table(self, key, mapping, mappings, covered, gaps):
         """按模型指定行列读取原格，只替换本次成功写入的坐标。"""
         ref, run_id = mapping["evidence_ids"][0], mapping["run_id"]
         rows, headers = self._grid(ref)
         run = self.runs.get(run_id)
         selected = mapping.get("result_rows", list(rows))
+        instruction = json.dumps({field: value for field, value in mapping.items()
+                                  if field not in {"result_rows", "result_columns"} and not field.startswith("_")},
+                                 sort_keys=True)
         scope = self.registry["evidence"].get(ref, {}).get("provenance_scope")
         if (not run or not selected or not headers
                 or scope in {"mixed", "cited_work"} and "result_rows" not in mapping):
@@ -848,7 +994,7 @@ class ReviewWriter:
         requested = set()
         for row in selected:
             data = rows.get(row)
-            indices = [*mapping["result_columns"], *condition_columns]
+            indices = list(condition_columns)
             indices.extend(c for c in (sample_column, mapping.get("metric_column")) if c is not None)
             if not data or any(not 0 <= col < min(len(headers), len(data)) for col in indices):
                 self._fail(key, "原表行列越界", [ref], row=row)
@@ -891,6 +1037,9 @@ class ReviewWriter:
                 run.setdefault("field_evidence", {}).update(links)
                 written = bool(links)
             for col in dict.fromkeys(mapping["result_columns"]):
+                if not 0 <= col < min(len(headers), len(data)):
+                    self._fail(key, "原表结果列越界", [ref], row=row, column=col)
+                    continue
                 raw = data[col].strip()
                 if not raw or raw in {"—", "-", "/"}:
                     self.log.append({"key": key, "row": row, "column": col, "status": "empty"})
@@ -898,14 +1047,26 @@ class ReviewWriter:
                 requested.add((row, col))
                 if col in ambiguous:
                     continue
+                projection = instruction, row, col
+                if projection in self.projected:
+                    self.expected[key].extend(self.projected[projection])
+                    changed.add((row, col))
+                    written = True
+                    continue
+                start = len(self.expected[key])
+                matrix = self.sources[ref].get("sample_matrix", {})
                 state = bindings.get(col, states.get(row))
+                if (matrix.get("run_id") == run_id and (row, col) in matrix["cells"]
+                        and col not in bindings and row not in states and mapping.get("sample_scope") != "experiment"):
+                    state = matrix["cells"][row, col]
+                    if not state:
+                        self._fail(key, "矩阵原格缺少样品编号", [ref], row=row, column=col)
+                        continue
                 if state is None and col not in bindings and mapping.get("sample_scope") != "experiment":
                     label = row_labels.get(row) or (data[sample_column] if sample_column is not None else "")
                     ids = self.sample_names.get(compact_source(label), set()) if label else set()
                     if len(ids) == 1:
                         state = next(iter(ids))
-                    elif not label and len(run["sample_state_ids"]) == 1:
-                        state = run["sample_state_ids"][0]
                     elif (label or mapping.get("sample_scope") == "state") and not any(
                         a["role"] == "sample" and col in a["columns"] for a in mapping.get("value_axes", ())
                     ):
@@ -915,6 +1076,15 @@ class ReviewWriter:
                 metric = data[metric_col] if metric_col is not None and 0 <= metric_col < len(data) else ""
                 metric = metric.strip() or " · ".join(headers[col]["header"]) or f"列 {col}"
                 parts = self._parts(mapping, col, raw, headers[col]["unit"], state)
+                if self.initial:
+                    for value, sample, entity, extra in parts or [({"raw_text": raw}, state, None, {})]:
+                        self.inventory.append({
+                            "run_id": run_id, "evidence_id": ref, "row": row, "column": col,
+                            "metric": metric, "raw_text": value["raw_text"], "conditions": extra | conditions,
+                            **({"unsplit": True} if not parts else {}),
+                            **({"sample_state_id": sample} if sample else {}),
+                            **({"entity_id": entity} if entity else {}),
+                        })
                 if not parts:
                     self._fail(key, "原格量值、单位或分量编号无法对应", [ref], row=row, column=col)
                     continue
@@ -953,7 +1123,15 @@ class ReviewWriter:
                         written = True
                         for binding in mapping.get("curve_bindings", ()):
                             if binding["y_column"] == col:
-                                self._point(key, binding, obs, data, headers, row, value, ref)
+                                sid = binding["series_set_id"]
+                                if (obs.get("series_set_id", sid) != sid
+                                        or not self._series_matches(sid, run_id, {obs["sample_state_id"]} - {None})):
+                                    self._fail(key, "曲线编号与实验或样品不一致", [ref], row=row, column=col)
+                                    continue
+                                self.curves.setdefault(obs["observation_id"], []).append((binding, key, ref, row))
+                                obs["series_set_id"] = sid
+                if (row, col) in changed and key not in self.failures:
+                    self.projected[projection] = self.expected[key][start:]
             if written:
                 for col in condition_columns:
                     if any(e.get("table_cells", {}).get(ref) == [row, col] for e in links.values()):
@@ -961,15 +1139,22 @@ class ReviewWriter:
                         pos = run_id, ref, (row, col)
                         self.condition_cells.add(pos)
                         self.changed[pos] = key
+        if self.initial:
+            for row, col in sorted(requested - changed):
+                count = next((len(a["labels"]) for a in mapping.get("value_axes", ())
+                              if a["layout"] == "cell" and col in a["columns"]), 1)
+                self.pending_mappings[key][run_id, ref, (row, col)] = count
+                gaps.append({"run_id": run_id, "evidence_id": ref, "row": row, "column": col,
+                             "role": "result", "metric": " · ".join(headers[col]["header"]) or f"列 {col}",
+                             "raw_text": rows[row][col], "reason": self.failures.get(key, "原格缺少可写入的分量")})
         if not changed:
             self._fail(key, "未定位到可写入原格", [ref])
             return
         if scope == "cited_work":
             self.registry["evidence"][ref]["provenance_scope"] = "mixed"
         covered.add((run_id, ref))
-        gaps[:] = [g for g in gaps if g.get("evidence_id") != ref or g.get("run_id") not in (None, run_id)
-                   or (g.get("row"), g.get("column")) not in changed]
-        mapping["_requested_cells"] = sorted(requested)
+        if not self.initial:
+            mapping["_requested_cells"] = sorted(requested)
         mappings.append(mapping)
 
     def _parts(self, mapping, col, raw, unit, state):
@@ -1036,9 +1221,7 @@ class ReviewWriter:
         member["data_points"] = points
         series["source"]["data_availability"] = "reported_points"
         series["evidence_ids"] = list(dict.fromkeys([*series["evidence_ids"], ref, *binding.get("evidence_ids", ())]))
-        if "series_set_id" not in obs:
-            obs["series_set_id"] = series["series_set_id"]
-            self._expect(key, obs, {"series_set_id": series["series_set_id"]}, row=row, column=binding["y_column"])
+        self._expect(key, obs, {"series_set_id": series["series_set_id"]}, row=row, column=binding["y_column"])
         self._expect(key, member, {"data_points": [point]}, row=row, column=binding["y_column"])
 
     def _replace_cells(self):
@@ -1064,12 +1247,23 @@ class ReviewWriter:
                 choices = self.written_cells.get(pos, ())
                 value = member.get("value")
                 options = [(obj, m) for obj, m in choices if same_observation_reading(value, m.get("value"))]
-                if len(options) == 1 and sum(
-                    same_observation_reading(value, old.get("value")) for old in self.original_cells[pos]
+                old_parts = self.original_cells[pos]
+                ordered = len(choices) == len(old_parts) and all(
+                    same_observation_reading(old.get("value"), new.get("value"))
+                    for old, (_, new) in zip(old_parts, choices, strict=True)
+                )
+                if ordered:
+                    options = [choices[next(i for i, old in enumerate(old_parts) if old is member)]]
+                if ordered or len(options) == 1 and sum(
+                    same_observation_reading(value, old.get("value")) for old in old_parts
                 ) == 1:
                     obj, target = options[0]
                     self.relocated[oid, offset] = obj["observation_id"], 0
                     replacements.append(obj["observation_id"])
+                    if oid in self.curves and obj.get("series_set_id") == obs.get("series_set_id"):
+                        self.curves.setdefault(obj["observation_id"], [
+                            (binding, key, ref, row) for binding, _, ref, row in self.curves[oid]
+                        ])
                     allowed = "paper_observation_member" if "results" in obj else "observations_" + obj["observation_type"]
                     fields = output_schema()["$defs"][allowed]["properties"]
                     for name in (member.keys() & fields.keys()) - {"result", "field_evidence", "entity_id"}:
@@ -1102,6 +1296,9 @@ class ReviewWriter:
                     continue
                 else:
                     self.relocated[oid, offset] = None, None
+                for obj in (obs, member):
+                    for entry in self.initial_entries.pop(id(obj), ()):
+                        entry.update(status="superseded", replaced_by=key)
                 self.log.append({"status": "superseded", "observation_id": oid, "evidence_id": ref,
                                  "cell": position, "metric": member["metric_id"], "key": key})
             if len(remaining) != len(pairs):

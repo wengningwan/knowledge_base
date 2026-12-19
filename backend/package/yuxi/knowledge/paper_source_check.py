@@ -3,20 +3,14 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections import Counter, defaultdict
 
 from yuxi.knowledge.adsorption_contract import evidence_references, field_pointer
-from yuxi.knowledge.paper_grounding import (
-    is_loss_temperature,
-    mentions_reported_subject,
-    same_reported_unit,
-    source_value_spans,
-)
+from yuxi.knowledge.paper_grounding import same_reported_unit, source_value_spans
 from yuxi.knowledge.paper_sample_tables import sample_axis
-from yuxi.knowledge.paper_sources import compact_source, reported_figure_ids
+from yuxi.knowledge.paper_sources import compact_source
 from yuxi.knowledge.structure_tables import table_grid
-from yuxi.knowledge.table_observations import read_reported_quantity, table_columns, table_rows
+from yuxi.knowledge.table_observations import read_reported_quantity, table_rows
 
 
 def scan_paper_sources(refs, sources):
@@ -44,10 +38,9 @@ def scan_paper_sources(refs, sources):
                 measured += sum(bool(s["unit"]) for s in spans)
             else:
                 page["fragment"] = True
-            values = _candidate_values(spans, text)
-            if values:
-                quantities[ref] = values
-                page["candidates"] = [s["value_span_id"] for s in values]
+            if spans:
+                quantities[ref] = spans
+                page["candidates"] = list(page["spans"])
         elif origin == "table":
             grid = table_grid(text, 0, len(text))
             if grid is None:
@@ -82,6 +75,7 @@ def unchecked_table_cells(index, refs, sources, mappings, checked, gaps):
     for mapping in mappings:
         ref = mapping["evidence_ids"][0]
         labels = {mapping.get("sample_column"), mapping.get("metric_column")}
+        labels.update(mapping.get("ignored_columns", ()))
         labels.update(set(mapping["condition_columns"]) - set(mapping["result_columns"]))
         for row, col, *_ in index.get(ref, {}).get("cells", ()):
             if col in labels and ("result_rows" not in mapping or row in mapping["result_rows"]):
@@ -145,7 +139,9 @@ def reconcile_source_positions(index, groups, facts, comparisons, report, table_
         for row, column, *_ in index.get(ref, {}).get("cells", ()):
             if "result_rows" in mapping and row not in mapping["result_rows"]:
                 continue
-            if column == mapping.get("sample_column"):
+            if column in mapping.get("ignored_columns", ()):
+                roles.setdefault((ref, row, column), "excluded")
+            elif column == mapping.get("sample_column"):
                 roles.setdefault((ref, row, column), "sample_label")
             elif column == mapping.get("metric_column"):
                 roles.setdefault((ref, row, column), "metric_label")
@@ -159,7 +155,7 @@ def reconcile_source_positions(index, groups, facts, comparisons, report, table_
         for row, col, _ in page.get("pending_cells", ()):
             pending.add((ref, row, col))
     for item in comparisons:
-        if item["status"] == "accepted":
+        if item["status"] in {"accepted", "excluded"}:
             continue
         ref = item["evidence_id"]
         if "row" in item:
@@ -170,9 +166,8 @@ def reconcile_source_positions(index, groups, facts, comparisons, report, table_
     for ref, page in index.items():
         if page.get("fragment"):
             continue
-        candidates = set(page.get("candidates", ()))
-        positions = [(key, ("", page["start"] + left, page["start"] + right),
-                      "unassigned" if key in candidates else "other_number")
+        default = "unassigned" if page.get("results") else "other_number"
+        positions = [(key, ("", page["start"] + left, page["start"] + right), default)
                      for key, (left, right) in page.get("spans", {}).items()]
         for row, col, left, right in page.get("cells", ()):
             raw = sources[ref]["quote"][left:right].strip()
@@ -249,61 +244,14 @@ def _condition_position(start, name, value):
     return offset, offset + len(number)
 
 
-def _candidate_values(spans, text):
-    """同一并列列表共享结果谓词或末项单位，保留每个值的独立位置。"""
-    values, group = [], []
-    for span in spans:
-        if group and not re.fullmatch(
-            r"[ \t]*(?:[,，、][ \t]*)?(?:和|与|及|and|&|[,，、])[ \t]*",
-            text[group[-1]["end"]:span["start"]], re.I,
-        ):
-            if any(item["unit"] or _result_number(item, text) for item in group):
-                values.extend(group)
-            group = []
-        group.append(span)
-    if any(item["unit"] or _result_number(item, text) for item in group):
-        values.extend(group)
-    return values
-
-
-def _result_number(span, text):
-    """独立登记带结果谓词、比较限定或等号的无量纲原值，跳过图号和引用号。"""
-    prefix = text[max(0, span["start"] - 64):span["start"]]
-    if re.search(r"(?:图|表|\b(?:fig(?:ure)?|table)\.?|\[)\s*$", prefix, re.I):
-        return False
-    return bool(re.search(
-        r"(?:[=＝]|为|达到|达到了|降至|升至|分别|系数|选择性|倍数|比值|\b(?:was|were|reached|of|is|are))"
-        r"\s*[:：]?\s*$", prefix, re.I,
-    ) or re.match(r"[<>≤≥≈]|小于|大于|低于|高于", span["raw_text"]))
-
-
-def unplanned_sources(plan, refs, sources, quantities):
-    """检查未分配的出处，也复查只分给做法或材料的疑似结果段。"""
+def unplanned_sources(plan, refs, sources):
+    """按模型的分配和排除清单查漏，不用章节名或结果谓词判定段落用途。"""
     assigned = evidence_references(plan)
-    results = evidence_references([run["results"] for group in plan["experiment_inventory"] for run in group["runs"]])
-    reported = re.compile(
-        r"结果|讨论|达到|提高至|下降至|降低至|增加至|率为|分别为|"
-        r"\b(?:results?|discussion|reached|achieved|increased to|decreased to|respectively)\b", re.I,
-    )
-    experimental = re.compile(
-        r"实验|试验|制备|合成|表征|结果|讨论|方法|材料|测定|测试|性能|分析|计算|模拟|"
-        r"\b(?:experimental|experiments?|synthesis|preparation|characterization|results?|discussion|"
-        r"methods?|materials?|measurements?|analysis|testing|simulations?)\b", re.I,
-    )
     for ref in refs:
-        source = sources[ref]
         if ref in assigned:
-            if ref in quantities and ref not in results and (
-                reported.search(source["section"]) or reported.search(source["quote"])
-            ):
-                yield ref
-        elif source["origin"] != "text":
-            yield ref
-        elif not source["quote"].lstrip().startswith("#") and not re.fullmatch(
-            r"\s*\([a-zA-Z]\)\s*", source["quote"],
-        ) and (
-            ref in quantities or experimental.search(source["section"])
-        ):
+            continue
+        source = sources[ref]
+        if source["origin"] != "text" or not source["quote"].lstrip().startswith("#"):
             yield ref
 
 
@@ -341,109 +289,6 @@ def extend_plan(plan, supplement, known_ids, reserved, notices):
                 groups.append({"name": group["name"], "runs": added})
 
 
-def link_split_figure_sentences(runs, refs, sources):
-    """跨段化学式以斜线断开时，仅将末句分片补给唯一同图子项。"""
-    owners = defaultdict(list)
-    for run in runs:
-        scope = run["results"]["evidence_ids"]
-        for ref in scope:
-            if sources[ref]["origin"] == "figure":
-                for figure in reported_figure_ids(sources[ref]["quote"]):
-                    owners[figure].append(scope)
-    for left, right in zip(refs, refs[1:]):
-        before, after = sources[left], sources[right]
-        if (before["origin"] != "text" or after["origin"] != "text" or not before.get("attribution_refs")
-                or not 0 <= after["start_char"] - before["end_char"] <= 4
-                or not before["quote"].rstrip().endswith("/") or not re.match(r"[A-Za-z0-9]", after["quote"])):
-            continue
-        tail = before["attribution_refs"][-1]
-        figures = reported_figure_ids(sources[tail]["quote"])
-        if len(figures) != 1:
-            continue
-        targets = owners[figures.pop()]
-        if len(targets) == 1 and right in targets[0] and tail not in targets[0]:
-            targets[0].append(tail)
-
-
-def comparison_column_owners(runs, sources, batches):
-    """按原表和图注共有的计算方法、指标、配比及组分定位独立预测列。"""
-    figures = defaultdict(set)
-    tables = defaultdict(list)
-    mixture = re.compile(r"\b(equimolar|\d+:\d+)\s+([A-Za-z0-9]+/[A-Za-z0-9]+)\b", re.I)
-    for run in runs:
-        for ref in run["results"]["evidence_ids"]:
-            source = sources[ref]
-            if source["origin"] == "table":
-                tables[source["page"], source["location"]].append(ref)
-            elif source["origin"] == "figure":
-                caption = unicodedata.normalize("NFKC", source["quote"])
-                model = re.search(r"\b([A-Z]{2,})[- ]predicted\s+selectivit(?:y|ies)\b", caption)
-                ratios = mixture.findall(caption)
-                if model and len(ratios) == 1:
-                    figures[model[1], ratios[0]].add((run["run_id"], ref))
-    owners, mixture_conditions = {}, {}
-    for refs in tables.values():
-        columns = {ref: table_columns(sources[ref]["quote"]) for ref in dict.fromkeys(refs)}
-        grids = [ref for ref, items in columns.items() if items]
-        captions = [ref for ref, items in columns.items() if not items]
-        if len(grids) != 1 or len(captions) != 1:
-            continue
-        caption = unicodedata.normalize("NFKC", sources[captions[0]]["quote"])
-        ratios = mixture.findall(caption)
-        if len(ratios) != 1:
-            continue
-        grid = grids[0]
-        components = [item["id"] for item in columns[grid]
-                      if " ".join(item["header"]).casefold() in {"gas", "component", "气体", "组分"}]
-        if len(components) > 1:
-            continue
-        rows = table_rows(sources[grid]["quote"])
-        if components:
-            gases = [unicodedata.normalize("NFKC", row["cells"][components[0]]) for row in rows]
-            expected = set(ratios[0][1].split("/"))
-            if len(expected) != 2 or len(gases) % 2 or any(
-                set(gases[index:index + 2]) != expected for index in range(0, len(gases), 2)
-            ):
-                continue
-        conditions = " ".join(
-            f'{row["cells"][column["id"]]} {column["unit"] or ""}'
-            for row in rows for column in columns[grid]
-        )
-        table_description = caption + " " + unicodedata.normalize("NFKC", conditions)
-        for column in columns[grid]:
-            header = " ".join(column["header"])
-            if not re.fullmatch(r"(?:[A-Z]+[- ])?[Ss]electivity(?:\^[a-z])?", header):
-                continue
-            if model := re.fullmatch(r"([A-Z]{2,})[- ][Ss]electivity", header):
-                targets = figures[model[1], ratios[0]]
-                if len(targets) != 1:
-                    continue
-                run_id, figure = next(iter(targets))
-                description = unicodedata.normalize("NFKC", sources[figure]["quote"])
-                if not _same_comparison_scope(table_description, description, batches):
-                    continue
-                owners[grid, column["id"]] = run_id, captions[0]
-            if components:
-                mixture_conditions[grid, column["id"]] = components[0]
-    return owners, mixture_conditions
-
-
-def _same_comparison_scope(caption, description, batches):
-    """图题限定了样品时逐一核对，拒绝图表温度压力不符的迁移。"""
-    table, figure = [
-        {name for batch in batches if mentions_reported_subject(text, name := batch["reported_name"])}
-        for text in (caption, description)
-    ]
-    if figure and (not table or not table <= figure):
-        return False
-    for units in (r"°[CF]|K", r"[kM]?Pa|bar|atm"):
-        pattern = re.compile(rf"(?<!\w)([+-]?\d+(?:\.\d+)?)\s*({units})\b")
-        left, right = (set(pattern.findall(text)) for text in (caption, description))
-        if left and right and left != right:
-            return False
-    return True
-
-
 def unchecked_result_values(groups, quantities, entries, record, sources, restatements):
     """按绝对位置找出尚未解释的量值及无量纲结果候选。"""
     targets = {ref for group in groups for run in group["runs"] for ref in run["results"]["evidence_ids"]}
@@ -466,7 +311,8 @@ def unchecked_result_values(groups, quantities, entries, record, sources, restat
             covered.add(position)
 
     for item in entries:
-        mark(item)
+        if item.get("status") == "accepted":
+            mark(item)
     for observation in record["observations"]:
         for member in observation.get("results", [observation]):
             mark(member.get("source_text", {}))
@@ -486,9 +332,7 @@ def unchecked_result_values(groups, quantities, entries, record, sources, restat
                 proof = item.get("field_evidence", {}).get(field_pointer("conditions", name), {})
                 if point := _condition_position(start, name, value):
                     covered.add(point)
-                if (ref in proof.get("evidence_ids", []) or is_loss_temperature(
-                    item.get("metric_id", ""), literal, item.get("result", ""), item["conditions"],
-                )):
+                if ref in proof.get("evidence_ids", []):
                     covered.add((start, start + len(literal)))
                     continue
                 if not name.strip() or not re.search(

@@ -11,14 +11,8 @@ from collections.abc import Iterable
 
 from yuxi.knowledge.adsorption_contract import Notice
 from yuxi.knowledge.adsorption_review import Measurement
-from yuxi.knowledge.paper_grounding import (
-    is_loss_temperature,
-    mentions_reported_subject,
-    same_reported_unit,
-    source_value_spans,
-)
-from yuxi.knowledge.paper_observation_merge import grounded_observation_members, reported_conditions_key
-from yuxi.knowledge.paper_sources import reported_sample_names
+from yuxi.knowledge.paper_grounding import source_value_spans
+from yuxi.knowledge.paper_observation_merge import grounded_observation_members
 
 type Position = tuple[str, int, int]
 type Candidate = tuple[dict, dict, str | None, str | None]
@@ -34,8 +28,6 @@ def prose_inventory_entries(items: list[dict], sources: dict, *, rejected: list[
             if rejected is not None:
                 rejected.append(item)
             continue
-        if is_loss_temperature(item["metric"], span["raw_text"], span["sentence"], item.get("conditions", {})):
-            continue
         scope_fields = ("subject", "sample_state_id", "entity_id", "conditions")
         entry = {
             "run_id": item["run_id"], "evidence_id": ref, "metric": item["metric"],
@@ -45,7 +37,7 @@ def prose_inventory_entries(items: list[dict], sources: dict, *, rejected: list[
         start = sources[ref]["start_char"]
         scope = json.dumps({key: entry.get(key) for key in scope_fields}, sort_keys=True)
         position = (item["run_id"], start + span["start"], start + span["end"], _label(item["metric"]), scope)
-        entries.setdefault(position, entry)
+        entries.setdefault(position, entry).setdefault("submission_keys", []).append(item["submission_key"])
     return list(entries.values())
 
 
@@ -108,12 +100,6 @@ def reconcile_result_inventory(
                 alternate_fields[observation["run_id"]].append(
                     (member["evidence_ids"], member["result"], "文字结果栏"),
                 )
-    sample_names = {item["sample_state_id"]: reported_sample_names(item) for item in final["sample_states"]}
-    entity_names = {
-        item["entity_id"]: {item[key] for key in ("reported_name", "canonical_name", "formula_ascii") if item.get(key)}
-        for item in final["chemical_entities"]
-    }
-
     corrected = _reviewed_expectations(accepted)
     outcomes = []
     for initial in entries:
@@ -137,20 +123,11 @@ def reconcile_result_inventory(
                 continue
             for observation, member, raw_text, rejection in candidates:
                 expected = entry
-                table_metric = None
-                if verified and is_cell and position is not None and observation["observation_id"].startswith("obs:table:"):
-                    options = [item for item in projected.get((entry["run_id"], *position), ())
-                               if item["metric"] == entry["metric"] and item["raw_text"] == entry["raw_text"]]
-                    if len(options) == 1:
-                        # 同一格的复核映射已实际生成结果，沿用该版条件，仍须逐项核对正式观测。
-                        table_metric = options[0]["metric"]
-                        conditions = options[0].get("conditions", {})
-                        if entry.get("conditions", {}).keys() <= conditions.keys():
-                            expected = {**entry, "conditions": conditions}
-                disagreement = _disagreement(
-                    expected, observation, member, raw_text, sample_names, entity_names, table_metric,
-                    record=final, sentence=span["sentence"] if verified and span else "", rejected=bool(rejection),
-                )
+                disagreement = None
+                if observation.get("run_id") != expected["run_id"]:
+                    disagreement = "原位置关联了不同实验编号。"
+                elif is_cell and raw_text is not None and raw_text != expected["raw_text"]:
+                    disagreement = "该格其他分量已登记，仍缺少此读数。"
                 if not disagreement:
                     if verified:
                         current = expected
@@ -222,7 +199,7 @@ def result_coverage(runs, entries: list[dict], *, incomplete_runs=()) -> dict:
     summaries = []
     for run in runs:
         run_id = run["run_id"]
-        items = by_run[run_id]
+        items = [entry for entry in by_run[run_id] if entry.get("status") != "excluded"]
         gaps = [entry for entry in items if entry.get("status") != "accepted"]
         summaries.append({
             "run_id": run_id, "name": run["name"], "inventory_complete": run_id not in incomplete_runs,
@@ -274,105 +251,6 @@ def _reviewed_expectations(accepted):
             key = old["run_id"], anchor["evidence_id"], old["value_span_id"], old["metric"]
             corrected[key].append(anchor)
     return corrected
-
-
-def _disagreement(
-    entry, observation, member, raw_text, sample_names, entity_names, table_metric, *, record, sentence, rejected,
-) -> str | None:
-    """在同一原值位置比较实验、量名、对象及作者报告的取值限定。"""
-    if observation.get("run_id") != entry["run_id"]:
-        return "候选属于不同子实验。"
-    anchor = member.get("source_text")
-    anchor = anchor if isinstance(anchor, dict) else {}
-    reported_metric = anchor.get("metric")
-    corrected_label = (
-        sentence and reported_metric and mentions_reported_subject(sentence, reported_metric)
-        and not mentions_reported_subject(sentence, entry["metric"])
-    )
-    if not rejected and not corrected_label and _label(entry["metric"]) not in {
-        _label(member.get("metric_id")), _label(reported_metric), _label(table_metric),
-    }:
-        return "候选量名与清单量名不一致。"
-    sample = observation.get("sample_state_id")
-    entity = member.get("entity_id") or observation.get("entity_id")
-    conditions = entry.get("conditions") or {}
-    same_conditions = (
-        not rejected and conditions and all(isinstance(v, dict) for v in conditions.values())
-        and reported_conditions_key(conditions) == reported_conditions_key(observation.get("conditions", {}))
-    )
-    process_result = (
-        sample is None and entry.get("sample_state_id") == anchor.get("_submitted_state")
-        and anchor.get("_submitted_state") and same_conditions
-    )
-    if entry.get("sample_state_id") is not None and entry["sample_state_id"] != sample and not process_result:
-        return "候选样品状态与清单不一致。"
-    if entry.get("entity_id") is not None and entry["entity_id"] != entity:
-        return "候选物质与清单不一致。"
-    if subject := entry.get("subject") or entry.get("sample_label"):
-        labels = set()
-        if isinstance(sample, str):
-            labels.update(sample_names.get(sample, ()))
-        if isinstance(entity, str):
-            labels.update(entity_names.get(entity, ()))
-        if _label(subject) not in {_label(name) for name in (*labels, anchor.get("subject"))} and not (
-            sentence and same_conditions and not anchor.get("subject") and entry.get("sample_state_id") == sample
-            and entry.get("entity_id") == entity and sample_subject_in_label(subject, sample, record)
-        ):
-            return "候选对象无法与清单中的原文名称配对。"
-    if not _conditions_match(entry.get("conditions") or {}, observation) or any(
-        isinstance(observation.get("conditions"), dict) and name in observation["conditions"]
-        for name in entry.get("excluded_conditions", ())
-    ):
-        return "候选条件与清单不一致。"
-    if not rejected and raw_text is not None and _literal(raw_text) != _literal(entry["raw_text"]):
-        return "候选原值、精度或限定词与清单不一致。"
-    return None
-
-
-def sample_subject_in_label(subject, sample_id, record):
-    """仅在同一原值、状态和条件已核实后，辨认登记名称中出现的材料通称。"""
-    key = _label(subject)
-    if not sample_id or len(key) < 2:
-        return False
-    found = False
-    for state in record["sample_states"]:
-        if state["sample_state_id"] == sample_id:
-            found = mentions_reported_subject(state["reported_name"], subject)
-        elif any(key == _label(name) for name in reported_sample_names(state)):
-            return False
-    return found and not any(
-        key == _label(entity.get(field)) for entity in record["chemical_entities"]
-        for field in ("reported_name", "canonical_name", "formula_ascii")
-    )
-
-
-def _conditions_match(expected, observation) -> bool:
-    """按明示的条件名、原值、单位及限定比较条件。"""
-    if not expected:
-        return True
-    reported = observation.get("conditions")
-    terms = {_label(name): value for name, value in reported.items()} if isinstance(reported, dict) else {}
-    for name in ("temperature", "pressure", "loading"):
-        if name in observation:
-            terms[name] = observation[name]
-    for name, requested in expected.items():
-        actual = terms.get(_label(name))
-        if not isinstance(actual, dict):
-            return False
-        if isinstance(requested, str):
-            if _literal(requested) != _literal(actual.get("raw_text")):
-                return False
-            continue
-        if (requested.get("value") is None and "minimum" not in requested
-                and _literal(requested.get("raw_text")) != _literal(actual.get("raw_text"))):
-            return False
-        left, right = (item.get("unit_raw", item.get("unit")) for item in (requested, actual))
-        if (right is not None and not isinstance(right, str)) or not same_reported_unit(left, right):
-            return False
-        fields = ("value", "minimum", "maximum", "operator", "uncertainty", "basis", "range_semantics")
-        if any(requested.get(key) != actual.get(key) for key in fields):
-            return False
-    return True
 
 
 def _label(text) -> str:

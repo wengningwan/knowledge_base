@@ -244,7 +244,8 @@ class PaperSubmissions:
                         registry_name = "sample_batches" if "sample_batch_id" in linked else "sample_states"
                         uid = linked[REGISTRIES[registry_name]]
                         obj = registry[registry_name].get(uid)
-                        row.update(status="registered" if obj and self._contains(obj, linked) else "manual", destination=uid)
+                        fields = {k: value for k, value in linked.items() if k != "field_sources"}
+                        row.update(status="registered" if obj and self._contains(obj, fields) else "manual", destination=uid)
                     elif name == "run_details":
                         run = next((r for r in final["experiment_runs"] if r["run_id"] == linked["run_id"]), {})
                         missing = [field for field in linked

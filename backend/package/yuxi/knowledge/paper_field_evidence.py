@@ -87,7 +87,7 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                 continue
             if cells:
                 qualified = list(cells)
-            elif anchor and field == "result" and len(checked_refs) > 1:
+            elif anchor and (field == "result" or anchor.get("_excerpt")) and len(checked_refs) > 1:
                 qualified = list(checked_refs)
             elif anchor:
                 ref = anchor["evidence_id"]
@@ -157,10 +157,12 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                         tables[ref] = table_grid(text, 0, len(text))
                     grid = tables[ref]
                     pos = hint["row"], hint["column"]
-                    matching = _table_matches(text, grid, quantity, literals, labels, exact_rows[ref])
-                    if matching == [pos] and _contains(text[slice(*grid.rows[pos[0]][pos[1]])], quote):
+                    if not grid or not 0 <= pos[0] < len(grid.rows) or not 0 <= pos[1] < len(grid.rows[pos[0]]):
+                        continue
+                    cell = text[slice(*grid.rows[pos[0]][pos[1]])]
+                    if quote and _contains(cell, quote):
                         located.append((ref, pos))
-                elif quote and text.count(quote) == 1 and _statement_span(quote, literals, labels, quantity):
+                elif quote and text.count(quote) == 1:
                     start = text.index(quote)
                     if table_grid(text, 0, len(text)) is None:
                         located.append((excerpt(ref, start, start + len(quote)), None))
@@ -300,7 +302,7 @@ def _field_quantity(name, value):
 
 
 def _check_figure_units(series, links, sources, notices):
-    """图像曲线只补同图各分图均明示且一致的轴单位，孤立猜测留空。"""
+    """核对模型申报的轴单位，不从图像分析补写字段。"""
     figures = [ref for ref in series["evidence_ids"] if sources[ref]["origin"] == "figure"]
     for direction, title in (("x", "横轴"), ("y", "纵轴")):
         axis = series[direction]
@@ -319,8 +321,6 @@ def _check_figure_units(series, links, sources, notices):
         current = axis.get("unit_raw") or axis["unit"]
         if reported and all(same_reported_unit(unit, reported[0][1]) for _, unit in reported):
             if not current:
-                axis["unit"] = reported[0][1]
-                links[path] = {"evidence_ids": figures, "source_type": "figure_analysis"}
                 continue
             if same_reported_unit(current, reported[0][1]):
                 key = field_pointer(direction, "unit_raw") if axis.get("unit_raw") else path
