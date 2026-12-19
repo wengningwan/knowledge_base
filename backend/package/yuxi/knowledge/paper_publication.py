@@ -501,7 +501,9 @@ class ReviewWriter:
         moved = numeric and bool(review) and "value" not in review and (
             cell and cell != candidate.get("source_cell")
             or span and (ref != candidate["evidence_id"] or span["value_span_id"] != candidate["value_span_id"])
-            or not span and not cell and "quote" in review
+            or not span and not cell and "quote" in review and (
+                review["action"] != "confirm" or ref != candidate["evidence_id"] or quote != candidate["quote"]
+            )
         )
         try:
             if moved and cell and (reading := read_reported_quantity(raw, unit)):

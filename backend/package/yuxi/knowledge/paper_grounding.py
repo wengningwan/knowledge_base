@@ -127,7 +127,7 @@ def reviewed_measurement(member, anchor, source, positions, cell=None, column_un
             return ""
         readings = reviewed_readings(text)
 
-    if not value or reread and len(readings) == 1:
+    if not value or reread:
         if member.get("observation_type") == "reported_result":
             return ""
         if len(readings) != 1:

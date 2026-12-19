@@ -1980,7 +1980,9 @@ def review_changes(context, answer, decisions, sources, adjudicated):
             decision["check_failure"] = "混合出处未确认属于本文。"
             continue
         same_source = ref == item["evidence_id"]
-        keep_span = same_source and "quote" not in review
+        keep_span = same_source and (
+            "quote" not in review or action == "confirm" and review["quote"] == item["quote"]
+        )
         position = review.get("value_span_id", item["value_span_id"] if keep_span else None)
         cell = review.get("source_cell", item.get("source_cell") if same_source else None)
         if "source_cell" in review:
