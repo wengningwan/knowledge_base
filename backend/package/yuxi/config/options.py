@@ -118,6 +118,18 @@ system_options = Option(
                 "default": "siliconflow-cn:Pro/BAAI/bge-reranker-v2-m3",
             },
             {
+                "key": "default_ingestion_model",
+                "label": "默认结构化模型",
+                "type": "model",
+                "default": "",
+            },
+            {
+                "key": "default_graph_extraction_model",
+                "label": "默认图谱抽取模型",
+                "type": "model",
+                "default": "",
+            },
+            {
                 "key": "default_ocr_engine",
                 "label": "默认 OCR 解析引擎",
                 "type": "ocr_engine",
@@ -144,6 +156,12 @@ system_options = Option(
             {
                 "key": "default_image_analysis_model",
                 "label": "默认插图解析模型",
+                "type": "model",
+                "default": "",
+            },
+            {
+                "key": "default_document_recognition_model",
+                "label": "默认文档识别模型",
                 "type": "model",
                 "default": "",
             },
@@ -292,6 +310,63 @@ OPTION_DEFINITIONS = {
 
 _URL_ADAPTER = TypeAdapter(HttpUrl)
 
+# model 类型配置字段的预期模型类型；页面展示标签取自 system_options.fields。
+_MODEL_FIELD_EXPECTED_TYPES = {
+    "default_model": "chat",
+    "fast_model": "chat",
+    "embed_model": "embedding",
+    "reranker": "rerank",
+    "default_ingestion_model": "chat",
+    "default_graph_extraction_model": "chat",
+    "default_image_analysis_model": "chat",
+    "default_document_review_model": "chat",
+    "default_document_recognition_model": "chat",
+}
+# 允许留空的 model 字段（清空=不启用/不启用回落）；其余 model 字段必须选择。
+_MODEL_OPTIONAL_FIELDS = {
+    "default_ingestion_model",
+    "default_graph_extraction_model",
+    "default_image_analysis_model",
+    "default_document_review_model",
+    "default_document_recognition_model",
+}
+
+
+def _system_option_label(key: str) -> str:
+    """读取 model 字段展示标签；映射与 fields 失同步时兜底为键名。"""
+    for field in system_options.fields:
+        if field.get("key") == key:
+            return field.get("label") or key
+    return key
+
+
+def _validate_system_model_fields(submitted: dict[str, Any]) -> None:
+    """校验本次提交的 model 字段：必选字段拒绝空值，非空值须为已启用的同类型模型。
+
+    spec 按第一个冒号拆分（provider_id 不含冒号、model_id 允许含冒号，运行时以完整 spec 为缓存键）；
+    存在性与类型判定与运行时同源（model_cache.get_model_info），缓存不可用时 fail-closed 拒绝保存。
+    """
+    from yuxi.models.providers.cache import model_cache
+
+    for key, spec in submitted.items():
+        if key not in _MODEL_FIELD_EXPECTED_TYPES or not isinstance(spec, str):
+            continue
+        label = _system_option_label(key)
+        value = spec.strip()
+        if not value:
+            if key not in _MODEL_OPTIONAL_FIELDS:
+                raise ValueError(f"{label}必须选择")
+            continue
+        provider_id, sep, model_id = value.partition(":")
+        if not (sep and provider_id and model_id):
+            raise ValueError(f"{label}格式错误，应为「供应商:模型名」：{value}")
+        info = model_cache.get_model_info(value)
+        if info is None:
+            raise ValueError(f"{label}「{value}」未启用或不存在；若确认已启用，请到「模型配置」刷新模型缓存后重试")
+        expected = _MODEL_FIELD_EXPECTED_TYPES[key]
+        if info.model_type != expected:
+            raise ValueError(f"{label}「{value}」类型不符，需要 {expected} 类型模型")
+
 
 async def ensure_options_in_db(db: AsyncSession) -> list[ConfigOption]:
     """幂等同步系统定义，保留管理员已经保存的值。"""
@@ -397,6 +472,8 @@ async def update_option_value(
     for field_key, raw_value in value.items():
         field = fields[field_key]
         updated[field_key] = normalize_option_value(field, raw_value)
+    if record.key == system_options.key:
+        _validate_system_model_fields({field_key: updated[field_key] for field_key in value})
     record.value = updated
     record.updated_by = updated_by
     await db.flush()

@@ -340,14 +340,15 @@
 
               <a-form-item
                 v-if="isMilvus"
-                label="入库模型"
+                label="结构化模型"
                 name="llm_model_spec"
-                extra="本知识库入库过程中的大模型调用使用此模型。"
+                :extra="structuredModelExtra"
               >
                 <ModelSelectorComponent
                   :model_spec="editForm.llm_model_spec"
                   model-type="chat"
-                  placeholder="选择入库模型"
+                  :placeholder="structuredModelPlaceholder"
+                  :follow-default-text="structuredModelFollowDefaultText"
                   clearable
                   @select-model="editForm.llm_model_spec = $event"
                 />
@@ -446,6 +447,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDatabaseStore } from '@/stores/database'
+import { useConfigStore } from '@/stores/config'
 import { useTaskerStore } from '@/stores/tasker'
 import {
   BarChart3,
@@ -495,6 +497,7 @@ const KnowledgeEvaluationWorkspace = createAsyncPanel(
 const route = useRoute()
 const router = useRouter()
 const store = useDatabaseStore()
+const configStore = useConfigStore()
 const taskerStore = useTaskerStore()
 const {
   chunkPresetSelectOptions: chunkPresetOptions,
@@ -521,6 +524,20 @@ const kbType = computed(() =>
 const isMilvus = computed(() => kbType.value === 'milvus')
 const isDifyKb = computed(() => kbType.value === 'dify')
 const isNotionKb = computed(() => kbType.value === 'notion')
+
+/** 结构化模型未设置时实时展示系统当前默认；选择“沿用系统默认”保持空值，运行时回落，不固化。 */
+const systemStructuredModel = computed(() => String(configStore.config?.default_ingestion_model || '').trim())
+const structuredModelFollowDefaultText = computed(() =>
+  systemStructuredModel.value ? `沿用系统默认（${systemStructuredModel.value}）` : ''
+)
+const structuredModelPlaceholder = computed(() =>
+  systemStructuredModel.value ? `沿用系统默认（${systemStructuredModel.value}）` : '选择结构化模型'
+)
+const structuredModelExtra = computed(() =>
+  systemStructuredModel.value
+    ? '本知识库实验卡片结构化任务使用此模型；沿用系统默认时实时跟随默认结构化模型，本库显式选择后固定不再跟随。'
+    : '本知识库实验卡片结构化任务使用此模型；系统未配置默认结构化模型时，需在本库选择后保存。'
+)
 const isConnector = computed(
   () => isCurrentDatabaseLoaded.value && kbUtils.isReadOnlyDatabase(database.value)
 )

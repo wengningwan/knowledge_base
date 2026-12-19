@@ -57,6 +57,15 @@
           </div>
           <div
             class="sider-item"
+            :class="{ activesec: activeTab === 'models' }"
+            @click="activeTab = 'models'"
+            v-if="userStore.isAdmin"
+          >
+            <Boxes class="icon" :size="18" />
+            <span>默认模型</span>
+          </div>
+          <div
+            class="sider-item"
             :class="{ activesec: activeTab === 'user' }"
             @click="activeTab = 'user'"
             v-if="userStore.isAdmin"
@@ -162,6 +171,14 @@
         </div>
         <div
           class="nav-item"
+          :class="{ active: activeTab === 'models' }"
+          @click="activeTab = 'models'"
+          v-if="userStore.isAdmin"
+        >
+          默认模型
+        </div>
+        <div
+          class="nav-item"
           :class="{ active: activeTab === 'user' }"
           @click="activeTab = 'user'"
           v-if="userStore.isAdmin"
@@ -210,6 +227,10 @@
             <OCRSettingsSection />
           </div>
 
+          <div v-show="activeTab === 'models'" v-if="userStore.isAdmin && loadedTabs.has('models')">
+            <DefaultModelSettingsSection />
+          </div>
+
           <div v-show="activeTab === 'user'" v-if="userStore.isAdmin && loadedTabs.has('user')">
             <UserManagementComponent />
           </div>
@@ -230,6 +251,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useUserStore } from '@/stores/user'
 import {
+  Boxes,
   CircleUser,
   ExternalLink,
   Settings,
@@ -249,6 +271,7 @@ const AccountSettingsComponent = createAsyncPanel(
 const AgentEnvSettingsCard = createAsyncPanel(() => import('@/components/AgentEnvSettingsCard.vue'))
 const BasicSettingsSection = createAsyncPanel(() => import('@/components/BasicSettingsSection.vue'))
 const OCRSettingsSection = createAsyncPanel(() => import('@/components/OCRSettingsSection.vue'))
+const DefaultModelSettingsSection = createAsyncPanel(() => import('@/components/DefaultModelSettingsSection.vue'))
 const ApiKeyManagementComponent = createAsyncPanel(
   () => import('@/components/ApiKeyManagementComponent.vue')
 )
@@ -288,7 +311,7 @@ const visible = computed({
 const availableTabs = computed(() => {
   const tabs = []
   if (userStore.isLoggedIn) tabs.push('account', 'apiKeys', 'agentEnv')
-  if (userStore.isAdmin) tabs.push('base', 'ocr', 'user')
+  if (userStore.isAdmin) tabs.push('base', 'ocr', 'models', 'user')
   if (userStore.isSuperAdmin) tabs.push('department')
   return tabs
 })

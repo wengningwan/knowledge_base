@@ -668,10 +668,27 @@ class KnowledgeBaseManager:
         config = await self.get_kb_config(kb_id)
         executor = await self._get_or_create_kb_instance(config.kb_type)
         params = executor.get_query_params_config(kb_id=kb_id)
+        system_defaults: dict[str, Any] | None = None
         for option in params.get("options", []):
             key = option.get("key")
-            if key in config.query_options:
-                option["default"] = config.query_options[key]
+            saved_value = config.query_options.get(key)
+            if saved_value not in (None, ""):
+                option["default"] = saved_value
+            elif key == "reranker_model":
+                # reranker_model 未显式保存或保存为空串时（两者等价，均视为未设置），面板置为
+                # “沿用系统默认”空值选项；默认值不固化为具体模型，运行时由 aquery 实时回落。
+                option["default"] = ""
+            if key == "reranker_model":
+                # 所有库的 reranker 选项首位都提供“沿用系统默认（当前值）”，显式固化的库可由此恢复跟随。
+                if system_defaults is None:
+                    from yuxi.config.options import system_options
+
+                    system_defaults = await system_options.get()
+                follow_options = option.setdefault("options", [])
+                if not any(item.get("value") == "" for item in follow_options):
+                    follow_options.insert(
+                        0, {"label": f"沿用系统默认（{system_defaults['reranker']}）", "value": ""}
+                    )
         return params
 
     async def update_kb_query_params(self, kb_id: str, params: dict[str, Any]) -> None:

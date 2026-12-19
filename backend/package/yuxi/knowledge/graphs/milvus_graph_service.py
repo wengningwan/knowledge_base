@@ -233,7 +233,10 @@ class MilvusGraphService:
         extractor_options = extractor_options or {}
         if normalized_extractor_type == "llm" and extractor_options.get("prompt"):
             raise ValueError("LLM 图谱抽取器不支持自定义完整 Prompt，请使用 schema 配置抽取约束")
-        GraphExtractorFactory.create(normalized_extractor_type, extractor_options)
+        GraphExtractorFactory.create(
+            normalized_extractor_type,
+            await self._resolve_extractor_options(normalized_extractor_type, extractor_options),
+        )
         config = {
             "locked": True,
             "extractor_type": normalized_extractor_type,
@@ -291,8 +294,12 @@ class MilvusGraphService:
         from yuxi.services.knowledge_parse_service import complete_storage_mutation
 
         kb_id = kb.kb_id
-        extractor_options = self.runtime_extractor_options(config)
-        extractor = GraphExtractorFactory.create(config["extractor_type"], extractor_options)
+        extractor = GraphExtractorFactory.create(
+            config["extractor_type"],
+            await self._resolve_extractor_options(
+                config.get("extractor_type"), self.runtime_extractor_options(config)
+            ),
+        )
         worker_count = self._get_worker_count(config)
         total_pending = await self.chunk_repo.count_graph_pending_by_kb_id(kb_id, file_id=file_id)
         initially_indexed = await self.chunk_repo.count_graph_indexed_by_kb_id(kb_id, file_id=file_id)
@@ -552,6 +559,20 @@ class MilvusGraphService:
         options = dict(config.get("extractor_options") or {})
         options.pop("prompt", None)
         return options
+
+    async def _resolve_extractor_options(self, extractor_type: str, options: dict[str, Any]) -> dict[str, Any]:
+        """抽取选项解析：LLM 抽取器缺 model_spec 时回落系统默认，皆空维持显式报错。
+
+        回落在配置校验与构建时实时解析，已显式配置的库不受系统默认变化影响；返回副本，不修改入参。
+        """
+        resolved = dict(options or {})
+        if (extractor_type or "").lower() == "llm" and not str(resolved.get("model_spec") or "").strip():
+            from yuxi.config.options import system_options
+
+            fallback = str((await system_options.get())["default_graph_extraction_model"] or "").strip()
+            if fallback:
+                resolved["model_spec"] = fallback
+        return resolved
 
     async def _get_chunk_extraction_result(
         self, kb_id: str, chunk, extractor: GraphExtractor, context=None

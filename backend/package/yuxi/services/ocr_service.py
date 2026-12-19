@@ -219,10 +219,12 @@ async def _resolve_pdf_model_params(params: dict | None, db: AsyncSession | None
     from yuxi.models.providers.cache import model_cache
 
     resolved = dict(params or {})
-    model_spec = resolved.get("document_recognition_model")
-    if not isinstance(model_spec, str) or not model_spec.strip():
+    model_spec = str(resolved.get("document_recognition_model") or "").strip()
+    if not model_spec:
+        # 未显式选择文档识别模型时实时回落系统默认；两者皆空维持显式报错，不静默跳过。
+        model_spec = str((await system_options.get(db)).get("default_document_recognition_model") or "").strip()
+    if not model_spec:
         raise ValueError("模型识别模式必须显式选择文档识别模型")
-    model_spec = model_spec.strip()
     info = await asyncio.to_thread(model_cache.get_model_info, model_spec)
     if info is None or info.model_type != "chat":
         raise ValueError("文档识别模型必须是已配置并启用的聊天模型")

@@ -1479,7 +1479,8 @@ const handleRestructureFile = async (record) => {
   }
   restructureFileId.value = record.file_id
   restructureSnapshot.value = snapshot
-  restructurePrefillModel.value = snapshot.model_spec || store.database?.llm_model_spec || ''
+  restructurePrefillModel.value =
+    snapshot.model_spec || store.database?.llm_model_spec || configStore.config?.default_ingestion_model || ''
   restructureModalVisible.value = true
 }
 

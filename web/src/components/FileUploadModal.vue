@@ -439,10 +439,12 @@ watch(
     if (newVal) {
       ocrEngineTouched.value = false
       applyDefaultOcrEngine()
-      applyDefaultImageAnalysisModel()
+      applyDefaultParseModels()
       selectedFolderId.value = props.currentFolderId
       isFolderUpload.value = props.isFolderMode
       uploadMode.value = props.mode || (props.isFolderMode ? 'folder' : 'file')
+      // 打开时拉一次最新系统配置，让默认引擎/模型跟随其他端刚改过的默认值；失败静默用现有值。
+      configStore.refreshConfig().catch(() => {})
     }
   }
 )
@@ -808,8 +810,8 @@ const selectParseModel = (key, value) => {
   modelSelectionTouched.add(key)
   processingParams.value[key] = value || ''
 }
-const applyDefaultImageAnalysisModel = () => {
-  for (const key of ['image_analysis_model', 'document_review_model']) {
+const applyDefaultParseModels = () => {
+  for (const key of ['image_analysis_model', 'document_review_model', 'document_recognition_model']) {
     if (!modelSelectionTouched.has(key)) {
       processingParams.value[key] = String(configStore.config?.[`default_${key}`] || '')
     }
@@ -909,9 +911,13 @@ watch(
 )
 
 watch(
-  () => [configStore.config?.default_image_analysis_model, configStore.config?.default_document_review_model],
+  () => [
+    configStore.config?.default_image_analysis_model,
+    configStore.config?.default_document_review_model,
+    configStore.config?.default_document_recognition_model
+  ],
   () => {
-    if (props.visible) applyDefaultImageAnalysisModel()
+    if (props.visible) applyDefaultParseModels()
   }
 )
 

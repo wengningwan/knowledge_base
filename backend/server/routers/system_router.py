@@ -117,7 +117,7 @@ async def update_config_single(
         await db.commit()
         await invalidate_option_cache(system_options.key)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail={"code": "system_option_invalid", "message": str(exc)}) from exc
     return _serialize_system_config(await system_options.get(db))
 
 
@@ -133,7 +133,7 @@ async def update_config_batch(
         await db.commit()
         await invalidate_option_cache(system_options.key)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail={"code": "system_option_invalid", "message": str(exc)}) from exc
     return _serialize_system_config(await system_options.get(db))
 
 

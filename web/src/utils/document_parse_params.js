@@ -4,7 +4,7 @@ export function resolveDocumentParseParams(saved = {}, defaults = {}, fallbackEn
     String(Object.hasOwn(saved, key) ? saved[key] || '' : defaults[`default_${key}`] || '')
   return {
     pdf_parse_mode: saved.pdf_parse_mode === 'model' ? 'model' : 'ocr',
-    document_recognition_model: String(saved.document_recognition_model || ''),
+    document_recognition_model: modelValue('document_recognition_model'),
     ocr_engine: saved.ocr_engine || defaults.default_ocr_engine || fallbackEngine,
     image_analysis_model: modelValue('image_analysis_model'),
     document_review_model: modelValue('document_review_model')

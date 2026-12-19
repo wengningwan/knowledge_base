@@ -1189,10 +1189,14 @@ class MilvusKB(KnowledgeBase):
             # 使用重排序模型
             reranker_model = merged_kwargs.get("reranker_model")
             if not reranker_model:
-                raise ValueError(
-                    "Reranker model must be specified when use_reranker=True. "
-                    "Please provide reranker_model in query parameters."
-                )
+                # 未显式指定时实时回落系统默认 Re-Ranker；两者皆空维持显式报错，不静默跳过。
+                reranker_model = str((await system_options.get())["reranker"] or "").strip()
+                if not reranker_model:
+                    raise ValueError(
+                        "Reranker model must be specified when use_reranker=True. "
+                        "Set the default Re-Ranker model in system settings or provide "
+                        "reranker_model in query parameters."
+                    )
 
             try:
                 from yuxi.models.rerank import get_reranker

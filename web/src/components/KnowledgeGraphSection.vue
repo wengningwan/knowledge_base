@@ -96,8 +96,8 @@
         >
           <template v-if="!readonly" #actions>
             <a-button type="primary" class="lucide-icon-btn" @click="openGraphConfig">
-              <Settings :size="16" />
-              配置抽取器
+              <Sparkles :size="16" />
+              生成图谱
             </a-button>
           </template>
         </ResourceEmptyState>
@@ -309,9 +309,13 @@
           <a-form-item label="模型">
             <ModelSelectorComponent
               :model_spec="graphConfigForm.model_spec"
-              placeholder="选择抽取模型"
+              :placeholder="graphModelPlaceholder"
+              :follow-default-text="graphModelFollowDefaultText"
               @select-model="(spec) => (graphConfigForm.model_spec = spec)"
             />
+            <div class="form-item-hint">
+              沿用系统默认时实时跟随默认图谱抽取模型；本库显式选择后固定不再跟随。
+            </div>
           </a-form-item>
           <a-form-item label="LLM 抽取并发数">
             <a-input-number
@@ -414,7 +418,8 @@ import {
   Search,
   Loader2,
   Database,
-  Network
+  Network,
+  Sparkles
 } from '@lucide/vue'
 import GraphCanvas from '@/components/GraphCanvas.vue'
 import GraphDetailPanel from '@/components/GraphDetailPanel.vue'
@@ -665,6 +670,15 @@ const graphConfigForm = reactive({
   model_params_text: ''
 })
 
+/** 图谱抽取模型未设置时实时展示系统当前默认；选择“沿用系统默认”保持空值，构建时实时回落，不固化。 */
+const systemGraphModel = computed(() => String(configStore.config?.default_graph_extraction_model || '').trim())
+const graphModelFollowDefaultText = computed(() =>
+  systemGraphModel.value ? `沿用系统默认（${systemGraphModel.value}）` : ''
+)
+const graphModelPlaceholder = computed(() =>
+  systemGraphModel.value ? `沿用系统默认（${systemGraphModel.value}）` : '选择抽取模型'
+)
+
 const graph = reactive(useGraph(graphRef))
 const graphLoaded = ref(false)
 
@@ -788,7 +802,7 @@ const parseModelParams = () => {
 const fillGraphConfigForm = () => {
   const config = graphBuildStatus.value?.config
   const options = config?.extractor_options || {}
-  graphConfigForm.model_spec = options.model_spec || configStore.config?.default_model || ''
+  graphConfigForm.model_spec = options.model_spec || ''
   graphConfigForm.schema = options.schema || ''
   graphConfigForm.concurrency_count = Number(options.concurrency_count || 50)
   graphConfigForm.timeout_seconds = Number(options.timeout_seconds || DEFAULT_EXTRACTION_TIMEOUT_SECONDS)
@@ -813,6 +827,8 @@ const buildExtractorOptions = () => {
 }
 
 const configureGraphBuild = async () => {
+  // 首次配置（此前未锁定）确认后自动接续构建；编辑已有配置不自动重算，与弹窗内提示语义一致。
+  const wasUnlocked = !isEditingGraphConfig.value
   try {
     document.activeElement?.blur()
     await nextTick()
@@ -823,6 +839,8 @@ const configureGraphBuild = async () => {
     message.success(isEditingGraphConfig.value ? '图谱抽取配置已更新' : '图谱抽取配置已保存')
     showGraphConfig.value = false
     await loadGraphBuildStatus()
+    if (!wasUnlocked) return
+    await startGraphBuild()
   } catch (e) {
     console.error('Failed to configure graph build:', e)
     message.error(getErrorDetail(e, '配置图谱抽取失败'))

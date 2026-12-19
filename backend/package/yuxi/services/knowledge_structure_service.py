@@ -564,15 +564,23 @@ async def run_knowledge_structure(context):
     await control.check_cancelled()
     await control.set_progress(5, "读取冻结 Markdown 和同版分块位置")
     revision = None
+    resolved_model_spec = None
     try:
         async with file_repo.lock_file_operation(control.kb_id, control.file_id, control):
             async with pg_manager.get_async_session_context() as session:
                 revision, file = await repo.require_input(
                     session, task_id=context.task_id, uid=context.payload["operator_id"],
                 )
-            if not revision.model_spec:
-                raise ValueError("请在知识库详情 → 配置 → 基础信息中选择入库模型并保存，再重试实验卡片任务")
-            await _record_structure_usage(context, repo, control, revision, "running")
+            model_spec = revision.model_spec
+            if not model_spec:
+                # 库内未设入库模型时回落系统默认；两者皆空维持显式报错，不静默跳过。
+                from yuxi.config.options import system_options
+
+                model_spec = str((await system_options.get())["default_ingestion_model"] or "").strip()
+                if not model_spec:
+                    raise ValueError("请在知识库详情 → 配置 → 基础信息中选择入库模型并保存，再重试实验卡片任务")
+            resolved_model_spec = model_spec
+            await _record_structure_usage(context, repo, control, revision, "running", model_spec=model_spec)
             markdown = await _read_structure_markdown(
                 revision.markdown_file, kb_id=revision.kb_id, file_id=revision.file_id,
             )
@@ -591,7 +599,7 @@ async def run_knowledge_structure(context):
         if context.payload.get("reuse_batches"):
             control.stage_results = (revision.coverage or {}).get("stage_results", {})
         result = await extract_paper_record(
-            markdown, file_id=revision.file_id, source_hash=revision.source_sha256, model_spec=revision.model_spec,
+            markdown, file_id=revision.file_id, source_hash=revision.source_sha256, model_spec=model_spec,
             parse_assets=parse_assets, chunks=chunks, reuse_batches=context.payload.get("reuse_batches", False),
             control=control,
         )
@@ -603,7 +611,7 @@ async def run_knowledge_structure(context):
         # 使用现有文件操作锁与 Task lease 事务，排除正文发布与迟到写入。
         async with file_repo.lock_file_operation(revision.kb_id, revision.file_id, control):
             usage = stats_record(
-                control.usage_stats(), status="completed", scope_id=revision.revision_id, model=revision.model_spec,
+                control.usage_stats(), status="completed", scope_id=revision.revision_id, model=model_spec,
                 finished_at=utc_isoformat(),
             )
 
@@ -620,14 +628,14 @@ async def run_knowledge_structure(context):
     except asyncio.CancelledError:
         # 版本尚未读出时无从写入；之后任何位置的取消都把已发生的用量写成终态再抛出。
         if revision is not None:
-            await _record_structure_usage(context, repo, control, revision, "cancelled")
+            await _record_structure_usage(context, repo, control, revision, "cancelled", model_spec=resolved_model_spec)
         raise
     except Exception:
         if revision is not None:
             # 写入自身出错（例如租约已失效）不能替换原始异常，任务的失败钩子仍要拿到真实原因；
             # 用户发起的真实取消不在这里吞，原样抛出。
             try:
-                await _record_structure_usage(context, repo, control, revision, "failed")
+                await _record_structure_usage(context, repo, control, revision, "failed", model_spec=resolved_model_spec)
             except asyncio.CancelledError:
                 if context.cancellation_reason != "lease_lost":
                     raise
@@ -635,10 +643,14 @@ async def run_knowledge_structure(context):
         raise
 
 
-async def _record_structure_usage(context, repo, control, revision, status) -> None:
-    """在任务租约事务内写入版本行的用量；租约失效时写不进去，记录停留进行中并由读取方判为中断。"""
+async def _record_structure_usage(context, repo, control, revision, status, *, model_spec=None) -> None:
+    """在任务租约事务内写入版本行的用量；租约失效时写不进去，记录停留进行中并由读取方判为中断。
+
+    model_spec 传入 worker 解析后的实际执行模型（含系统默认回落），缺省回退库内登记值。
+    """
     usage = stats_record(
-        control.usage_stats(), status=status, scope_id=revision.revision_id, model=revision.model_spec,
+        control.usage_stats(), status=status, scope_id=revision.revision_id,
+        model=model_spec or revision.model_spec,
         finished_at=None if status == "running" else utc_isoformat(),
     )
 

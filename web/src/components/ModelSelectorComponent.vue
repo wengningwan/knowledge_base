@@ -71,6 +71,20 @@
         <RefreshCw :size="13" :class="{ spin: state.refreshingCache || loadingV2Models }" />
       </button>
     </template>
+    <button
+      v-if="props.followDefaultText && !loadingV2Models && !state.refreshingCache"
+      type="button"
+      class="config-dropdown-item model-option follow-default-option"
+      :class="{ selected: !props.model_spec }"
+      @click="handleSelectV2Model('')"
+    >
+      <span class="config-dropdown-item-label" :title="props.followDefaultText">{{
+        props.followDefaultText
+      }}</span>
+      <span class="model-option-signals">
+        <Check v-if="!props.model_spec" :size="14" class="config-dropdown-item-check" />
+      </span>
+    </button>
     <div v-if="loadingV2Models || state.refreshingCache" class="model-list-state" role="status">
       <a-spin size="small" />正在加载模型…
     </div>
@@ -212,6 +226,11 @@ const props = defineProps({
   clearable: {
     type: Boolean,
     default: false
+  },
+  /** 非空时在下拉列表顶部渲染“沿用系统默认”选项，点击即清空选择回到回落语义。 */
+  followDefaultText: {
+    type: String,
+    default: ''
   },
   displayName: {
     type: String,
@@ -585,6 +604,13 @@ const handleClear = () => {
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
+}
+
+.follow-default-option {
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--gray-100);
+  border-radius: 0;
+  color: var(--gray-600);
 }
 
 .model-option-signals {
