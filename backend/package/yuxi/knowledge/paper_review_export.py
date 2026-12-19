@@ -125,7 +125,7 @@ def reviewed_table_observations(coverage: dict) -> list[dict]:
     return observations
 
 
-def customer_paper(canonical: dict, *, original: dict | None = None) -> dict:
+def customer_paper(canonical: dict, *, original: dict | None = None, export_paths: dict | None = None) -> dict:
     """把已核实的适用结果组放回客户约定的具名字段。"""
     observations = []
     runs = {run["run_id"]: run for run in canonical["experiment_runs"]}
@@ -140,11 +140,16 @@ def customer_paper(canonical: dict, *, original: dict | None = None) -> dict:
         methods = (runs[item["run_id"]], original_runs.get(prior.get("run_id"), {}))
         context = " ".join(run.get(name) or "" for run in methods for name in ("method", "run_type", "technique"))
         composition = bool(item.get("composition_basis") or _COMPOSITION_CONTEXT.search(context))
-        observations.append(_customer_group(members, item, composition, prior.get("results")) or item)
+        paths = {} if export_paths is not None else None
+        converted = _customer_group(members, item, composition, prior.get("results"), paths)
+        if converted and paths:
+            base = f"/observations/{len(observations)}"
+            export_paths.update({base + source: base + destination for source, destination in paths.items()})
+        observations.append(converted or item)
     return {**canonical, "observations": observations}
 
 
-def _customer_group(members, item, composition, original_members):
+def _customer_group(members, item, composition, original_members, paths):
     """原证据决定具名字段的归属，改过的取值沿用相同字段。"""
     fields, proofs, extra = {}, {}, dict(item.get("result_details", {}))
     links = {path: proof for path, proof in item.get("field_evidence", {}).items()
@@ -183,12 +188,18 @@ def _customer_group(members, item, composition, original_members):
                 if name in extra or "/result" not in located:
                     return None
                 extra[name] = {"raw_text": narrative, "value": narrative, "unit": None}
+                if paths is not None:
+                    paths[f"/results/{index}/result"] = field_pointer("result_details", name, "value")
                 if "/result" in evidence:
                     links[field_pointer("result_details", name)] = evidence["/result"]
         for name, (value, proof) in additions.items():
             if name in fields:
                 return None
-            fields[name] = [value] if name == "pore_structure_interpretation" and isinstance(value, str) else value
+            wrapped = name == "pore_structure_interpretation" and isinstance(value, str)
+            fields[name] = [value] if wrapped else value
+            if paths is not None:
+                source = "/value/value" if composition else field_pointer(name)
+                paths[f"/results/{index}{source}"] = field_pointer("results", name) + ("/0" if wrapped else "")
             if proof:
                 proofs[field_pointer("results", name)] = proof
         group_names[str(index)] = next(iter(additions))

@@ -16,7 +16,7 @@ from yuxi.knowledge.table_observations import read_reported_quantity
 
 _INTERNAL = {
     "evidence_ids", "field_evidence", "field_sources", "source_cell", "source_text", "source_aliases",
-    "fit_result", "data_points", "_review", "_member_index", "_cell_submissions",
+    "fit_result", "data_points", "_review", "_member_index", "_cell_submissions", "_submission_key",
 }
 _QUANTITY_KEYS = {"raw_text", "kind", "value", "unit_raw", "unit", "minimum", "maximum", "operator", "normalized_value",
                   "unit_canonical"}
@@ -83,11 +83,16 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                 anchor = {}
             for ref, position in cells.items():
                 exact_rows[ref].add(position[0])
+            if field_pointer(field) in links:
+                continue
             if cells:
                 qualified = list(cells)
+            elif anchor and field == "result" and len(checked_refs) > 1:
+                qualified = list(checked_refs)
             elif anchor:
-                ref, quote = anchor["evidence_id"], anchor["quote"].strip()
+                ref = anchor["evidence_id"]
                 text = sources[ref]["quote"]
+                quote = raw.strip() if field == "result" and raw.strip() in text else anchor["quote"].strip()
                 if quote and text.count(quote) == 1:
                     start = text.index(quote)
                     qualified = [excerpt(ref, start, start + len(quote))]
@@ -113,8 +118,8 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                             and position["raw_text"] == verified["raw_text"] and same_reported_unit(
                                 position.get("unit", position.get("unit_raw")), verified["unit_raw"],
                             )):
-                        links["/position"] = binding
-                    if verified["unit_raw"] == "eV" and "binding energy" in anchor["metric"].casefold():
+                        links.setdefault("/position", binding)
+                    if verified["unit_raw"] == "eV" and "binding energy" in anchor.get("metric", item["metric_id"]).casefold():
                         for key, part in (("binding_energy_eV", "value"), ("uncertainty_eV", "uncertainty")):
                             if key in item and item[key] == verified.get(part):
                                 links[field_pointer(key)] = binding
@@ -188,10 +193,12 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
             _check_figure_units(item, links, sources, notices)
         if links:
             item["field_evidence"] = links
-        if collection in {"sample_batches", "experiment_runs"}:
-            fields = ("factor_assignments",) if collection == "sample_batches" else (
-                "conditions", "calculation_settings", "model_parameters", "fit_quality_summary",
-            )
+        if collection in {"sample_batches", "sample_states", "experiment_runs"}:
+            fields = {
+                "sample_batches": ("factor_assignments",),
+                "sample_states": ("baseline_measurements",),
+                "experiment_runs": ("conditions", "calculation_settings", "model_parameters", "fit_quality_summary"),
+            }[collection]
             for field in fields:
                 for name, value in (item.get(field) or {}).items():
                     if not isinstance(value, dict) or field_pointer(field, name) in links:
@@ -213,16 +220,13 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
             for name in _OBSERVATION_LABELS.keys() & item.keys():
                 if field_pointer(name) in links:
                     continue
-                quantity = _field_quantity(name, item.pop(name))
+                quantity = _field_quantity(name, item[name])
                 raw = quantity["raw_text"] if isinstance(quantity, dict) else str(quantity)
                 unmatched[name] = {"raw_text": raw, "value": raw, "unit": None}
         for name, value in unmatched.items():
             notices.append(("unverified_result_detail", f"结果明细 {name} 缺少可逐项定位的原文。", {
                 "collection": collection, "record": {**owner, "result_details": {name: value}},
             }))
-            item.get("result_details", {}).pop(name, None)
-        if "result_details" in item and not item["result_details"]:
-            del item["result_details"]
         if collection == "sample_batches":
             for name, value in item["factor_assignments"].items():
                 if proof := links.get(field_pointer("factor_assignments", name)):
@@ -325,9 +329,7 @@ def _check_figure_units(series, links, sources, notices):
                 notices.append(("figure_unit_conflict", f"{title}单位与图像识别结果不一致，请核对原图。",
                                 {"collection": "series_sets", "record": series}))
         if current and path not in links and field_pointer(direction, "unit_raw") not in links:
-            axis["unit"] = None
-            axis.pop("unit_raw", None)
-            notices.append(("unverified_figure_unit", f"{title}单位缺少原文或图像标注，已留空。",
+            notices.append(("unverified_figure_unit", f"{title}单位暂未逐项定位，保留原报单位待核。",
                             {"collection": "series_sets", "record": series}))
 
 

@@ -365,7 +365,7 @@ def check_batch_factors(shared, axes, recipes, notices):
 
 
 def bind_sample_aliases(record, aliases, sources, notices):
-    """只接受正文明确等同、指向唯一状态且没有跨批次同名冲突的别称。"""
+    """模型认定别名关系，程序检查原句、登记对象和同名冲突。"""
     states = {item["sample_state_id"]: item for item in record["sample_states"]}
     names, proposed = defaultdict(set), defaultdict(set)
     batch_names = _sample_index(record)
@@ -379,15 +379,10 @@ def bind_sample_aliases(record, aliases, sources, notices):
         source, label, quote = sources[ref], item["alias"].strip(), item["quote"].strip()
         state = states.get(key)
         name = state["reported_name"] if state else ""
-        text = unicodedata.normalize("NFKC", quote)
-        pair = [re.escape(unicodedata.normalize("NFKC", word)) for word in (name, label)]
-        link = r"\s*(?:\(\s*|(?:又称|简称|亦称|记作|记为|即|also known as|denoted as|abbreviated as)\s*)"
-        if (state and label and quote and source["origin"] == "text" and source["quote"].count(quote) == 1
+        if (state and label and quote and source["origin"] == "text" and quote in source["quote"]
                 and not batch_names[_label(label)] - {state["sample_batch_id"]}
                 and proposed[_label(label)] | names[_label(label)] == {key}
-                and mentions_reported_subject(quote, label) and mentions_reported_subject(quote, name)
-                and any(re.search(r"(?<![A-Za-z0-9_-])" + a + link + b + r"(?![A-Za-z0-9_-])", text)
-                        for a, b in (pair, pair[::-1]))):
+                and mentions_reported_subject(quote, label) and mentions_reported_subject(quote, name)):
             state["source_aliases"] = list(dict.fromkeys([*state.get("source_aliases", ()), label]))
             state["evidence_ids"] = list(dict.fromkeys([*state["evidence_ids"], ref]))
         else:

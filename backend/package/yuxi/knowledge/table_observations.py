@@ -19,6 +19,8 @@ from yuxi.knowledge.paper_grounding import (
     is_reported_unit,
     mentions_reported_subject,
     reported_field_quantity_matches,
+    reviewed_readings,
+    same_reported_unit,
     source_value_spans,
 )
 from yuxi.knowledge.paper_observation_merge import discard_wrong_table_scopes
@@ -32,7 +34,7 @@ _NUMBER = (
 _UNIT_TOKEN = r"[a-zA-ZµμΩÅÅ℃℉°%％‰]+(?:\^?[+−-]\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+)?"
 _UNIT = rf"(?:次|{_UNIT_TOKEN}(?:(?:\s*[·⋅/×]\s*|\s+){_UNIT_TOKEN})*)"
 _HEADING = re.compile(rf"(.+?)\s*/\s*(?:[（(]\s*({_UNIT})\s*[）)]|({_UNIT}))")
-_QUANTITY = re.compile(rf"([<≤>≥≈~]?)[ ]*({_NUMBER})(?:\s*[~～–—至-]\s*({_NUMBER}))?\s*({_UNIT})?")
+_QUANTITY = re.compile(rf"([<≤>≥≈~]?)[ ]*({_NUMBER})(?:\s*[~～–—至±-]\s*({_NUMBER}))?\s*({_UNIT})?")
 _NUMERIC_CELL = re.compile(r"\s*(?:[<≤>≥≈~]\s*)?[+−-]?(?:\d|\.\d)")
 _POWER_OF_TEN = r"10(?:\s*\^\s*(?:\{\s*[+−-]?\d{1,2}\s*\}|[+−-]?\d{1,2})|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})"
 _RELATIVE_CHANGE_LABEL = re.compile(r"变化率|变动率|增减率|\b(?:percent(?:age)?\s+change|relative\s+change)\b", re.I)
@@ -112,10 +114,10 @@ def bind_value_axes(mapping, sources, catalog, notices):
             roles = {term["role"] for term in design if _key(term["label"]) == _key(name)}
             if not values and layout == "columns":
                 values = _interval_axis(labels)
-            if roles and roles != {"test_condition"}:
-                values = []
-            if values and not _condition_axis_supported(
-                name, values[0].get("unit_raw") or values[0].get("unit"), text, roles,
+            if (
+                roles and roles != {"test_condition"} or values and not _condition_axis_supported(
+                    name, values[0].get("unit_raw") or values[0].get("unit"), text, roles,
+                )
             ):
                 values = []
         elif role in identities:
@@ -154,10 +156,10 @@ def bind_value_axes(mapping, sources, catalog, notices):
                 else:
                     metric = _axis_metric(h, labels)
                     order = sources[ref].get("component_orders", {}).get(column)
-                    if (not metric and role == "species" and axis.get("separator", "/") == "/" and order
-                            and _key(name) in {_key(h.name), *(_key(part) for part in h.pieces)}
-                            and order["run_id"] == mapping["run_id"] and order["entities"] == values):
-                        metric, calibrated = h.name, True
+                    if not metric and role == "species" and axis.get("separator", "/") == "/":
+                        # 组分次序可以来自表题和正文。
+                        if order and order["run_id"] == mapping["run_id"] and order["entities"] == values:
+                            metric, calibrated = h.name, True
                     selected = values
                 if not metric or h.unit_conflict or re.search(r"\bratio\b|比值|比率", metric, re.I):
                     break
@@ -567,12 +569,6 @@ def table_named_in_sources(table: dict, refs, sources: dict) -> bool:
     return next(_table_mentions(table, refs, sources), None) is not None
 
 
-def table_named_in_text(table: dict, text: str) -> bool:
-    """比较唯一表号，不把模型说明当作证据。"""
-    number = _table_number(table)
-    return number is not None and number == _exhibit_id(text, "table")
-
-
 def matching_reported_materials(entity, materials):
     """用相同原文名称和共享出处确认物质登记对应的材料。"""
     if not entity or not (name := _key(entity["reported_name"])):
@@ -593,7 +589,7 @@ def project_sample_baselines(record: dict, sources: dict, shared_tables: set[str
     owners = Counter(ref for state in record["sample_states"] for ref in state["evidence_ids"] if ref in eligible)
     state_labels = Counter(label for state in record["sample_states"] for label in _state_labels(state))
     for state in record["sample_states"]:
-        for name, value in state.pop("baseline_measurements", {}).items():
+        for name, value in state.get("baseline_measurements", {}).items():
             refs = [ref for ref in state["evidence_ids"] if ref not in excluded and sources[ref]["origin"] == "text"
                     and mentions_reported_subject(sources[ref]["quote"], value["raw_text"])
                     and reported_field_quantity_matches(value, value["raw_text"])]
@@ -601,7 +597,6 @@ def project_sample_baselines(record: dict, sources: dict, shared_tables: set[str
                 notices.append(("unverified_shared_quantity", f"样品基线「{name}」的报告值或单位未定位到本文原句。",
                                 {"collection": "sample_states", "record": state}))
                 continue
-            state.setdefault("baseline_measurements", {})[name] = value
             path = field_pointer("baseline_measurements", name)
             state.setdefault("field_evidence", {})[path] = {"evidence_ids": refs}
         matches = defaultdict(list)
@@ -1215,14 +1210,28 @@ def _disjoint_result_regions(regions):
 def _common_conditions(mapping, sources):
     """按映射的原文短语绑定当前结果列共用的条件，保留原样表述。"""
     result = {}
-    for item in mapping.get("common_conditions", ()):
+    conditions = mapping.get("common_conditions", ())
+    counts = Counter(_key(item["name"]) for item in conditions)
+    for item in conditions:
         ref = item["evidence_ids"][0]
         quote = item["quote"].strip()
-        if (quote and sources[ref]["origin"] == "text" and quote in sources[ref]["quote"]
-                and mentions_reported_subject(sources[ref]["quote"], quote)):
-            result[item["name"]] = (read_reported_quantity(quote) or {
-                "raw_text": quote, "value": quote, "unit": None,
-            }, ref)
+        source = sources[ref]
+        if counts[_key(item["name"])] != 1 or source["origin"] not in {"text", "table"}:
+            continue
+        text = source["quote"]
+        if source["origin"] == "table":
+            if grid := table_grid(text, 0, len(text)):
+                text = text[:grid.rows[grid.header_rows][0][0]] if grid.header_rows < len(grid.rows) else text
+            target = _table_number(sources[mapping["evidence_ids"][0]])
+            number = _table_number(source)
+            if target and number and number != target:
+                continue
+        if not quote or quote not in text or not mentions_reported_subject(text, quote):
+            continue
+        quantity = read_reported_quantity(quote)
+        if not quantity and len(re.findall(rf"(?<![\w.]){_NUMBER}\s*{_UNIT}", quote)) > 1:
+            continue
+        result[item["name"]] = (quantity or {"raw_text": quote, "value": quote, "unit": None}, ref)
     return result
 
 
@@ -1289,7 +1298,6 @@ def _project_table(
             positions[run_id, ref, (row, column)] = (parts[0][2], None, {}, parts[0][0])
         return gaps, positions
     common = _common_conditions(mapping, sources)
-    common_invalid = len(common) != len(mapping.get("common_conditions", ()))
     entity_id = mapping.get("entity_id")
     condition_columns = mapping["condition_columns"]
     result_columns = mapping["result_columns"]
@@ -1335,6 +1343,8 @@ def _project_table(
     sample = sample if sample not in invalid else None
 
     gaps = []
+    if len(common) != len(mapping.get("common_conditions", ())):
+        gaps.append(_table_gap(ref, "公共条件有重复或引文未定位，保留可定位的独立原格并核对缺失条件。", run_id))
     positions = {(run_id, ref, position): None for position in other_result_cells}
     if invalid:
         gaps.append(_table_gap(ref, "部分列的编号、用途或单位有冲突。", run_id))
@@ -1415,10 +1425,7 @@ def _project_table(
                 gaps.append(_table_gap(ref, "分量轴与按列登记的样品状态不一致。", run_id))
             continue
         candidates = [sample_id for sample_id, state in states.items() if label in _state_labels(state)]
-        if (len(declared) == 1 and declared[0] in states and (not candidates or declared[0] in candidates)
-                and mapping.get("_reviewed_states", {}).get(column) == declared[0]):
-            column_states[column] = declared[0]
-        elif len(declared) == 1 and declared[0] in states and not candidates:
+        if len(declared) == 1 and declared[0] in states and not candidates:
             unresolved_columns.add(column)
         elif len(declared) > 1 or declared and candidates != ([] if declared[0] is None else declared):
             invalid.add(column)
@@ -1657,8 +1664,6 @@ def _project_table(
             else:
                 row_conditions[name] = value
                 condition_evidence[field_pointer("conditions", name)] = {"evidence_ids": [note_ref]}
-        if common_invalid:
-            row_error = "公共条件引文无法定位或条件名重复。"
         for key, (value, condition_ref) in common.items():
             if key in row_conditions and not _same_parameter(row_conditions[key], value):
                 row_error = "公共条件与同行条件取值不同。"
@@ -2697,36 +2702,6 @@ def _row_matches_state(factors, conditions):
     )
 
 
-def reviewed_column_state(review, mapping, registry, source):
-    """按原表列位置和登记状态核对复核关系，允许纠正首轮样品编号。"""
-    column, state = review["column"], review["sample_state_id"]
-    bindings = mapping.get("column_states", ())
-    if (column not in mapping["result_columns"] or column in mapping.get("_axes", {})
-            or column in mapping["condition_columns"] or mapping.get("sample_scope") == "experiment"
-            or sum(item["column"] == column for item in bindings) != 1):
-        return False
-    text = source["quote"]
-    grid = table_grid(text, 0, len(text))
-    headers = _table_headers(text, grid) if grid and grid.rows else []
-    if column >= len(headers) or not headers[column].names or headers[column].unit_conflict:
-        return False
-    heading = headers[column].names[-1]
-    label = _key(heading)
-    if (not label or not review["reason"].strip()
-            or review["header"].strip() not in (heading.strip(), headers[column].pieces[-1].strip())):
-        return False
-    term = _key(review["state_label"])
-    identified = {item["sample_state_id"] for item in registry if label in _state_labels(item)}
-    registered = {item["sample_state_id"] for item in registry}
-    if not term or state not in registered or identified and state not in identified:
-        return False
-    header_value = read_reported_quantity(heading)
-    state_value = read_reported_quantity(review["state_label"])
-    if header_value and state_value and not _same_parameter(header_value, state_value):
-        return False
-    return True
-
-
 def _state_labels(state):
     """保留登记名称及其原文括注中的可辨别名称。"""
     return {
@@ -2875,11 +2850,20 @@ def read_reported_quantity(raw, *declared_units):
     if len(raw) > 128:
         return None
     match = _QUANTITY.fullmatch(raw)
-    if match is None:
-        return None
+    if match is None or re.search(r"\bor (?:more|less)\s*$", raw, re.I):
+        readings = reviewed_readings(raw)
+        if len(readings) != 1 or readings[0]["raw_text"].strip() != raw.strip("$ "):
+            return None
+        value = readings[0]
+        units = [u for u in (value["unit_raw"], *declared_units) if u]
+        if any(not same_reported_unit(units[0], u) for u in units[1:]):
+            return None
+        value["raw_text"] = raw
+        value["unit_raw"] = units[0] if units else None
+        return value
     operator, low, high, cell_unit = match.groups()
     units = [unit for unit in (cell_unit, *declared_units) if unit]
-    if len({_unit_key(unit) for unit in units}) > 1:
+    if any(not same_reported_unit(units[0], u) for u in units[1:]):
         return None
     try:
         decimals = [Decimal("".join(value.replace("−", "-").split())) for value in (low, high) if value is not None]
@@ -2889,11 +2873,14 @@ def read_reported_quantity(raw, *declared_units):
     if any(not math.isfinite(number) or number == 0 and original != 0
            for number, original in zip(approximations, decimals, strict=True)):
         return None
-    if high is not None and (operator or decimals[0] > decimals[1]):
+    uncertainty = "±" in raw
+    if high is not None and (operator or (decimals[1] < 0 if uncertainty else decimals[0] > decimals[1])):
         return None
     numbers = [int(value) if value == value.to_integral_value() else number
                for value, number in zip(decimals, approximations, strict=True)]
     common = {"raw_text": raw, "unit_raw": units[0] if units else None}
+    if uncertainty:
+        return {"kind": "scalar", "value": numbers[0], "uncertainty": numbers[1], **common}
     if high is not None:
         return {"kind": "range", "minimum": numbers[0], "maximum": numbers[1], **common}
     if operator:

@@ -14,7 +14,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v22"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v25"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -119,7 +119,10 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
             "required": ["candidate_id", "run_id", "evidence_ids", "action", "reason"],
             "properties": {
                 "candidate_id": nonempty_text, "run_id": record_id_ref,
-                "evidence_ids": {**evidence_ids_ref, "maxItems": 1},
+                "evidence_ids": evidence_ids_ref,
+                "value": {"$ref": "#/$defs/paper_quantity"},
+                "series_set_id": {"anyOf": [record_id_ref, {"type": "null"}]},
+                "result": nonempty_text, "result_details": {"$ref": "#/$defs/paper_conditions"},
                 "action": {"enum": ["confirm", "correct", "merge", "reject", "conflict", "manual"]},
                 "metric": nonempty_text, "subject": nonempty_text, "reason": nonempty_text,
                 "sample_state_id": {"anyOf": [record_id_ref, {"type": "null"}]},
@@ -128,7 +131,18 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "entity_id": {"anyOf": [record_id_ref, {"type": "null"}]},
                 "conditions": {"$ref": "#/$defs/paper_conditions"},
                 "target_run_id": record_id_ref, "value_span_id": nonempty_text,
-                "merge_into": record_id_ref, "this_work": {"type": "boolean"},
+                "merge_into": record_id_ref, "merge_member": table_index, "this_work": {"type": "boolean"},
+            },
+        },
+        "sample_updates": {
+            "type": "object", "additionalProperties": False, "required": ["evidence_ids"],
+            "oneOf": [{"required": ["sample_batch_id", "factor_assignments"]},
+                      {"required": ["sample_state_id", "baseline_measurements"]}],
+            "maxProperties": 3,
+            "properties": {
+                "evidence_ids": evidence_ids_ref, "sample_batch_id": record_id_ref, "sample_state_id": record_id_ref,
+                "factor_assignments": {"$ref": "#/$defs/reported_parameters"},
+                "baseline_measurements": schema["$defs"]["paper_state"]["properties"]["baseline_measurements"],
             },
         },
         "column_reviews": {
@@ -199,6 +213,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                     "sample_state_ids", "species_entity_ids",
                 )},
                 "field_sources": field_sources,
+                "complete_sample_scope": {"type": "boolean"},
             },
         },
         "reported_conflicts": {
@@ -331,6 +346,14 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         "type": "object", "required": ["target", "name"], "additionalProperties": False,
         "properties": {"target": fit_target, "name": nonempty_text},
     }
+    internal_items["candidate_reviews"]["properties"].update(
+        source_cell=source_cell, fit_result=fit_result, field_sources=field_sources,
+        **{name: schema["$defs"]["observations_result_group"]["properties"][name]
+           for name in ("temperature", "pressure", "loading", "selectivity", "loading_domain", "condition_context")},
+        **{name: schema["$defs"]["paper_observation_member"]["properties"][name]
+           for name in ("position", "peak_name", "assignment", "sign_convention")},
+    )
+    internal_items["candidate_reviews"]["not"] = {"required": ["value_span_id", "source_cell"]}
     result_fields = {"source_cell": source_cell, "source_text": source_text, "fit_result": fit_result}
     stage_fields = {
         "paper_state": {"state_factors": {"$ref": "#/$defs/reported_parameters"}},
@@ -338,6 +361,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
         "paper_reagent_ratio": {"sample_factor": nonempty_text},
         "observations_result_group": {"results": {"type": "array", "items": {"$ref": "#/$defs/paper_observation_member"}}},
         "observations_quantitative_measurement": result_fields,
+        "observations_reported_result": {"source_text": source_text},
         "paper_observation_member": result_fields,
     }
 
@@ -396,9 +420,11 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
 
     include(properties)
     optional_lists = {"sample_tables", "sample_matrices", "sample_aliases", "non_result_values", "excluded_sources"}
-    optional_lists.update(("candidate_reviews", "column_reviews"))
+    optional_lists.update(("candidate_reviews", "column_reviews", "sample_updates"))
     if "observations" not in fields:
         optional_lists.add("reported_conflicts")
+    if "sample_updates" in fields:
+        optional_lists.update(("observations", "reported_conflicts", "run_details"))
     return {
         "type": "object", "properties": properties,
         "required": [name for name in properties if name not in optional_lists],
@@ -415,7 +441,7 @@ def validate_shape(value: dict, schema: dict) -> None:
 
 
 def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[str],
-                         *, scoped_refs: dict) -> tuple[dict, list[Notice]]:
+                         *, scoped_refs: dict, submission_batch: str = "", submissions=None) -> tuple[dict, list[Notice]]:
     """保留合格候选，题录错误仍由调用方重试。"""
     if not isinstance(value, dict):
         raise ValueError("模型响应须为 JSON 对象")
@@ -449,6 +475,7 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
             point_validator = Draft202012Validator({**point_schema, "$defs": schema["$defs"]})
         child_field = _INDEPENDENT_MEMBERS.get(name)
         for index, item in enumerate(candidate, 1):
+            member_positions = []
             location = f"{stage} 的 {name} 第 {index} 条"
             if name == "table_mappings" and isinstance(item, dict):
                 # 列状态中的 null 表示比较列，必须原样保留。
@@ -527,6 +554,7 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                             evidence_references(member) - source_ids
                         ):
                             kept.append(member)
+                            member_positions.append(member_index - 1)
                         else:
                             notices.append((
                                 "invalid_member", f"{location}的 {child_field} 第 {member_index} 项格式或出处错误。",
@@ -569,11 +597,22 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
             else:
                 if name in {"table_mappings", "sample_tables", "column_reviews"}:
                     _normalize_table_indices(item)
+                elif name == "candidate_reviews" and "source_cell" in item:
+                    _normalize_table_indices(item["source_cell"])
                 elif name == "observations":
-                    for member in item.get("results", [item]):
+                    for offset, member in enumerate(item.get("results", [item])):
+                        if submission_batch:
+                            original = member_positions[offset] if member_positions else offset
+                            member["_submission_key"] = f"{submission_batch}/observations/{index - 1}/{original}"
                         if "source_cell" in member:
                             _normalize_table_indices(member["source_cell"])
+                owners = (item, *item.get("results", ())) if name == "observations" else (item,)
+                for owner in owners:
+                    if isinstance(owner, dict) and "field_sources" in owner:
+                        _normalize_table_indices(owner["field_sources"])
                 result[name].append(item)
+                if submissions is not None and name != "observations":
+                    submissions.links[submission_batch, name, index - 1] = item
     return result, notices
 
 

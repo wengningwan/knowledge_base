@@ -435,13 +435,13 @@ async def save_experiment_review(kb_id, file_id, *, uid, change: ExperimentRevie
     }
 
 
-def _parameter_export(paper, edits):
+def _parameter_export(paper, edits, *, export_paths=None):
     """组装可下载的客户 JSON 并核对字段与关联约束。"""
     projected = project_parameters(paper, edits, export=True)
     if edits.get("records"):
         validate_shape(projected, output_schema())
         validate_references(projected)
-    canonical = customer_paper(projected, original=paper if projected is not paper else None)
+    canonical = customer_paper(projected, original=paper if projected is not paper else None, export_paths=export_paths)
     validate_shape(canonical, output_schema())
     validate_references(canonical)
     return canonical
@@ -449,7 +449,11 @@ def _parameter_export(paper, edits):
 
 def _check_initial_export(paper):
     """按首次下载路径核对记录身份、结果归属和成员数量。"""
-    exported = _parameter_export(paper, {})
+    export_paths = {}
+    exported = _parameter_export(paper, {}, export_paths=export_paths)
+    for source, destination in export_paths.items():
+        if _export_value(paper, source) != _export_value(exported, destination):
+            raise ValueError(f"下载转换改变了原始字段 {source}")
     for name, key in REGISTRIES.items():
         if [row[key] for row in exported[name]] != [row[key] for row in paper[name]]:
             raise ValueError(f"下载转换改变了 {name} 记录或顺序")
@@ -466,7 +470,17 @@ def _check_initial_export(paper):
     return {
         "sha256": hashlib.sha256(formatted.encode("utf-8")).hexdigest(),
         "counts": {name: len(exported[name]) for name in REGISTRIES},
+        "field_paths": export_paths,
     }
+
+
+def _export_value(paper, pointer):
+    """按转换实际产生的 JSON Pointer 回读具名字段。"""
+    value = paper
+    for segment in pointer.split("/")[1:]:
+        key = segment.replace("~1", "/").replace("~0", "~")
+        value = value[int(key)] if isinstance(value, list) else value[key]
+    return value
 
 
 def _download_number(raw):

@@ -20,47 +20,10 @@ from yuxi.knowledge.paper_grounding import (
 from yuxi.knowledge.paper_observation_merge import reported_conditions_key
 from yuxi.knowledge.paper_sources import compact_source, reported_figure_ids, reported_sample_names
 from yuxi.knowledge.structure_tables import table_grid
-from yuxi.knowledge.table_observations import (
-    read_reported_quantity,
-    table_named_in_sources,
-    table_named_in_text,
-    table_rows,
-)
+from yuxi.knowledge.table_observations import read_reported_quantity, table_rows
 
 _FIT_TARGETS = {"model_parameters", "fit_quality_summary"}
 _RESULT_TARGETS = {*_FIT_TARGETS, "observations", "conditions", "result_details"}
-
-
-def retain_reported_missing(record: dict, sources: dict) -> None:
-    """发布明确来自作者的缺失说明，工作组缺少输入留给整篇核对。"""
-    absence = re.compile(
-        r"未(?:公开|提供|报告|测定|列出|给出|获得)|不可用|无可用数据|"
-        r"\b(?:not (?:available|reported|provided|measured|determined|recorded)|data unavailable)\b", re.I,
-    )
-    record["missing_information"] = [
-        item for item in record["missing_information"]
-        if item["status"] not in {"not_reported", "unavailable"} or any(
-            absence.search(sources[ref]["quote"]) for ref in item.get("evidence_ids", ())
-        )
-    ]
-    runs = {run["run_id"]: run["evidence_ids"] for run in record["experiment_runs"]}
-    own_tables = [
-        sources[entry["evidence_id"]] for entry in record["evidence"]
-        if entry["extraction_origin"] == "table" and entry["provenance_scope"] == "this_work"
-        and entry["evidence_id"] in sources
-    ]
-    unavailable = re.compile(r"未(?:提供|给出|列出)的(?=\s*(?:表|table)\s*[a-z]?\d)", re.I)
-    for item in record["missing_information"]:
-        refs = runs.get(item["record_id"])
-        if (not refs or item["status"] != "needs_review" or not unavailable.search(item["reason"])
-                or any(absence.search(sources[ref]["quote"]) for ref in item.get("evidence_ids", ()))):
-            continue
-        # 仅撤去批次可见性推断，保留取值冲突和原始引用。
-        matches = [table for table in own_tables if table_named_in_text(table, item["reason"])]
-        if len(matches) == 1 and table_named_in_sources(matches[0], refs, sources):
-            text = matches[0]["quote"]
-            if (grid := table_grid(text, 0, len(text))) and grid.rows:
-                item["reason"] = unavailable.sub("", item["reason"])
 
 
 def reuse_candidate_reviews(audit_facts, pending, candidates, decisions, entries, comparisons, facts):
@@ -703,7 +666,7 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             })
         elif kind in {"unassigned_source_positions", "unclassified_source_values", "unassigned_experimental_sources",
                       "unresolved_experiment_results", "unread_figure_image", "incomplete_local_review",
-                      "unverified_table_axis", "ambiguous_result_scope", "discarded_audit_regression"} and refs:
+                      "unverified_table_axis", "ambiguous_result_scope"} and refs:
             facts.setdefault((kind, run_id, tuple(refs)), {
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "原文归属与覆盖"},
             })
