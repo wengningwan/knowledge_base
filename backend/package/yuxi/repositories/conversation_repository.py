@@ -383,6 +383,7 @@ class ConversationRepository:
             .options(
                 selectinload(Message.tool_calls),
                 selectinload(Message.feedbacks),
+                selectinload(Message.star_ratings),
             )
             .where(
                 Message.conversation_id == conversation_id,

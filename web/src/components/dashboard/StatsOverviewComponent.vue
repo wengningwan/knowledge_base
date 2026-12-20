@@ -48,11 +48,20 @@
         label="满意度"
         :tone="getSatisfactionTone()"
       />
+      <DashboardMetricCard
+        :icon="Star"
+        :value="formatNumber(basicStats?.star_rating_stats?.total)"
+        :label="starRatingCardLabel"
+        tone="accent"
+        clickable
+        @click="handleStarRatingClick"
+      />
     </DashboardMetricGrid>
   </div>
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import {
   MessageCircle,
   Activity,
@@ -60,6 +69,7 @@ import {
   Users,
   BarChart3,
   Heart,
+  Star,
   TrendingUp,
   TrendingDown
 } from '@lucide/vue'
@@ -74,11 +84,21 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['open-feedback'])
+const emit = defineEmits(['open-feedback', 'open-star-rating'])
 
 const handleFeedbackClick = () => {
   emit('open-feedback')
 }
+
+const handleStarRatingClick = () => {
+  emit('open-star-rating')
+}
+
+// 卡片标签带平均星级（无评价时不显示平均分，避免误导）
+const starRatingCardLabel = computed(() => {
+  const avg = props.basicStats?.star_rating_stats?.avg_stars
+  return avg != null ? `星级评价 · 均分 ${avg}` : '星级评价'
+})
 
 const getSatisfactionTone = () => {
   const rate = props.basicStats?.feedback_stats?.satisfaction_rate || 0

@@ -3,7 +3,7 @@
     :is="clickable ? 'button' : 'article'"
     :type="clickable ? 'button' : undefined"
     class="dashboard-metric-card"
-    :class="[`tone-${tone}`, { compact }]"
+    :class="[`tone-${tone}`, { compact, 'is-clickable': clickable }]"
     :aria-label="clickable ? ariaLabel || `${label} ${value}` : undefined"
     @click="clickable && $emit('click')"
   >
@@ -79,6 +79,10 @@ defineEmits(['click'])
 
   &.compact {
     padding: 10px;
+  }
+
+  &.is-clickable {
+    cursor: pointer;
   }
 
   &:hover {

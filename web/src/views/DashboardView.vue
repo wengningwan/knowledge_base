@@ -59,6 +59,7 @@
       v-show="activeTab === 'overview'"
       :basic-stats="basicStats"
       @open-feedback="handleOpenFeedback"
+      @open-star-rating="handleOpenStarRating"
     />
 
     <!-- Tab 1: 系统概览主要内容区域 -->
@@ -114,6 +115,9 @@
 
     <!-- 反馈模态框 -->
     <FeedbackModalComponent ref="feedbackModal" />
+
+    <!-- 星级评价模态框 -->
+    <StarRatingModalComponent ref="starRatingModal" />
   </div>
 </template>
 
@@ -137,6 +141,7 @@ import AgentStatsComponent from '@/components/dashboard/AgentStatsComponent.vue'
 import CallStatsComponent from '@/components/dashboard/CallStatsComponent.vue'
 import StatsOverviewComponent from '@/components/dashboard/StatsOverviewComponent.vue'
 import FeedbackModalComponent from '@/components/dashboard/FeedbackModalComponent.vue'
+import StarRatingModalComponent from '@/components/dashboard/StarRatingModalComponent.vue'
 import ThreadStatsComponent from '@/components/dashboard/ThreadStatsComponent.vue'
 
 const route = useRoute()
@@ -152,6 +157,7 @@ const threadActivated = ref(activeTab.value === 'threads')
 
 // 组件引用
 const feedbackModal = ref(null)
+const starRatingModal = ref(null)
 const taskerStore = useTaskerStore()
 const themeStore = useThemeStore()
 const userStore = useUserStore()
@@ -261,6 +267,11 @@ const openTaskCenter = () => {
 // 打开反馈详情弹窗
 const handleOpenFeedback = () => {
   feedbackModal.value?.show()
+}
+
+// 打开星级评价弹窗
+const handleOpenStarRating = () => {
+  starRatingModal.value?.show()
 }
 
 // 清理所有子组件的图表实例

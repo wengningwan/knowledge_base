@@ -34,6 +34,7 @@ from yuxi.services.artifact_service import (
     save_thread_artifact_to_workspace_view,
 )
 from yuxi.services.feedback_service import get_message_feedback_view, submit_message_feedback_view
+from yuxi.services.star_rating_service import get_star_rating_view, submit_star_rating_view
 from yuxi.services.context_compression_service import compress_thread_context as compress_context
 from yuxi.utils.logging_config import logger
 from yuxi.utils.image_processor import process_uploaded_image
@@ -534,6 +535,53 @@ async def get_message_feedback(
 ):
     """获取指定消息的用户反馈（需要登录）"""
     return await get_message_feedback_view(
+        message_id=message_id,
+        db=db,
+        current_uid=str(current_user.uid),
+    )
+
+
+class MessageStarRatingRequest(BaseModel):
+    stars: int = Field(ge=1, le=5)  # 星级 1~5
+    comment: str | None = Field(default=None, max_length=500)  # Optional comment
+
+
+class MessageStarRatingResponse(BaseModel):
+    id: int
+    message_id: int
+    stars: int
+    comment: str | None
+    updated: bool
+    updated_at: str | None
+    created_at: str | None
+
+
+@chat.post("/message/{message_id}/star-rating", response_model=MessageStarRatingResponse)
+async def submit_star_rating(
+    message_id: int,
+    rating_data: MessageStarRatingRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_required_user),
+):
+    """提交或覆盖消息星级评价（需要登录，仅会话主人）"""
+    result = await submit_star_rating_view(
+        message_id=message_id,
+        stars=rating_data.stars,
+        comment=rating_data.comment,
+        db=db,
+        current_uid=str(current_user.uid),
+    )
+    return MessageStarRatingResponse(**result)
+
+
+@chat.get("/message/{message_id}/star-rating")
+async def get_star_rating(
+    message_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_required_user),
+):
+    """获取当前用户对指定消息的星级评价（需要登录）"""
+    return await get_star_rating_view(
         message_id=message_id,
         db=db,
         current_uid=str(current_user.uid),

@@ -70,6 +70,30 @@ export const dashboardApi = {
   },
 
   /**
+   * 获取星级评价列表
+   * @param {Object} params - 查询参数
+   * @param {number|null} [params.stars] - 星级过滤 (1~5)
+   * @returns {Promise<Object>} - {items, truncated, avg_stars}
+   */
+  getStarRatings: (params = {}) => {
+    const queryParams = new URLSearchParams()
+    if (params.stars) queryParams.append('stars', String(params.stars))
+    return apiAdminGet(`/api/dashboard/star-ratings?${queryParams.toString()}`)
+  },
+
+  /**
+   * 按筛选导出星级评价 JSON 文件
+   * @param {Object} params - 查询参数
+   * @param {number|null} [params.stars] - 星级过滤 (1~5)
+   * @returns {Promise<Response>} - blob 响应
+   */
+  exportStarRatings: (params = {}) => {
+    const queryParams = new URLSearchParams()
+    if (params.stars) queryParams.append('stars', String(params.stars))
+    return apiAdminGet(`/api/dashboard/star-ratings/export?${queryParams.toString()}`, {}, 'blob')
+  },
+
+  /**
    * 获取用户活跃度统计
    * @returns {Promise<Object>} - 用户活跃度统计信息
    */

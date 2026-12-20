@@ -447,6 +447,18 @@ async def get_thread_history_view(
                     }
                     break
 
+        user_star_rating = None
+        if msg.star_ratings:
+            for rating in msg.star_ratings:
+                if rating.uid == str(current_uid):
+                    user_star_rating = {
+                        "id": rating.id,
+                        "stars": rating.stars,
+                        "comment": rating.comment,
+                        "updated_at": rating.updated_at.isoformat() if rating.updated_at else None,
+                    }
+                    break
+
         extra_metadata = _serialize_history_metadata(msg)
         request_id = extra_metadata.get("request_id")
         if msg.role == "user" and request_id and not extra_metadata.get("attachments"):
@@ -470,6 +482,7 @@ async def get_thread_history_view(
             "image_contents": extract_image_contents(extra_metadata.get("raw_message"))
             or ([msg.image_content] if msg.image_content else []),
             "feedback": user_feedback,
+            "star_rating": user_star_rating,
         }
 
         if msg.role == "assistant":

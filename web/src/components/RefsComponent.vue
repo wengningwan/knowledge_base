@@ -23,6 +23,25 @@
           :fill="feedbackState.rating === 'dislike' ? 'currentColor' : 'none'"
         />
       </span>
+      <!-- 星级评价（独立模块：可重新打分覆盖） -->
+      <span
+        v-if="showKey('star-rating') && !starEditorVisible"
+        class="item btn"
+        :title="
+          starRatingState.hasSubmitted
+            ? `已评 ${starRatingState.stars} 星，点击重新评价`
+            : '为这条回复打分'
+        "
+        @click="openStarEditor"
+      >
+        <Star
+          v-for="n in 5"
+          :key="n"
+          size="12"
+          :fill="n <= (starRatingState.stars || 0) ? 'currentColor' : 'none'"
+          :class="{ 'star-active': n <= (starRatingState.stars || 0) }"
+        />
+      </span>
       <!-- 模型名称 -->
       <span v-if="showKey('model') && getModelName(msg)" class="item" @click="console.log(msg)">
         <Bot size="12" /> {{ getModelName(msg) }}
@@ -88,6 +107,48 @@
       <KnowledgeSourceSection v-if="knowledgeChunks.length > 0" :chunks="knowledgeChunks" />
       <WebSearchSourceSection v-if="webSources.length > 0" :sources="webSources" />
     </div>
+
+    <!-- 星级编辑器：点星后就地展开，可重打覆盖 -->
+    <div v-if="showKey('star-rating') && starEditorVisible" class="star-editor">
+      <div class="star-editor-stars">
+        <span
+          v-for="n in 5"
+          :key="n"
+          class="star-editor-star"
+          :title="`${n} 星`"
+          @click="starDraftStars = n"
+        >
+          <Star
+            size="16"
+            :fill="n <= starDraftStars ? 'currentColor' : 'none'"
+            :class="{ 'star-active': n <= starDraftStars }"
+          />
+        </span>
+        <span class="star-editor-label">{{ starDraftStars ? `${starDraftStars} 星` : '请选择星级' }}</span>
+      </div>
+      <a-textarea
+        v-model:value="starDraftComment"
+        :rows="2"
+        :maxlength="500"
+        placeholder="写点说明，帮助改进回答质量（可选）"
+        class="star-editor-comment"
+      />
+      <div class="star-editor-actions">
+        <span class="star-editor-count">{{ (starDraftComment || '').length }}/500</span>
+        <div class="star-editor-buttons">
+          <a-button
+            size="small"
+            type="primary"
+            :disabled="!starDraftStars"
+            :loading="submittingStarRating"
+            @click="submitStarRatingAction"
+          >
+            提交
+          </a-button>
+          <a-button size="small" @click="cancelStarEdit">取消</a-button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Dislike reason modal -->
@@ -122,7 +183,8 @@ import {
   Check,
   RotateCcw,
   BookOpen,
-  ChevronDown
+  ChevronDown,
+  Star
 } from '@lucide/vue'
 import { agentApi } from '@/apis'
 import { formatChatTime } from '@/utils/time'
@@ -210,12 +272,40 @@ const initFeedbackState = () => {
   }
 }
 
+// 星级评价状态（独立模块：可重新打分覆盖）
+const starRatingState = reactive({
+  hasSubmitted: false,
+  stars: null,
+  comment: null
+})
+const starEditorVisible = ref(false)
+const starDraftStars = ref(0)
+const starDraftComment = ref('')
+const submittingStarRating = ref(false)
+
+// 初始化星级状态 - 从 message.star_rating 读取历史评价
+const initStarRatingState = () => {
+  if (msg.value?.star_rating) {
+    starRatingState.hasSubmitted = true
+    starRatingState.stars = msg.value.star_rating.stars
+    starRatingState.comment = msg.value.star_rating.comment
+  } else {
+    starRatingState.hasSubmitted = false
+    starRatingState.stars = null
+    starRatingState.comment = null
+  }
+  starEditorVisible.value = false
+  starDraftStars.value = 0
+  starDraftComment.value = ''
+}
+
 // 监听 message prop 变化 (用于切换对话时更新状态)
 watch(
   () => props.message,
   () => {
     msg.value = props.message
     initFeedbackState()
+    initStarRatingState()
     showingDuration.value = false
   },
   { immediate: true }
@@ -367,9 +457,106 @@ const cancelDislike = () => {
   dislikeModalVisible.value = false
   dislikeReason.value = ''
 }
+
+// 打开星级编辑器（已提交则预填旧值，可重打覆盖）
+const openStarEditor = () => {
+  if (!msg.value?.id) {
+    antMessage.error('无法提交评价：消息ID不存在')
+    return
+  }
+  starDraftStars.value = starRatingState.stars || 0
+  starDraftComment.value = starRatingState.comment || ''
+  starEditorVisible.value = true
+}
+
+// 取消星级编辑
+const cancelStarEdit = () => {
+  starEditorVisible.value = false
+  starDraftStars.value = 0
+  starDraftComment.value = ''
+}
+
+// 提交星级评价（重复提交为覆盖）
+const submitStarRatingAction = async () => {
+  if (!starDraftStars.value) {
+    antMessage.warning('请先选择星级')
+    return
+  }
+  try {
+    submittingStarRating.value = true
+    await agentApi.submitStarRating(msg.value.id, starDraftStars.value, starDraftComment.value || null)
+    starRatingState.hasSubmitted = true
+    starRatingState.stars = starDraftStars.value
+    starRatingState.comment = starDraftComment.value || null
+    starEditorVisible.value = false
+    antMessage.success('感谢您的评价！')
+  } catch (error) {
+    console.error('Failed to submit star rating:', error)
+    antMessage.error(error.message || '提交评价失败，请稍后重试')
+  } finally {
+    submittingStarRating.value = false
+  }
+}
 </script>
 
 <style lang="less" scoped>
+.star-active {
+  color: #fadb14;
+}
+
+.star-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--gray-50);
+  border: 1px solid var(--gray-100);
+  border-radius: 8px;
+  padding: 10px;
+
+  .star-editor-stars {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .star-editor-star {
+    cursor: pointer;
+    color: var(--gray-400);
+    line-height: 1;
+    transition: color 0.15s ease;
+
+    &:hover,
+    &.star-active {
+      color: #fadb14;
+    }
+  }
+
+  .star-editor-label {
+    margin-left: 6px;
+    font-size: 12px;
+    color: var(--gray-600);
+  }
+
+  .star-editor-actions {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+
+    .star-editor-count {
+      font-size: 12px;
+      color: var(--gray-500);
+    }
+
+    .star-editor-buttons {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+  }
+}
+
 .refs {
   display: flex;
   flex-direction: column;

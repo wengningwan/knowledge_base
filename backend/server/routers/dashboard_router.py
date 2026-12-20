@@ -1,8 +1,10 @@
 """Dashboard 统计与监控 HTTP 路由。"""
 
 from typing import Annotated, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -275,6 +277,63 @@ async def get_all_feedbacks(
 ):
     """获取所有反馈记录（超级管理员权限）。"""
     return await DashboardService(db).get_feedbacks(rating=rating, agent_id=agent_id)
+
+
+class StarRatingListItem(BaseModel):
+    """星级评价列表项。"""
+
+    id: int
+    message_id: int
+    uid: str
+    username: str | None
+    avatar: str | None
+    stars: int
+    comment: str | None
+    created_at: str
+    updated_at: str
+    question: str | None
+    message_content: str
+    conversation_title: str | None
+    agent_id: str
+
+
+class StarRatingListResponse(BaseModel):
+    """星级评价列表响应。"""
+
+    items: list[StarRatingListItem]
+    truncated: bool
+    avg_stars: float | None
+
+
+@dashboard.get("/star-ratings", response_model=StarRatingListResponse)
+async def get_all_star_ratings(
+    stars: Annotated[int | None, Query(ge=1, le=5)] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_superadmin_user),
+):
+    """获取所有星级评价记录（超级管理员权限）。"""
+    return await DashboardService(db).get_star_ratings(stars=stars)
+
+
+@dashboard.get("/star-ratings/export")
+async def export_star_ratings(
+    stars: Annotated[int | None, Query(ge=1, le=5)] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_superadmin_user),
+):
+    """按筛选导出星级评价 JSON 文件（超级管理员权限）。"""
+    export = await DashboardService(db).export_star_ratings(stars=stars)
+    filename = export["filename"]
+    try:
+        filename.encode("ascii")
+        disposition = f'attachment; filename="{filename}"'
+    except UnicodeEncodeError:
+        disposition = f"attachment; filename*=UTF-8''{quote(filename)}"
+    return Response(
+        content=export["body"],
+        media_type="application/json",
+        headers={"Content-Disposition": disposition},
+    )
 
 
 @dashboard.get("/conversations/options", response_model=ConversationFilterOptionsResponse)

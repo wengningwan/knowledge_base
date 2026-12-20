@@ -16,9 +16,11 @@ from yuxi.storage.postgres.models_business import (
     ConversationStats,
     Message,
     MessageFeedback,
+    MessageStarRating,
     ToolCall,
     User,
 )
+from yuxi.storage.postgres.models_knowledge import KnowledgeBase
 from yuxi.utils.datetime_utils import UTC, ensure_shanghai, format_utc_datetime, shanghai_now, utc_now
 
 
@@ -490,6 +492,10 @@ class DashboardRepository:
         )
         total_feedbacks = total_feedbacks_result.scalar() or 0
         like_count = like_count_result.scalar() or 0
+        star_total_result = await self.db_session.execute(select(func.count(MessageStarRating.id)))
+        star_avg_result = await self.db_session.execute(select(func.avg(MessageStarRating.stars)))
+        star_total = star_total_result.scalar() or 0
+        star_avg = star_avg_result.scalar()
         return {
             "total_conversations": total_conversations_result.scalar() or 0,
             "active_conversations": active_conversations_result.scalar() or 0,
@@ -498,6 +504,10 @@ class DashboardRepository:
             "feedback_stats": {
                 "total_feedbacks": total_feedbacks,
                 "satisfaction_rate": round(like_count / total_feedbacks * 100, 2) if total_feedbacks else 100,
+            },
+            "star_rating_stats": {
+                "total": star_total,
+                "avg_stars": round(float(star_avg), 2) if star_avg is not None else None,
             },
         }
 
@@ -524,6 +534,101 @@ class DashboardRepository:
         query = query.order_by(MessageFeedback.created_at.desc())
         result = await self.db_session.execute(query)
         return list(result.all())
+
+    async def list_star_ratings(
+        self, *, stars: int | None, limit: int = 5001
+    ) -> list[tuple[MessageStarRating, Message, Conversation, User]]:
+        """按可选星级过滤评价关联数据；不 join Agent（无 agent 筛选，避免静默丢行）。"""
+        query = (
+            select(MessageStarRating, Message, Conversation, User)
+            .join(Message, MessageStarRating.message_id == Message.id)
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .join(User, MessageStarRating.uid == User.uid)
+            .where(
+                Conversation.status.notin_(("deleted", "subagent")),
+                User.is_deleted == 0,
+                or_(Message.message_type.is_(None), Message.message_type.notin_(AUDIT_MESSAGE_TYPES)),
+            )
+        )
+        if stars is not None:
+            query = query.where(MessageStarRating.stars == stars)
+        query = query.order_by(MessageStarRating.updated_at.desc()).limit(limit)
+        result = await self.db_session.execute(query)
+        return list(result.all())
+
+    async def get_star_rating_stats(self) -> dict[str, Any]:
+        """统计星级评价总数与平均星级（全量口径）。"""
+        total_result = await self.db_session.execute(select(func.count(MessageStarRating.id)))
+        total = total_result.scalar() or 0
+        avg_result = await self.db_session.execute(select(func.avg(MessageStarRating.stars)))
+        avg_value = avg_result.scalar()
+        return {
+            "total": total,
+            "avg_stars": round(float(avg_value), 2) if avg_value is not None else None,
+        }
+
+    async def find_questions_for_rated_messages(self, rated_message_ids: list[int]) -> dict[int, str | None]:
+        """用 LATERAL 单查回溯每条被评消息之前最近一条真实用户消息，输出与输入一一对应。
+
+        可见性过滤与 history 一致：排除 audit 类型、排队/取消/被拒的用户消息与
+        ask_user_question_resume 行，避免把用户从未真正发出的消息当作问题。
+        注意：asyncpg 原生 SQL 不支持 ``IN :tuple_param``（会渲染成 ``IN $1`` 语法
+        错误），集合过滤一律使用 ``= ANY(:list_param)`` 数组语义。
+        """
+        if not rated_message_ids:
+            return {}
+        audit_types = list(AUDIT_MESSAGE_TYPES)
+        query = text("""
+            SELECT m.id AS rated_id, u.content AS question
+            FROM messages m
+            LEFT JOIN LATERAL (
+                SELECT content FROM messages u
+                WHERE u.conversation_id = m.conversation_id
+                  AND u.role = 'user'
+                  AND (u.message_type IS NULL OR NOT (u.message_type = ANY(:audit_types)))
+                  AND u.delivery_status NOT IN ('queued', 'cancelled', 'rejected')
+                  AND COALESCE(u.extra_metadata->>'source', '') <> 'ask_user_question_resume'
+                  AND (u.created_at, u.id) < (m.created_at, m.id)
+                ORDER BY u.created_at DESC, u.id DESC
+                LIMIT 1
+            ) u ON TRUE
+            WHERE m.id = ANY(:rated_ids)
+        """)
+        result = await self.db_session.execute(
+            query, {"audit_types": audit_types, "rated_ids": rated_message_ids}
+        )
+        return {int(row.rated_id): row.question for row in result}
+
+    async def list_tool_calls_for_rated_messages(
+        self, *, rated_message_ids: list[int], rated_run_ids: list[str]
+    ) -> list[tuple[ToolCall, str | None]]:
+        """按 Run 粒度读取被评消息所属轮次的全部成功工具调用。
+
+        ToolCall 挂在发起调用的 AI 行（常规为 model_audit 行），被打星的最终
+        text 行通常没有 tool_calls；整轮口径与前端会话底部来源面板一致。
+        无 Run 关联的旧历史行回退到消息自身。返回 (ToolCall, 所在消息 run_id)。
+        """
+        if not rated_message_ids and not rated_run_ids:
+            return []
+        query = (
+            select(ToolCall, Message.run_id)
+            .join(Message, ToolCall.message_id == Message.id)
+            .where(
+                ToolCall.status == "success",
+                or_(
+                    Message.id.in_(rated_message_ids),
+                    Message.run_id.in_(rated_run_ids) if rated_run_ids else False,
+                ),
+            )
+            .order_by(ToolCall.id.asc())
+        )
+        result = await self.db_session.execute(query)
+        return [(tool_call, run_id) for tool_call, run_id in result.all()]
+
+    async def list_knowledge_base_id_names(self) -> list[tuple[str, str]]:
+        """读取全部知识库 kb_id 与名称，用于导出时的库名解析。"""
+        result = await self.db_session.execute(select(KnowledgeBase.kb_id, KnowledgeBase.name))
+        return [(str(row[0]), str(row[1])) for row in result.all()]
 
     async def get_call_timeseries(
         self,

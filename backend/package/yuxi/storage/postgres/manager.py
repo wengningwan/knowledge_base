@@ -24,9 +24,26 @@ from yuxi.utils import logger
 from yuxi.utils.singleton import SingletonMeta
 
 AGENT_RUN_TERMINAL_STATUS_SQL = ", ".join(f"'{status}'" for status in AGENT_RUN_TERMINAL_STATUSES)
-BUSINESS_SCHEMA_VERSION = 9
+BUSINESS_SCHEMA_VERSION = 10
 KNOWLEDGE_SCHEMA_VERSION = 7
 SCHEMA_VERSION_TABLE = "yuxi_schema_migrations"
+MESSAGE_STAR_RATING_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS message_star_ratings (
+        id SERIAL PRIMARY KEY,
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        uid VARCHAR(64) NOT NULL,
+        stars INTEGER NOT NULL,
+        comment TEXT,
+        created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT (now() AT TIME ZONE 'UTC'),
+        updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT (now() AT TIME ZONE 'UTC'),
+        CONSTRAINT ck_message_star_ratings_stars CHECK (stars BETWEEN 1 AND 5),
+        CONSTRAINT uq_message_star_ratings_message_uid UNIQUE (message_id, uid)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_message_star_ratings_message_id ON message_star_ratings(message_id)",
+    "CREATE INDEX IF NOT EXISTS ix_message_star_ratings_uid ON message_star_ratings(uid)",
+)
 AGENT_RUN_LEASE_SCHEMA_STATEMENTS = (
     "ALTER TABLE IF EXISTS agent_runs ADD COLUMN IF NOT EXISTS worker_id VARCHAR(128)",
     "ALTER TABLE IF EXISTS agent_runs ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMP WITHOUT TIME ZONE",
@@ -511,6 +528,27 @@ class PostgresManager(metaclass=SingletonMeta):
                     INSERT INTO {SCHEMA_VERSION_TABLE} (domain, version, applied_at)
                     VALUES ('business', 9, CURRENT_TIMESTAMP)
                     ON CONFLICT (domain) DO UPDATE SET version = 9, applied_at = EXCLUDED.applied_at
+                """)
+            )
+
+    async def upgrade_business_schema_v9_to_v10(self) -> None:
+        """v9→v10：新增消息星级评价表，幂等执行并记录版本。"""
+        self._check_initialized()
+        async with self.async_engine.begin() as conn:
+            version = await conn.scalar(
+                text(f"SELECT version FROM {SCHEMA_VERSION_TABLE} WHERE domain = 'business' FOR UPDATE")
+            )
+            if version == BUSINESS_SCHEMA_VERSION:
+                return
+            if version not in (None, 2, 7, 8, 9):
+                raise RuntimeError(f"Unsupported business schema version: {version}")
+            for statement in MESSAGE_STAR_RATING_SCHEMA_STATEMENTS:
+                await conn.execute(text(statement))
+            await conn.execute(
+                text(f"""
+                    INSERT INTO {SCHEMA_VERSION_TABLE} (domain, version, applied_at)
+                    VALUES ('business', 10, CURRENT_TIMESTAMP)
+                    ON CONFLICT (domain) DO UPDATE SET version = 10, applied_at = EXCLUDED.applied_at
                 """)
             )
 

@@ -127,7 +127,7 @@
                   v-if="shouldShowRefs(row.conv)"
                   :message="getLastMessage(row.conv)"
                   :run="getMessageRun(getLastMessage(row.conv))"
-                  :show-refs="['model', 'copy', 'sources']"
+                  :show-refs="['model', 'copy', 'sources', 'star-rating']"
                   :is-latest-message="false"
                   :sources="getConversationSources(row.conv)"
                 />

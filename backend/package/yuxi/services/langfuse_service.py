@@ -225,6 +225,44 @@ def submit_user_feedback_score(
         return False
 
 
+def submit_star_rating_score(
+    *,
+    trace_id: str,
+    rating_id: int,
+    message_id: int,
+    conversation_id: int,
+    uid: str,
+    stars: int,
+    comment: str | None = None,
+) -> bool:
+    client = get_langfuse_client()
+    if client is None:
+        return False
+
+    try:
+        client.create_score(
+            trace_id=trace_id,
+            score_id=f"yuxi-star-rating-{rating_id}",
+            name="star_rating",
+            value=stars,
+            data_type="NUMERIC",
+            comment=comment,
+            metadata={
+                "source": "yuxi",
+                "rating_id": rating_id,
+                "message_id": message_id,
+                "conversation_id": conversation_id,
+                "uid": uid,
+                "stars": stars,
+            },
+        )
+        client.flush()
+        return True
+    except Exception as exc:
+        logger.warning(f"提交 Langfuse 星级评分失败，将保留本地评分: {exc}")
+        return False
+
+
 def _http_origin(url: str) -> tuple[str, str, int] | None:
     try:
         parsed_url = urlparse(url.strip())

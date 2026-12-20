@@ -112,6 +112,23 @@ export const agentApi = {
    */
   getMessageFeedback: (messageId) => apiGet(`/api/chat/message/${messageId}/feedback`),
 
+  /**
+   * 提交或覆盖消息星级评价
+   * @param {number} messageId - Message ID
+   * @param {number} stars - 星级 1~5
+   * @param {string|null} comment - 可选备注（≤500 字符）
+   * @returns {Promise} - 星级评价响应
+   */
+  submitStarRating: (messageId, stars, comment = null) =>
+    apiPost(`/api/chat/message/${messageId}/star-rating`, { stars, comment }),
+
+  /**
+   * 获取当前用户对指定消息的星级评价
+   * @param {number} messageId - Message ID
+   * @returns {Promise} - 星级评价响应
+   */
+  getStarRating: (messageId) => apiGet(`/api/chat/message/${messageId}/star-rating`),
+
   createAgent: (payload) => apiPost('/api/agent', payload),
 
   updateAgent: (agentId, payload) => apiPut(`/api/agent/${agentId}`, payload),

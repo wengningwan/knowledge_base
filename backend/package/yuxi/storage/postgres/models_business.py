@@ -540,6 +540,7 @@ class Message(Base):
     conversation = relationship("Conversation", back_populates="messages")
     tool_calls = relationship("ToolCall", back_populates="message", cascade="all, delete-orphan")
     feedbacks = relationship("MessageFeedback", back_populates="message", cascade="all, delete-orphan")
+    star_ratings = relationship("MessageStarRating", back_populates="message", cascade="all, delete-orphan")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -687,6 +688,44 @@ class MessageFeedback(Base):
             "rating": self.rating,
             "reason": self.reason,
             "created_at": format_utc_datetime(self.created_at),
+        }
+
+
+class MessageStarRating(Base):
+    """Message star rating table - 消息星级评价表（与点赞/点踩模块完全独立）"""
+
+    __tablename__ = "message_star_ratings"
+    __table_args__ = (
+        CheckConstraint("stars BETWEEN 1 AND 5", name="ck_message_star_ratings_stars"),
+        UniqueConstraint("message_id", "uid", name="uq_message_star_ratings_message_uid"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="Primary key")
+    message_id = Column(
+        Integer,
+        ForeignKey("messages.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="Message ID being rated",
+    )
+    uid = Column(String(64), nullable=False, index=True, comment="UID who provided rating")
+    stars = Column(Integer, nullable=False, comment="Star rating 1-5")
+    comment = Column(Text, nullable=True, comment="Optional comment")
+    created_at = Column(DateTime, default=utc_now_naive, comment="Creation time")
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive, comment="Last update time")
+
+    # Relationships
+    message = relationship("Message", back_populates="star_ratings")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "message_id": self.message_id,
+            "uid": self.uid,
+            "stars": self.stars,
+            "comment": self.comment,
+            "created_at": format_utc_datetime(self.created_at),
+            "updated_at": format_utc_datetime(self.updated_at),
         }
 
 
