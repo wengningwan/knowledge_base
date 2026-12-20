@@ -10,6 +10,8 @@ import uuid
 
 from yuxi.knowledge.adsorption_contract import (
     READABLE_STRUCTURE_VERSIONS,
+    STRUCTURE_PROMPT_VERSION,
+    STRUCTURE_VERSION,
     REGISTRIES,
     UNRESOLVED_TABLE_METRIC,
     output_schema,
@@ -46,6 +48,7 @@ from yuxi.repositories.knowledge_structure_repository import (
 )
 from yuxi.repositories.task_repository import TaskRepository
 from yuxi.services.model_usage import stats_record
+from yuxi.services.pdf_model_execution import PdfModelExecutor, PdfModelUnavailable, content_digest, resume_model_digest
 from yuxi.services.task_service import TaskContext, tasker
 from yuxi.storage.postgres.manager import pg_manager
 from yuxi.utils.datetime_utils import utc_isoformat, utc_now
@@ -111,12 +114,14 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
             result = {
                 "status": revision.status, "revision_id": revision.revision_id, "schema_version": revision.schema_version,
                 "task_id": revision.task_id, "source_sha256": revision.source_sha256,
-                "model_spec": revision.model_spec,
+                "model_spec": (coverage.get("resume_input") or {}).get("model") or revision.model_spec,
+                "saved_batches": len(coverage.get("stage_results") or {}),
+                "resume_ready": bool(coverage.get("resume_input") and coverage.get("stage_results")),
                 "coverage": {
                     key: value for key, value in coverage.items()
                     if key not in {
                         "manual_review", "review_candidates", "canonical", "correction_tasks", "numeric_issue_candidates",
-                        "experiment_inventory", "parameter_edits", "stage_results", "fact_index", "review_context",
+                        "experiment_inventory", "parameter_edits", "stage_results", "resume_input", "fact_index", "review_context",
                     }
                 },
                 "message": revision.error_message or "", "cards": [], "evidence": [],
@@ -505,15 +510,33 @@ async def retry_experiment_cards(kb_id, file_id, *, uid, revision_id, expected_s
                 or previous.status not in {"failed", "cancelled"}
             ):
                 raise StructureConflictError("实验草稿或正文已变化，请刷新后重试")
-            if file.status != "indexed":
+            if file.status not in {"indexed", "done"}:
                 raise StructureConflictError("请等待原文入库成功后重试")
+            if not await repo.has_paper_chunks(
+                session, kb_id=kb_id, file_id=file_id, source_sha256=expected_source_sha256,
+            ):
+                raise StructureConflictError("论文分块已变化，请重新入库")
             if not _is_pdf_file(file):
                 raise ValueError("规范实验 JSON 需要可核对页码的 PDF 原件")
             markdown = await _read_structure_markdown(file.markdown_file, kb_id=kb_id, file_id=file_id)
             if source_sha256(markdown) != expected_source_sha256:
                 raise StructureConflictError("正文内容已变化，请重新入库")
+            coverage = previous.coverage or {}
+            snapshot = coverage.get("resume_input")
+            model_spec = previous.model_spec or kb.llm_model_spec
+            if snapshot:
+                model_spec = snapshot["model"]
+                try:
+                    digest = resume_model_digest(model_spec)
+                except PdfModelUnavailable as exc:
+                    raise StructureConflictError(str(exc)) from exc
+                if (
+                    digest != snapshot["model_digest"] or previous.prompt_version != STRUCTURE_PROMPT_VERSION
+                    or previous.schema_version != STRUCTURE_VERSION
+                ):
+                    raise StructureConflictError("模型或抽取规则已变化，请重新结构化")
             task = await _create_structure_intent(
-                session, file=file, model_spec=kb.llm_model_spec, source_hash=expected_source_sha256,
+                session, file=file, model_spec=model_spec, source_hash=expected_source_sha256,
                 operator_id=uid, reuse_batches=True,
             )
         await _publish_structure_task(task)
@@ -600,7 +623,10 @@ async def run_knowledge_structure(context):
             )
             if source_sha256(markdown) != revision.source_sha256:
                 raise ValueError("冻结正文指纹不匹配，停止实验抽取")
-            parse_assets = await _read_structure_assets(revision, file.parse_assets_file)
+            saved = revision.coverage or {}
+            previous_input = saved.get("resume_input")
+            figure_pointer = previous_input["figure_pointer"] if previous_input else file.parse_assets_file
+            parse_assets = await _read_structure_assets(revision, figure_pointer)
             chunks = []
             for chunk in await KnowledgeChunkRepository().list_by_file_id(revision.file_id):
                 source = chunk.source_metadata
@@ -610,10 +636,23 @@ async def run_knowledge_structure(context):
                 ):
                     chunks.append({"chunk_index": chunk.chunk_index, "source_spans": source.get("source_spans")})
         await control.check_cancelled()
+        executor = await PdfModelExecutor(model_spec, control=control, stage="paper_structure").initialize(max_tokens=12000)
+        snapshot = {
+            "contract": 1, "model": model_spec, "model_digest": executor.resume_digest,
+            "source": revision.source_sha256, "chunks": content_digest(chunks),
+            "assets": content_digest(parse_assets), "figure_pointer": figure_pointer,
+            "schema": STRUCTURE_VERSION, "prompt": STRUCTURE_PROMPT_VERSION,
+        }
+        if previous_input and previous_input != snapshot:
+            raise StructureConflictError("模型、正文证据或抽取规则已变化，请重新结构化")
+        if not previous_input:
+            await control.publish_inventory(resume_input=snapshot)
+        control.input_digest = content_digest([revision.kb_id, revision.file_id, snapshot])
         if context.payload.get("reuse_batches"):
-            control.stage_results = (revision.coverage or {}).get("stage_results", {})
+            control.stage_results = saved.get("stage_results", {})
+            control.has_legacy_batches = any(key.startswith("pdf:validated:") for key in control.stage_results)
         result = await extract_paper_record(
-            markdown, file_id=revision.file_id, source_hash=revision.source_sha256, model_spec=model_spec,
+            markdown, file_id=revision.file_id, source_hash=revision.source_sha256, executor=executor,
             parse_assets=parse_assets, chunks=chunks, reuse_batches=context.payload.get("reuse_batches", False),
             control=control,
         )
@@ -638,7 +677,10 @@ async def run_knowledge_structure(context):
                 )
 
             await context.run_owned_transaction(save)
-        return {"revision_id": revision.revision_id, "card_count": len(result["cards"])}
+        return {
+            "revision_id": revision.revision_id, "card_count": len(result["cards"]),
+            "reused_batches": control.usage_stats().get("cache_hits", 0),
+        }
     except asyncio.CancelledError:
         # 版本尚未读出时无从写入；之后任何位置的取消都把已发生的用量写成终态再抛出。
         if revision is not None:
@@ -702,6 +744,8 @@ class StructureTaskControl:
         self.file_id = context.payload["file_id"]
         self.executors: list = []
         self.stage_results: dict = {}
+        self.input_digest = ""
+        self.has_legacy_batches = False
 
     def register_executor(self, executor) -> None:
         """由模型执行器在创建时调用，成功、失败与取消路径都据此取得用量快照。"""
@@ -721,10 +765,31 @@ class StructureTaskControl:
 
     async def set_progress(self, progress, message):
         """同步 Task 和 Worker 日志中的真实阶段进度。"""
+        reused = self.usage_stats().get("cache_hits", 0)
+        if reused:
+            message += f"（累计复用 {reused} 批）"
         await self.context.set_progress(progress, message)
         logger.info("[knowledge_structure] task_id={} progress={}% {}", self.task_id, progress, message)
 
-    async def publish_inventory(self, inventory=None, *, checkpoint=None):
+    def saved_batch(self, key, stage):
+        """核对回执、批次和尝试标识，业务校验仍由原阶段完成。"""
+        entry = self.stage_results.get(key)
+        if not isinstance(entry, dict):
+            return None
+        batch, answer = entry.get("batch"), entry.get("answer")
+        if batch not in (f"{stage}:1", f"{stage}:2", f"{stage}:cache"):
+            return None
+        if entry.get("digest") != content_digest([key, batch, answer]):
+            return None
+        return batch, answer
+
+    async def save_batch(self, key, batch, answer):
+        """仅提交已通过阶段校验的原始回复及其提交位置。"""
+        await self.publish_inventory(checkpoint=(key, {
+            "batch": batch, "answer": answer, "digest": content_digest([key, batch, answer]),
+        }))
+
+    async def publish_inventory(self, inventory=None, *, checkpoint=None, resume_input=None):
         """以同一任务、文件和权限边界提交阶段成果。"""
         async with KnowledgeFileRepository().lock_file_operation(self.kb_id, self.file_id, self):
             async def save(session, task):
@@ -733,7 +798,7 @@ class StructureTaskControl:
                     raise asyncio.CancelledError("实验抽取已取消")
                 await KnowledgeStructureRepository().save_extraction_progress(
                     session, task_id=self.task_id, uid=self.context.payload["operator_id"], inventory=inventory,
-                    checkpoint=checkpoint,
+                    checkpoint=checkpoint, resume_input=resume_input,
                 )
 
             await self.context.run_owned_transaction(save)
@@ -755,9 +820,11 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
         and previous.source_sha256 == source_hash and previous.model_spec == model_spec
     ):
         return None
+    payload = {"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": reuse_batches}
+    if reuse_batches:
+        payload["resume_from_revision_id"] = previous.revision_id
     task = await tasker.create_in_session(
-        session, name=f"实验卡片：{file.filename}", task_type=TASK_TYPE,
-        payload={"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": reuse_batches},
+        session, name=f"实验卡片：{file.filename}", task_type=TASK_TYPE, payload=payload,
     )
     revision = await repo.create_revision(
         session, task_id=task.id, file=file, model_spec=model_spec,
@@ -765,11 +832,19 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
     )
     if (
         reuse_batches and previous is not None and previous.status in {"failed", "cancelled"}
-        and previous.source_sha256 == source_hash and previous.model_spec == model_spec
-        and previous.markdown_file == file.markdown_file and previous.parse_assets_file == file.parse_assets_file
-        and previous.prompt_version == revision.prompt_version
+        and previous.source_sha256 == source_hash and previous.markdown_file == file.markdown_file
     ):
-        revision.coverage = {"stage_results": (previous.coverage or {}).get("stage_results", {})}
+        saved = previous.coverage or {}
+        if saved.get("resume_input"):
+            # 新修订必须在投递前已拥有全部恢复输入，即使刚排队就被取消也能继续。
+            revision.parse_assets_file = previous.parse_assets_file
+            revision.coverage = {k: v for k, v in saved.items() if k in {"resume_input", "stage_results"}}
+        elif (
+            previous.model_spec == model_spec and previous.parse_assets_file == file.parse_assets_file
+            and previous.prompt_version == revision.prompt_version and previous.schema_version == revision.schema_version
+        ):
+            revision.coverage = {"stage_results": saved.get("stage_results", {})}
+        await repo.flush_extraction(session)
     return task
 
 

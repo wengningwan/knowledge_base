@@ -71,6 +71,14 @@
     </div>
     <div v-else-if="file && hasAvailableView" class="file-detail-content">
       <a-alert
+        v-if="viewMode === 'source' && file.status === 'error_parsing' && file.error"
+        type="warning"
+        show-icon
+        message="本次解析未完成"
+        :description="file.error"
+        class="previous-parse-notice"
+      />
+      <a-alert
         v-if="!['source', 'usage'].includes(viewMode) && (file.markdown_file || file.has_parsed_markdown) && ['parsing', 'error_parsing'].includes(file.status)"
         type="warning"
         show-icon

@@ -60,8 +60,18 @@ export const FILE_STATUS_FILTER_OPTIONS = [
 export const getFileStatusView = (status) =>
   STATUS_VIEW[status] || { label: status || '', tone: '', icon: null }
 
+/** 即使页面回执已丢失，重做也要核对失败版本。 */
+export const hasParseAttempt = (record) =>
+  Boolean(record && !record.is_folder && record.status === 'error_parsing' && record.parse_resume?.attempt_id)
+
+export const canResumeParse = (record) =>
+  hasParseAttempt(record) && (record.parse_resume.oxr === 'submitted' || record.parse_resume.saved > 0)
+
 export const getFilePrimaryAction = (record) => {
   if (!record || record.is_folder) return null
+  if (hasParseAttempt(record)) {
+    return { type: FILE_ACTIONS.PARSE, label: canResumeParse(record) ? '继续解析' : '重新解析' }
+  }
   return STATUS_ACTION[record.status] || null
 }
 

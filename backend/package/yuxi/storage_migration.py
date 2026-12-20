@@ -132,7 +132,7 @@ async def main() -> None:
                 "knowledge",
                 knowledge_version,
                 KNOWLEDGE_SCHEMA_VERSION,
-                upgrade_from=(1, 2, 3, 4, 5, 6),
+                upgrade_from=(1, 2, 3, 4, 5, 6, 7),
             )
 
             if business_version is None:
@@ -167,8 +167,10 @@ async def main() -> None:
                 await pg_manager.upgrade_knowledge_schema_v4_to_v5()
             if knowledge_version in {1, 2, 3, 4, 5}:
                 await pg_manager.upgrade_knowledge_schema_v5_to_v6()
-            if knowledge_version != KNOWLEDGE_SCHEMA_VERSION:
+            if knowledge_version not in {7, KNOWLEDGE_SCHEMA_VERSION}:
                 await pg_manager.upgrade_knowledge_schema_v6_to_v7()
+            if knowledge_version != KNOWLEDGE_SCHEMA_VERSION:
+                await pg_manager.upgrade_knowledge_schema_v7_to_v8()
                 await pg_manager.record_schema_version("knowledge", KNOWLEDGE_SCHEMA_VERSION)
 
             await _converge_database_state(fail_nonterminal_runs=requires_quiescence)

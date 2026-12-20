@@ -272,10 +272,6 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
     params = dict(file_params or {})
     preset = resolve_chunk_processing_params(kb_params, file_params, None)["chunk_preset_id"]
     is_pdf = _is_pdf(record)
-    vision = is_pdf and params.get("pdf_parse_mode", "ocr") == "model"
-    engine = str(params.get("ocr_engine") or "").strip()
-    ocr = is_pdf and not vision and engine == "oxr_ocr"
-    ran_ocr = is_pdf and not vision and engine not in {"", "disable"}
     status = record.status
     ever_parsed = bool(record.markdown_file or record.parse_assets_file)
 
@@ -297,6 +293,17 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
         and stored.get("parse_attempt_id") != pointer.rsplit("/", 2)[-2]
     )
 
+    # 请求可以省略默认引擎，也可能已经为下一轮重做改过参数。当前用量以已发布的同版记录为准。
+    vision = is_pdf and params.get("pdf_parse_mode", "ocr") == "model"
+    engine = str(params.get("ocr_engine") or "").strip()
+    if is_pdf and pointer and not mismatch:
+        published = stored.get("ocr_engine")
+        if isinstance(published, dict) and _text(published.get("engine")):
+            engine, vision = published["engine"], False
+        elif "model_recognition" in stored:
+            vision = True
+    ocr = is_pdf and not vision and engine == "oxr_ocr"
+    ran_ocr = is_pdf and not vision and engine not in {"", "disable"}
     views = {}
     for key in PARSE_STAGES:
         applicable = _parse_applicable(key, is_pdf=is_pdf, vision=vision, ocr=ocr, ran_ocr=ran_ocr)
@@ -393,6 +400,7 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
     # 以及处理于用量统计上线之前的未记录占位。合计的额外部分直接取这份清单，计入合计的每一笔都能在清单里找到。
     previous: list[dict] = []
     if not broken:
+        previous += [dict(view, attempt="parse") for view in _history_views(stored.get("parse_history"), PARSE_STAGES)]
         previous += [dict(view, attempt="index") for view in _history_views(stored.get("index_history"), INDEX_STAGES)]
         previous += [dict(view, attempt="graph") for view in _history_views(stored.get("graph_history"), GRAPH_STAGES)]
     previous += [dict(view, attempt="structure") for view in older_structure]

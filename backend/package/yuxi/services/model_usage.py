@@ -426,6 +426,7 @@ def recognition_record(stage, *, scope_id=None, now=None, finished_at=None) -> d
     total_pages = stage.get("total_pages")
     account = UsageAccount()
     account.calls = len(attempts)
+    account.cache_hits = sum((page.get("reused") is True) + (page.get("location_reused") is True) for page in pages)
     for item in attempts:
         usage = _recognition_usage(item.get("usage"))
         if not item["response_received"]:
@@ -649,6 +650,8 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
         records.update({key: reviews[key] for _, key in REVIEW_GROUPS if key in reviews})
     usage = {"schema_version": 1, "parse_attempt_id": attempt_id}
     usage.update({key: record for key, record in records.items() if record is not None})
+    if snapshot.get("parse_history"):
+        usage["parse_history"] = snapshot["parse_history"]
     if snapshot.get("last_unpublished_parse"):
         usage["last_unpublished_parse"] = snapshot["last_unpublished_parse"]
     history = superseded_index_history(snapshot)
@@ -658,6 +661,15 @@ def build_parse_usage(metadata, snapshot, *, attempt_id) -> dict:
     if isinstance(graph_history, list) and graph_history:
         usage["graph_history"] = graph_history
     return usage
+
+
+def superseded_parse_history(usage) -> list[dict]:
+    """未发布的尝试被后一次失败替代时，保留真实发出过请求的环节。"""
+    usage = usage if isinstance(usage, dict) else {}
+    history = usage.get("parse_history") if isinstance(usage.get("parse_history"), list) else []
+    previous = usage.get("last_unpublished_parse")
+    stages = previous.get("stages") if isinstance(previous, dict) else None
+    return [*history, stages] if isinstance(stages, dict) and stages else history
 
 
 def unpublished_parse(snapshot, *, attempt_id, status, reason, started_at=None, ended_at=None) -> dict:

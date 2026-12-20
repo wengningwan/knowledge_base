@@ -87,6 +87,28 @@ class KnowledgeFile(Base):
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
 
+class KnowledgeParseCheckpoint(Base):
+    """同一文件未发布的解析回执，按阶段和单元独立提交。"""
+
+    __tablename__ = "knowledge_parse_checkpoints"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["kb_id", "file_id"], ["knowledge_files.kb_id", "knowledge_files.file_id"], ondelete="CASCADE",
+        ),
+    )
+
+    kb_id = Column(String(80), primary_key=True)
+    file_id = Column(String(64), primary_key=True)
+    stage = Column(String(32), primary_key=True)
+    # 页任务使用物理页（接续取左页），OXR 疑点和公式簇使用冻结清单中的序号。
+    page = Column(Integer, primary_key=True)
+    input_hash = Column(String(64), nullable=False)
+    response_hash = Column(String(64), nullable=False)
+    response_text = Column(Text, nullable=False)
+    task_id = Column(String(64), nullable=False)
+    attempt_id = Column(String(64), nullable=False)
+
+
 class KnowledgeChunk(Base):
     """知识库 Chunk 模型"""
 

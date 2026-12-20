@@ -16,7 +16,7 @@
         placeholder="选择本次结构化使用的对话模型"
         @select-model="modelSpec = $event"
       />
-      <p class="restructure-hint">任务提交后在后台执行全新提取，可在任务中心或实验卡片面板查看进度。</p>
+      <p class="restructure-hint">将从头提取全部实验。如需保留失败任务的进度，请在实验卡片面板选择继续结构化。</p>
     </div>
     <a-alert v-if="submitError" type="error" show-icon :message="submitError" />
   </a-modal>
@@ -36,7 +36,7 @@ const props = defineProps({
   prefillModel: { type: String, default: '' }
 })
 
-const emit = defineEmits(['update:open'])
+const emit = defineEmits(['update:open', 'submitted'])
 
 const modelSpec = ref('')
 const submitting = ref(false)
@@ -78,6 +78,7 @@ const submit = async () => {
     })
     message.success('结构化任务已提交，可在任务中心或实验卡片面板查看进度')
     emit('update:open', false)
+    emit('submitted')
   } catch (cause) {
     submitError.value = cause.message || '提交失败，请重试'
   } finally {

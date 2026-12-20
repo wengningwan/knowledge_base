@@ -16,6 +16,8 @@ from yuxi.knowledge.parser.pdf_repair_rules import apply_block_edits
 from yuxi.knowledge.parser.pdf_review_contract import make_review_request, prepare_review_issues, validate_issue_results
 from yuxi.knowledge.parser.pdf_review_messages import readable_review_reason
 from yuxi.knowledge.parser.pdf_structure import render_document
+from yuxi.permissions import ResourcePermissionDenied
+from yuxi.services.knowledge_parse_service import ParseCheckpointError
 from yuxi.services.pdf_model_execution import PdfModelExecutor, content_digest, run_pdf_workers
 from yuxi.utils.logging_config import logger
 
@@ -99,13 +101,21 @@ async def review_pdf_document(result, file_path: str, params: dict, control=None
     result.metadata["native_comparison"] = {"blocks": len(native), "suspect_regions": len(eligible)}
     logger.info(f"{prefix} 规则检查完成 issues={len(rows)} model_regions={len(eligible)} rules_fixed={sum(row.get('status') == 'machine_corrected' for row in rows)} elapsed_s={time.monotonic() - started:.1f}")
     executor = PdfModelExecutor(model_spec, control=control, stage="review")
+    persistent = control if control and control.context else None
+    restoring = persistent and persistent.runtime.get("ocr_review")
+    clusters = [row for row in rows if row.get("kind") == "formula_fragment_cluster"]
+    has_model_work = bool(model_spec and (eligible or clusters))
+    if restoring and not has_model_work:
+        raise ParseCheckpointError("OXR 校对输入已变化，请重新解析")
     await _attach_cluster_crops(result, file_path, rows)
-    if model_spec and eligible:
+    if has_model_work:
         for row in eligible:
             row["status"] = "pending"
         try:
             await executor.initialize()
         except Exception as exc:
+            if restoring:
+                raise ParseCheckpointError("原校对模型不可用，请恢复配置后继续或重新解析") from None
             for row in eligible:
                 row.update(status="technical_failed", reason="正文模型或共享配置不可用", validation="model_unavailable")
             _fail_cluster_suggestions(result, rows, "model_unavailable")
@@ -114,9 +124,19 @@ async def review_pdf_document(result, file_path: str, params: dict, control=None
             scope = {"kb_id": getattr(control, "kb_id", None) if repair["source_hash"] else None,
                      "file_id": getattr(control, "file_id", None), "source": repair["source_hash"],
                      "ocr": repair["ocr_snapshot_hash"], "native": repair["native_snapshot_hash"], "rule": RULE_VERSION,
-                     "prompt_version": "review-6"}
-            await _suggest_cluster_formulas(result, rows, executor)
+                     "prompt_version": repair["prompt_version"]}
+            if persistent:
+                if not repair["source_hash"] or repair["source_hash"] != persistent.runtime["oxr"]["source_hash"]:
+                    raise ParseCheckpointError("无法核对 OXR 原件，停止校对")
+                ids = [row["id"] for row in (*eligible, *clusters)]
+                await persistent.prepare_ocr_review({
+                    **scope, "contract": repair["review_contract_version"], "model": executor.resume_digest,
+                    "vision_final": vision_final, "issues": content_digest(sorted(ids)),
+                }, ids)
+            await _suggest_cluster_formulas(result, clusters, executor)
             batches = _batches(eligible)
+            # 同页并发校对会修改正文。整轮请求和重验都取应用模型补丁之前的上下文。
+            context_blocks = [dict(block) for block in result.blocks]
             processed = 0
 
             async def review(batch_item):
@@ -128,8 +148,9 @@ async def review_pdf_document(result, file_path: str, params: dict, control=None
                 if control:
                     await control.check_cancelled()
                 try:
-                    edits, outcomes = await _review_batch(result, file_path, batch_id, batch, executor, scope,
-                                                          vision_final=vision_final)
+                    edits, outcomes = await _review_batch(
+                        result, file_path, batch_id, batch, executor, scope, context_blocks, vision_final=vision_final,
+                    )
                     if control:
                         await control.check_cancelled()
                     if not apply_block_edits(result.blocks, edits):
@@ -144,6 +165,8 @@ async def review_pdf_document(result, file_path: str, params: dict, control=None
                         row["after"] = block["content"]
                         if outcome["status"] == "machine_corrected":
                             row["critical"] = next((edit.get("critical", False) for edit in edits if edit["block_id"] == row["block_id"]), False)
+                except (ParseCheckpointError, ResourcePermissionDenied):
+                    raise
                 except asyncio.CancelledError:
                     logger.warning(f"{prefix} 校对项取消 batch_id={batch_id}")
                     raise
@@ -157,10 +180,13 @@ async def review_pdf_document(result, file_path: str, params: dict, control=None
 
             await run_pdf_workers(list(enumerate(batches, 1)), review, executor.concurrency)
             try:
-                retried = await _retry_technical_batches(result, file_path, eligible, executor, scope,
-                                                         vision_final=vision_final)
+                retried = await _retry_technical_batches(
+                    result, file_path, batches, executor, scope, context_blocks, vision_final=vision_final,
+                )
                 if retried:
                     logger.info(f"{prefix} 技术失败终扫重试 retried={retried}")
+            except (ParseCheckpointError, ResourcePermissionDenied):
+                raise
             except Exception as exc:
                 logger.warning(f"{prefix} 技术失败终扫重试失败 error={type(exc).__name__}")
     elif not model_spec:
@@ -203,24 +229,31 @@ def _retryable_technical_rows(rows: list[dict]) -> list[dict]:
     return failed
 
 
-async def _retry_technical_batches(result, path, rows, executor, scope, *, vision_final=False):
-    """对可重试技术失败行重新组批再试一轮，返回重试行数；仍失败维持转人工。"""
-    retry = _retryable_technical_rows(rows)
+async def _retry_technical_batches(result, path, batches, executor, scope, context_blocks, *, vision_final=False):
+    """沿用首次分组和原文上下文，只重发技术失败的问题。"""
+    retry = _retryable_technical_rows([row for batch in batches for row in batch])
     if not retry:
         return 0
     for row in retry:
         row.update(status="pending", validation="", reason="技术失败终扫重试一轮")
-    batches = list(_batches(retry))
-    for index, batch in enumerate(batches, 1):
+    retry_ids = {row["id"] for row in retry}
+    for index, original in enumerate(batches, 1):
+        batch = [row for row in original if row["id"] in retry_ids]
+        if not batch:
+            continue
         try:
-            edits, outcomes = await _review_batch(result, path, f"retry{index}", batch, executor, scope,
-                                                  vision_final=vision_final)
+            edits, outcomes = await _review_batch(
+                result, path, f"retry{index}", original, executor, scope, context_blocks,
+                vision_final=vision_final, retry_ids=retry_ids,
+            )
             if not apply_block_edits(result.blocks, edits):
                 raise ValueError("stale_retry_patch")
+        except (ParseCheckpointError, ResourcePermissionDenied):
+            raise
         except Exception as exc:
             # 本批与后续批一并兑现结局：异常向上传播只会让行滞留 pending，
             # 无结局状态会让 review_status 误判 incomplete 且无从人工处置。
-            for rest in (row for pending_batch in batches[index - 1:] for row in pending_batch):
+            for rest in retry:
                 if rest["status"] == "pending":
                     rest.update(status="technical_failed", validation="technical_retry_incomplete",
                                 reason=f"终扫重试批次失败，保留人工复核（{type(exc).__name__}）")
@@ -228,7 +261,7 @@ async def _retry_technical_batches(result, path, rows, executor, scope, *, visio
         by_id = {row["id"]: row for row in batch}
         for outcome in outcomes:
             row = by_id[outcome["issue_id"]]
-            row.update(outcome, source="model", model=str(getattr(executor, "model", "") or ""))
+            row.update(outcome, source="model", model=executor.model_spec)
             row["applied"] = outcome["status"] == "machine_corrected"
             block = next(item for item in result.blocks if item["id"] == row["block_id"])
             row["after"] = block["content"]
@@ -242,11 +275,22 @@ async def _retry_technical_batches(result, path, rows, executor, scope, *, visio
     return len(retry)
 
 
-async def _review_batch(result, path, batch_id, issues, executor, scope, *, vision_final=False):
+def _reusable_issue(outcome):
+    """只有证据验证完整、无协议错误且冲突已消除的回执才可复用。"""
+    return (
+        outcome["status"] in {"checked", "machine_corrected"}
+        and not outcome.get("protocol_errors") and not outcome.get("remaining_conflicts")
+    )
+
+
+async def _review_batch(
+    result, path, batch_id, original, executor, scope, context_blocks, *, vision_final=False, retry_ids=None,
+):
     """原图只渲染一次，逐问题缓存重验，缺失回执有限格式重试。"""
     from yuxi.knowledge.parser.pdf_native import render_pdf_region, review_crop_region, wide_crop_region
 
     prefix = f"[pdf_review] task_id={getattr(executor.control, 'task_id', None) or '-'} file_id={getattr(executor.control, 'file_id', None) or '-'}"
+    issues = [row for row in original if row["id"] in retry_ids] if retry_ids is not None else original
     visual = any(row["review_route"] == "vision" for row in issues)
     by_block = {block["id"]: block for block in result.blocks}
     native_blocks = result.metadata["pdf_repair"]["native_blocks"]
@@ -256,7 +300,7 @@ async def _review_batch(result, path, batch_id, issues, executor, scope, *, visi
         for block_id in dict.fromkeys(row["block_id"] for row in issues):
             block = by_block[block_id]
             related = [row for row in issues if row["block_id"] == block_id]
-            targets = [target for row in related for target in row["targets"]]
+            targets = [target for row in original if row["block_id"] == block_id for target in row["targets"]]
             crop_bbox = review_crop_region(block, targets, native_blocks, result.blocks)
             if executor.control:
                 await executor.control.check_cancelled()
@@ -280,7 +324,7 @@ async def _review_batch(result, path, batch_id, issues, executor, scope, *, visi
             # 区分无图旧回执，历史无图缓存自然失效不得复活。
             images.append(crop)
             evidence = {"id": asset_id, "source": "visual_region", "quality": "high", "page": block["page"],
-                        "bbox": crop_bbox, "target_ids": [target["id"] for row in related for target in row["targets"]],
+                        "bbox": crop_bbox, "target_ids": [target["id"] for target in targets],
                         "block_id": block_id, "block_hash": hashlib.sha256(block["content"].encode()).hexdigest()}
             for row in related:
                 row["review_route"] = "vision"
@@ -294,32 +338,55 @@ async def _review_batch(result, path, batch_id, issues, executor, scope, *, visi
                 if asset_id not in evidence_ids:
                     evidence_ids.append(asset_id)
                 row["source_image"] = f"asset://{asset_id}"
-    raw_results, keys, cached_ids = {}, {}, set()
-    for issue in issues:
-        key = executor.cache_key(scope, {"targets": issue["targets"], "evidence": issue.get("evidence", []), "images": [content_digest(data) for data in images]})
-        keys[issue["id"]] = key
-        cached = await executor.read_cache(key)
-        if isinstance(cached, dict):
-            _, verified = validate_issue_results(result.blocks, {"batch_id": str(batch_id), "results": [cached]}, [issue], batch_id=str(batch_id), visual=visual,
-                                                 vision_final=vision_final)
-            if verified and verified[0]["status"] in {"checked", "machine_corrected"} and not verified[0].get("protocol_errors") and not verified[0].get("remaining_conflicts"):
-                raw_results[issue["id"]] = cached
-                cached_ids.add(issue["id"])
+    raw_results, keys, cached_ids, truncated_ids = {}, {}, set(), set()
+    control = executor.control if executor.control and executor.control.context else None
+    image_hashes = [content_digest(data) for data in images]
     unbound_errors = []
-    for part_index, pending in enumerate(_request_groups([row for row in issues if row["id"] not in raw_results and row["id"] not in last_failures]), 1):
+    for part_index, group in enumerate(_request_groups(original), 1):
+        context = _context(context_blocks, group)
+        pending = []
+        for issue in group:
+            issue_id = issue["id"]
+            if issue_id in last_failures or (retry_ids is not None and issue_id not in retry_ids):
+                continue
+            evidence = {"targets": issue["targets"], "evidence": issue.get("evidence", []), "images": image_hashes}
+            if control:
+                key = content_digest([
+                    control.runtime["ocr_review"], REVIEW_PROMPT, make_review_request("", [issue], result.blocks),
+                    context, evidence, visual,
+                ])
+                saved = control.read_page("issue", control.ocr_units[issue_id], key)
+                try:
+                    cached = json.loads(saved) if saved else None
+                except (ValueError, RecursionError):
+                    cached = None
+            else:
+                key = executor.cache_key(scope, evidence)
+                cached = await executor.read_cache(key)
+            keys[issue_id] = key
+            if isinstance(cached, dict):
+                _, verified = validate_issue_results(
+                    result.blocks, {"batch_id": str(batch_id), "results": [cached]}, [issue],
+                    batch_id=str(batch_id), visual=visual, vision_final=vision_final,
+                )
+                if verified and _reusable_issue(verified[0]):
+                    raw_results[issue_id] = cached
+                    cached_ids.add(issue_id)
+                    continue
+            pending.append(issue)
         for attempt in (1, 2):
             if not pending:
                 break
             request_id = f"{batch_id}_{part_index}_{attempt}"
             payload = make_review_request(request_id, pending, result.blocks)
-            payload["context"] = _context(result.blocks, pending)
+            payload["context"] = context
             if attempt == 2:
                 payload["retry_errors"] = [{"issue_id": row["id"], "validation": last_failures[row["id"]]["validation"]} for row in pending]
                 payload["focused_transcription"] = any(row["validation"] == "native_conflict_requires_focused_review" for row in last_failures.values())
             prompt = REVIEW_PROMPT + (" 仅复查retry_errors所列问题。存在focus_conflicts时分别辨认该词、引用或公式的实际字形，不泛泛确认整段。原图不清返回unresolved，不按候选多数决定。" if attempt == 2 else "") + "\n" + json.dumps(payload, ensure_ascii=False)
             try:
                 response = await executor.request(prompt, images, batch_id=request_id, attempt=attempt)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, ResourcePermissionDenied):
                 raise
             except Exception as exc:
                 for issue in pending:
@@ -340,12 +407,14 @@ async def _review_batch(result, path, batch_id, issues, executor, scope, *, visi
             ):
                 executor.reject(response)
             for outcome in outcomes:
-                original = next(row for row in pending if row["id"] == outcome["issue_id"])
-                original.setdefault("review_attempts", []).append({"request_id": request_id, **copy.deepcopy(outcome)})
+                submitted = next(row for row in pending if row["id"] == outcome["issue_id"])
+                submitted.setdefault("review_attempts", []).append({"request_id": request_id, **copy.deepcopy(outcome)})
                 if outcome["status"] == "technical_failed" or outcome["validation"] == "native_conflict_requires_focused_review":
                     last_failures[outcome["issue_id"]] = outcome
             accepted_ids = {row["issue_id"] for row in outcomes if row["status"] != "technical_failed"
                             and (row["validation"] != "native_conflict_requires_focused_review" or attempt == 2)}
+            if response.truncated:
+                truncated_ids.update(accepted_ids)
             returned = received.get("results", []) if isinstance(received, dict) and isinstance(received.get("results"), list) else []
             for row in returned:
                 if isinstance(row, dict) and isinstance(row.get("issue_id"), str) and row["issue_id"] in accepted_ids:
@@ -363,12 +432,20 @@ async def _review_batch(result, path, batch_id, issues, executor, scope, *, visi
             outcome.update(last_failures[outcome["issue_id"]])
         if unbound_errors:
             outcome["protocol_errors"] = list(dict.fromkeys(unbound_errors))
-        if outcome["status"] in {"checked", "machine_corrected"} and not outcome.get("protocol_errors") and not outcome.get("remaining_conflicts"):
-            if outcome["issue_id"] in cached_ids:
-                executor.record_cache_hit("vision" if visual else "text")
-                logger.info(f"[pdf_review] batch_id={batch_id} issue_id={outcome['issue_id']} cache_hit=true request_sent=false token_increment=0")
-            else:
-                await executor.store_validated(keys[outcome["issue_id"]], raw_results[outcome["issue_id"]])
+        issue_id = outcome["issue_id"]
+        if not _reusable_issue(outcome) or issue_id in truncated_ids:
+            continue
+        if issue_id in cached_ids:
+            executor.record_cache_hit("vision" if visual else "text")
+            if control:
+                control.reused["issue"] += 1
+            logger.info(f"[pdf_review] batch_id={batch_id} issue_id={issue_id} cache_hit=true request_sent=false token_increment=0")
+        elif control:
+            await control.save_page(
+                "issue", control.ocr_units[issue_id], keys[issue_id], json.dumps(raw_results[issue_id], ensure_ascii=False),
+            )
+        else:
+            await executor.store_validated(keys[issue_id], raw_results[issue_id])
     return edits, outcomes
 
 
@@ -430,9 +507,8 @@ async def _attach_cluster_crops(result, file_path, rows) -> None:
         row["source_image"] = f"asset://{asset_id}"
 
 
-async def _suggest_cluster_formulas(result, rows, executor) -> None:
+async def _suggest_cluster_formulas(result, clusters, executor) -> None:
     """按配置并发识别公式草稿，结果仅写当前问题，正文保留人工确认。"""
-    clusters = [row for row in rows if row.get("kind") == "formula_fragment_cluster"]
 
     async def suggest(row):
         """每个消费者只更新自己的公式簇草稿与失败诊断。"""
@@ -450,19 +526,31 @@ async def _suggest_cluster_formulas(result, rows, executor) -> None:
                 "fragment_texts": row.get("fragment_texts") or [],
             },
             ensure_ascii=False)
+        control = executor.control if executor.control and executor.control.context else None
+        if control:
+            unit = control.ocr_units[row["id"]]
+            key = content_digest([control.runtime["ocr_review"], prompt, content_digest(asset["data"])])
+            saved = control.read_page("formula", unit, key)
+            if saved and (suggestion := _validate_suggestion(saved)):
+                executor.record_cache_hit("vision")
+                control.reused["formula"] += 1
+                row.update(suggested_content=suggestion, suggestion_status="suggested")
+                return
         try:
             response = await executor.request(prompt, [asset["data"]], batch_id=("cluster_" + row["id"][:24]), attempt=1)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ResourcePermissionDenied):
             raise
         except Exception as exc:
             row["suggestion_status"] = "failed"
             result.diagnostics.append({"kind": "cluster_suggestion_failed", "issue_id": row["id"], "error_type": getattr(exc, "error_type", type(exc).__name__)})
             logger.warning(f"[pdf_review] issue_id={row['id']} cluster_suggestion_failed error={type(exc).__name__}")
             return
-        suggestion = _validate_suggestion(response.text)
+        suggestion = _validate_suggestion(response.text) if not response.truncated else ""
         if not response.truncated and not suggestion:
             executor.reject(response)
         if suggestion:
+            if control:
+                await control.save_page("formula", unit, key, response.text)
             row["suggested_content"] = suggestion
             row["suggestion_status"] = "suggested"
         else:

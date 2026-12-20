@@ -15,8 +15,23 @@
       <template v-if="snapshot.status !== 'draft'">
         <a-alert :type="noticeType" show-icon :message="statusLabel" :description="snapshot.message" />
         <a-progress v-if="active" :percent="Math.round(snapshot.progress || 0)" size="small" />
-        <div v-if="canRetry">
-          <a-button :loading="retrying" @click="retry">重试失败任务</a-button>
+        <div v-if="canRetry" class="resume-actions">
+          <span v-if="snapshot.resume_ready">
+            已保存 {{ snapshot.saved_batches }} 批 · {{ snapshot.model_spec }}
+          </span>
+          <span v-else-if="snapshot.saved_batches">旧版本任务仅能复用可验证的批次</span>
+          <a-button type="primary" :loading="retrying" @click="retry">
+            {{ snapshot.resume_ready ? '继续结构化' : '重试失败任务' }}
+          </a-button>
+          <a-button :disabled="retrying" @click="restartOpen = true">重新结构化</a-button>
+          <RestructureExperimentModal
+            v-model:open="restartOpen"
+            :kb-id="kbId"
+            :file-id="fileId"
+            :source-sha256="snapshot.source_sha256"
+            :prefill-model="snapshot.model_spec || ''"
+            @submitted="refresh"
+          />
         </div>
       </template>
       <details v-if="inventory.length" :key="`inventory-${snapshot.revision_id}`" class="experiment-inventory">
@@ -83,6 +98,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { documentApi } from '@/apis/knowledge_api'
 import ExperimentReviewWorkspace from './ExperimentReviewWorkspace.vue'
+import RestructureExperimentModal from './RestructureExperimentModal.vue'
 import CanonicalExperimentWorkspace from './CanonicalExperimentWorkspace.vue'
 
 const props = defineProps({
@@ -93,6 +109,7 @@ const props = defineProps({
 const snapshot = ref(null)
 const loading = ref(false)
 const retrying = ref(false)
+const restartOpen = ref(false)
 const error = ref('')
 const canonical = ref(null)
 const paper = computed(() => {
@@ -204,6 +221,7 @@ const saveParameters = async (change) => {
 
 /** 重试携带当前正文版本，服务端再次校验权限。 */
 const retry = async () => {
+  if (retrying.value || !canRetry.value) return
   const retryRequest = ++retrySequence
   const kbId = String(props.kbId)
   const fileId = String(props.fileId)
@@ -226,6 +244,7 @@ const retry = async () => {
 
 watch(() => [props.kbId, props.fileId], () => {
   retrySequence += 1
+  restartOpen.value = false
   snapshot.value = null
   canonical.value = null
   canonicalError.value = ''
@@ -246,6 +265,7 @@ defineExpose({ canonicalRevisionId })
 <style scoped lang="less">
 .experiment-panel { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: auto; padding: 16px; color: var(--color-text); }
 .experiment-panel.is-draft { overflow: hidden; }
+.resume-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 .experiment-toolbar { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; font-weight: 600; }
 .experiment-panel > :deep(.ant-alert) { margin-bottom: 12px; }
 .experiment-inventory { flex-shrink: 0; margin-block: 8px 12px; padding: 8px 12px; border: 1px solid var(--gray-150); border-radius: 8px; overflow-wrap: anywhere; }

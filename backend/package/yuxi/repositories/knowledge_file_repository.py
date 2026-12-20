@@ -9,12 +9,15 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import DateTime, String, case, cast, func, literal, or_, select, union_all, update
+from sqlalchemy import DateTime, String, case, cast, delete, func, literal, or_, select, union_all, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from yuxi.permissions import ResourcePermission, ResourcePermissionDenied, require_knowledge_base_permission
 from yuxi.storage.postgres.manager import pg_manager
-from yuxi.storage.postgres.models_business import TaskRecord
-from yuxi.storage.postgres.models_knowledge import KnowledgeFile
+from yuxi.storage.postgres.models_business import TaskRecord, User
+from yuxi.storage.postgres.models_knowledge import KnowledgeBase, KnowledgeFile, KnowledgeParseCheckpoint
 from yuxi.services.model_usage import superseded_index_history
 from yuxi.utils import logger
 from yuxi.utils.datetime_utils import utc_now
@@ -55,6 +58,30 @@ def merge_usage_envelope(current, patch) -> dict | None:
     merged = merge_json_object(current, patch)
     merged.setdefault("schema_version", 1)
     return merged
+
+
+class ParseConflictError(ValueError):
+    """页面看到的文件或恢复版本已经变化。"""
+
+
+def parse_attempt_id(runtime):
+    """旧 OXR 回执没有尝试版本，用远端归属摘要提供首次乐观锁。"""
+    runtime = runtime or {}
+    if runtime.get("attempt_id"):
+        return runtime["attempt_id"]
+    if remote := runtime.get("oxr"):
+        return hashlib.sha256(json.dumps(remote, sort_keys=True).encode()).hexdigest()[:32]
+    return None
+
+
+def check_parse_version(status, runtime, expected_attempt_id, *, reparse):
+    """所有解析入口在提交和抢占时拒绝过期或缺失的恢复版本。"""
+    attempt = parse_attempt_id(runtime)
+    if attempt != expected_attempt_id or (expected_attempt_id and status != "error_parsing"):
+        raise ParseConflictError("解析进度已变化，请刷新后选择继续或重新解析")
+    remote = (runtime or {}).get("oxr")
+    if not reparse and remote and (not remote.get("remote_task_id") or remote.get("terminal_status") == "failed"):
+        raise ParseConflictError("OXR 提交结果不明或远端已失败，请确认后重新解析")
 
 
 class KnowledgeFileRepository:
@@ -151,6 +178,111 @@ class KnowledgeFileRepository:
             await session.flush()
             return True
 
+    async def require_parse_manager(self, session, kb_id, uid):
+        """执行前重新核对发起人的管理权限。"""
+        user = await session.scalar(select(User).where(User.uid == uid, User.is_deleted == 0))
+        kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id))
+        if not user or not kb or not user.department_id or user.role not in {"admin", "superadmin"}:
+            raise ResourcePermissionDenied("无权解析该知识库文件")
+        require_knowledge_base_permission(user, kb, ResourcePermission.MANAGE)
+
+    async def parse_versions(self, kb_id, file_ids):
+        """仅读取当前知识库文件的版本信息。"""
+        async with pg_manager.get_async_session_context() as session:
+            rows = (await session.execute(select(
+                KnowledgeFile.file_id, KnowledgeFile.status, KnowledgeFile.parse_runtime,
+            ).where(
+                KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id.in_(file_ids), KnowledgeFile.is_folder.is_not(True),
+            ))).all()
+        return rows
+
+    async def claim_parse(self, session, *, kb_id, file_id, allowed, expected, reparse, attempt_id, data):
+        """在文件行锁下切换解析尝试，只有主动重做能丢弃已有页。"""
+        record = await session.scalar(select(KnowledgeFile).where(
+            KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id, KnowledgeFile.is_folder.is_not(True),
+        ).with_for_update())
+        if record is None or record.status not in allowed:
+            raise ParseConflictError("文件正在处理或当前状态不允许解析")
+        check_parse_version(record.status, record.parse_runtime, expected, reparse=reparse)
+        if reparse:
+            await self.clear_parse_pages(session, kb_id, file_id)
+            record.parse_runtime = None
+        elif expected:
+            record.parse_runtime = {**record.parse_runtime, "attempt_id": attempt_id}
+        self._apply(record, self._sanitize_data(data), None)
+        await self._flush_parse(session)
+        return record
+
+    @staticmethod
+    async def _flush_parse(session):
+        """隔离错误参数中的远端编号和私有恢复输入。"""
+        try:
+            await session.flush()
+        except SQLAlchemyError as exc:
+            raise RuntimeError(f"解析状态保存失败（{type(exc).__name__}）") from None
+
+    async def parse_summaries(self, kb_id, file_ids):
+        """只返回本页文件的可续跑版本和已提交页数。"""
+        if not file_ids:
+            return {}
+        page = KnowledgeParseCheckpoint
+        stages = ("recognition", "review", "seam", "location", "final", "issue", "formula")
+        async with pg_manager.get_async_session_context() as session:
+            rows = await session.execute(select(
+                KnowledgeFile.file_id, KnowledgeFile.parse_runtime,
+                *(func.count().filter(page.stage == stage) for stage in stages),
+            ).outerjoin(page).where(
+                KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id.in_(file_ids),
+            ).group_by(KnowledgeFile.id))
+            summaries = {}
+            for file_id, runtime, *counts in rows:
+                attempt = parse_attempt_id(runtime)
+                if not attempt:
+                    continue
+                saved = dict(zip(stages, counts, strict=True))
+                summary = {"attempt_id": attempt, "stages": saved}
+                if remote := runtime.get("oxr"):
+                    state = "submitted" if remote.get("remote_task_id") else "unknown"
+                    if remote.get("terminal_status") == "failed":
+                        state = "failed"
+                    summary.update(oxr=state)
+                elif runtime.get("pdf"):
+                    summary.update(total=runtime["pdf"]["pages"], saved=saved["recognition"], reviewed=saved["review"])
+                summaries[file_id] = summary
+            return summaries
+
+    async def load_parse_pages(self, kb_id, file_id):
+        """仅读取当前文件的未发布回执。"""
+        page = KnowledgeParseCheckpoint
+        async with pg_manager.get_async_session_context() as session:
+            rows = await session.scalars(select(page).where(page.kb_id == kb_id, page.file_id == file_id))
+            return {(row.stage, row.page): row for row in rows}
+
+    async def save_parse_page(self, session, *, record, runtime, stage, page, input_hash, text):
+        """调用方已在租约事务锁定文件，首份回执与恢复输入一同生效。"""
+        if record.parse_runtime != runtime:
+            record.parse_runtime = runtime
+        values = {
+            "input_hash": input_hash, "response_text": text, "response_hash": hashlib.sha256(text.encode()).hexdigest(),
+            "task_id": record.processing_task_id, "attempt_id": runtime["attempt_id"],
+        }
+        statement = insert(KnowledgeParseCheckpoint).values(
+            kb_id=record.kb_id, file_id=record.file_id, stage=stage, page=page, **values,
+        )
+        try:
+            await session.execute(statement.on_conflict_do_update(
+                index_elements=["kb_id", "file_id", "stage", "page"], set_=values,
+            ))
+            await session.flush()
+        except SQLAlchemyError as exc:
+            # 异常参数中可能包含整页回复，不能进入文件错误、任务记录或日志。
+            raise RuntimeError(f"第 {page} 页解析进度保存失败（{type(exc).__name__}）") from None
+
+    async def clear_parse_pages(self, session, kb_id, file_id):
+        """与主动重做或正文指针发布同步清理。"""
+        page = KnowledgeParseCheckpoint
+        await session.execute(delete(page).where(page.kb_id == kb_id, page.file_id == file_id))
+
     async def update_parse_in_session(
         self, session, *, kb_id, file_id, task_id, owner, data
     ) -> KnowledgeFile | None:
@@ -167,7 +299,7 @@ class KnowledgeFileRepository:
             return None
         for key, value in self._sanitize_data(data).items():
             setattr(record, key, value)
-        await session.flush()
+        await self._flush_parse(session)
         return record
 
     @asynccontextmanager
@@ -361,11 +493,13 @@ class KnowledgeFileRepository:
             result = await session.execute(select(KnowledgeFile))
             return list(result.scalars().all())
 
-    async def get_by_file_id(self, file_id: str, *, kb_id: str | None = None) -> KnowledgeFile | None:
+    async def get_by_file_id(self, file_id: str, *, kb_id: str | None = None, parse_operator=None) -> KnowledgeFile | None:
         statement = select(KnowledgeFile).where(KnowledgeFile.file_id == file_id)
         if kb_id is not None:
             statement = statement.where(KnowledgeFile.kb_id == kb_id)
         async with pg_manager.get_async_session_context() as session:
+            if parse_operator is not None:
+                await self.require_parse_manager(session, kb_id, parse_operator)
             result = await session.execute(statement)
             return result.scalar_one_or_none()
 

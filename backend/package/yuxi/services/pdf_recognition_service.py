@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 import uuid
@@ -30,11 +31,13 @@ from yuxi.knowledge.parser.pdf_recognition_source import check_recognition_sourc
 from yuxi.knowledge.parser.pdf_structure import render_document
 from yuxi.knowledge.parser.result import ParsedDocument
 from yuxi.models.chat import ModelRequestError
+from yuxi.permissions import ResourcePermissionDenied
 from yuxi.services.model_usage import UsageAccount
 from yuxi.services.pdf_model_execution import (
     InvalidPdfModelResponse,
     PdfModelExecutor,
     PdfModelUnavailable,
+    content_digest,
     run_pdf_workers,
 )
 from yuxi.services.pdf_recognition_review_service import (
@@ -133,10 +136,27 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
             review_stage["failed_checks"].append("setup")
             logger.warning(f"{prefix} review=setup error={type(exc).__name__}")
 
+    page_prompt = "完整转写随附的当前一页原图，严格返回协议JSON。"
+    page_control = control if control and control.context else None
+    if page_control:
+        snapshot = {
+            "contract": 1, "pages": total, "source": await asyncio.to_thread(_pdf_digest, file_path),
+            "recognition": executor.resume_digest,
+            "prompt": content_digest([PROMPT_VERSION, RECOGNITION_PROMPT, page_prompt]),
+            "review": review_executor.resume_digest if review_executor else None,
+            "params": {
+                "pdf_parse_mode": "model", "document_recognition_model": model_spec,
+                "document_review_model": review_spec, "image_analysis_model": params.get("image_analysis_model", ""),
+            },
+        }
+        await page_control.prepare_pdf(snapshot)
+
     async def check_review(label, operation, *, document=None) -> None:
         """独立记录可选校对失败，保留本次已识别正文。"""
         try:
             changes = await operation
+        except ResourcePermissionDenied:
+            raise
         except (ValueError, OSError, PdfiumError, ModelRequestError, PdfModelUnavailable) as exc:
             reason = exc.reason if isinstance(exc, (InvalidRecognitionResponse, ModelRequestError)) else type(exc).__name__
             review_stage["failed_checks"].append(label)
@@ -172,7 +192,21 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
         except Exception:
             failure = PdfRecognitionError(page, "page_render_failed")
             raise failure from None
-        for attempt in (1, 2):
+        page_result = None
+        if page_control:
+            input_hash = content_digest([snapshot["source"], snapshot["recognition"], page, content_digest(image)])
+            cached = page_control.read_page("recognition", page, input_hash)
+            if cached:
+                try:
+                    page_result = normalize_recognition_page(cached, page)
+                except InvalidRecognitionResponse:
+                    pass
+                else:
+                    page_control.reused["recognition"] += 1
+                    record["reused"] = True
+                    executor.record_cache_hit("vision")
+        attempts = (1, 2) if page_result is None else ()
+        for attempt in attempts:
             if failure is not None:
                 raise failure
             if control:
@@ -197,7 +231,7 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
             started = time.monotonic()
             try:
                 response = await executor.request(
-                    "完整转写随附的当前一页原图，严格返回协议JSON。",
+                    page_prompt,
                     image,
                     system_prompt=RECOGNITION_PROMPT,
                     batch_id=f"page-{page}",
@@ -222,26 +256,8 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
                 if control:
                     await control.check_cancelled()
                 outcome["status"] = "completed"
-                record.update(
-                    status="blank" if page_result.metadata["blank"] else "completed",
-                    blank=page_result.metadata["blank"],
-                )
                 if not any(value is not None for value in outcome["stop_reasons"].values()):
                     record["warnings"].append("stop_reason_not_reported")
-                if page_result.diagnostics:
-                    record["warnings"].append("unclear_regions")
-                ignored_captions = page_result.metadata.get("ignored_caption_references")
-                if ignored_captions:
-                    record["warnings"].append("invalid_caption_reference")
-                    record["ignored_caption_references"] = ignored_captions
-                    logger.warning(
-                        f"{prefix} page={page} request_id={request_id} ignored_caption_references={ignored_captions}"
-                    )
-                logger.info(
-                    f"{prefix} page={page} status={record['status']} request_id={request_id}"
-                    f" attempt={attempt} elapsed_s={time.monotonic() - started:.2f}"
-                )
-                break
             except asyncio.CancelledError:
                 outcome["status"] = record["status"] = "cancelled"
                 raise
@@ -256,6 +272,21 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
                     record["status"] = "failed"
                     failure = PdfRecognitionError(page, reason, request_id)
                     raise failure from None
+            else:
+                # 写库失败必须向外传播，不能当作模型失败再次计费。
+                if page_control:
+                    await page_control.save_page("recognition", page, input_hash, response.text)
+                logger.info(
+                    f"{prefix} page={page} status=completed request_id={request_id}"
+                    f" attempt={attempt} elapsed_s={time.monotonic() - started:.2f}"
+                )
+                break
+        record.update(status="blank" if page_result.metadata["blank"] else "completed", blank=page_result.metadata["blank"])
+        if page_result.diagnostics:
+            record["warnings"].append("unclear_regions")
+        if ignored_captions := page_result.metadata.get("ignored_caption_references"):
+            record["warnings"].append("invalid_caption_reference")
+            record["ignored_caption_references"] = ignored_captions
         try:
             native = await read_native_page_async(file_path, page)
         except (PdfiumError, OSError, ValueError) as exc:
@@ -285,7 +316,10 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
         async with progress_lock:
             results[page] = page_result
             if control and control.context is not None:
-                await control.context.set_message(f"PDF 已处理 {len(results)}/{total} 页（当前第 {page} 页）")
+                await control.context.set_message(
+                    f"PDF 已处理 {len(results)}/{total} 页，复用识别 {control.reused['recognition']} 页、"
+                    f"校对 {control.reused['review']} 页，剩余 {total - len(results)} 页"
+                )
 
     await run_pdf_workers(range(1, total + 1), recognize, executor.concurrency)
 
@@ -374,6 +408,12 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
         stage["warnings"].append("incomplete_usage")
     result.metadata["model_recognition"] = stage
     return result
+
+
+def _pdf_digest(file_path):
+    """按本次实际读取的原件绑定恢复点。"""
+    with open(file_path, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 async def _resolve_figures(result, file_path, executor, pages, control, figure_context) -> dict:
@@ -465,13 +505,30 @@ async def _resolve_figures(result, file_path, executor, pages, control, figure_c
 
 async def _locate_page_figures(record, targets, image, executor, control) -> tuple[dict, dict]:
     """整页仅作为定位输入，按实际发送的请求记录用量与结局。"""
+    page = record["page"]
+    prompt = json.dumps(targets, ensure_ascii=False)
+    page_control = control if control and control.context else None
+    if page_control:
+        input_hash = content_digest([executor.resume_digest, page, FIGURE_LOCATION_PROMPT, prompt, content_digest(image)])
+        cached = page_control.read_page("location", page, input_hash)
+        if cached:
+            try:
+                boxes, failures = parse_figure_locations(cached, targets)
+            except InvalidRecognitionResponse:
+                pass
+            else:
+                if not failures:
+                    executor.record_cache_hit("vision")
+                    page_control.reused["location"] += 1
+                    record["location_reused"] = True
+                    return boxes, failures
     account = UsageAccount()
     request_id = uuid.uuid4().hex
     response = None
     reason = None
     try:
         response = await executor.request(
-            json.dumps(targets, ensure_ascii=False),
+            prompt,
             image,
             system_prompt=FIGURE_LOCATION_PROMPT,
             batch_id=f"figure-location-{record['page']}",
@@ -495,6 +552,9 @@ async def _locate_page_figures(record, targets, image, executor, control) -> tup
         reason, _ = _recognition_failure(exc)
         record["warnings"].append("figure_location_failed")
         boxes, failures = {}, dict.fromkeys(targets, reason)
+    else:
+        if page_control and not failures:
+            await page_control.save_page("location", page, input_hash, response.text)
 
     # 准入失败没有供应商调用。非文本响应仍保留供应商已报告的用量。
     if account.calls:

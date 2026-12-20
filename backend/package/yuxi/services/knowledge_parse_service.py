@@ -9,7 +9,20 @@ import re
 import time
 from typing import Any
 
-from yuxi.repositories.knowledge_file_repository import KnowledgeFileRepository
+from yuxi.repositories.knowledge_file_repository import KnowledgeFileRepository, ParseConflictError, check_parse_version
+
+
+class ParseCheckpointError(RuntimeError):
+    """恢复数据不可用时必须停止，禁止降级成可选校对失败。"""
+
+
+async def validate_parse_request(kb_id, file_ids, expected, *, reparse):
+    """在任务提交前拦截错误归属或过期的解析请求。"""
+    rows = await KnowledgeFileRepository().parse_versions(kb_id, file_ids)
+    if len(rows) != len(set(file_ids)):
+        raise ParseConflictError("解析文件已变化，请刷新后重试")
+    for file_id, status, runtime in rows:
+        check_parse_version(status, runtime, expected.get(file_id), reparse=reparse)
 
 
 class FileParseControl:
@@ -25,8 +38,99 @@ class FileParseControl:
         self.owner = owner or getattr(task_context, "worker_id", None)
         self.runtime = dict(runtime or {})
         self.file_claimed = False
+        self.operator_id = task_context.payload["operator_id"] if task_context else None
+        self.saved_pages = {}
+        self.reused = dict.fromkeys(("recognition", "review", "seam", "location", "final", "issue", "formula"), 0)
+        self.ocr_units = {}
         self.deadline = getattr(task_context, "deadline", None) or time.monotonic() + 1800
         self.executors: list = []
+
+    async def claim(self, *, allowed, expected, reparse, data):
+        """在文件操作锁内开始新尝试，保留续跑输入。"""
+        from yuxi.storage.postgres.manager import pg_manager
+
+        repo = KnowledgeFileRepository()
+        record = None
+
+        async def take(session, task):
+            """先锁任务，再以版本条件锁定文件。"""
+            nonlocal record
+            if task is not None:
+                if task.cancel_requested:
+                    raise asyncio.CancelledError("解析任务已取消")
+                await repo.require_parse_manager(session, self.kb_id, self.operator_id)
+            record = await repo.claim_parse(
+                session, kb_id=self.kb_id, file_id=self.file_id, allowed=allowed, expected=expected,
+                reparse=reparse, attempt_id=self.attempt_id, data=data,
+            )
+
+        if self.context:
+            await self.context.run_owned_transaction(take)
+        else:
+            if expected or self.task_id:
+                raise ValueError("继续解析需要有效任务上下文")
+            async with pg_manager.get_async_session_context() as session:
+                await take(session, None)
+        self.file_claimed = True
+        self.runtime = dict(record.parse_runtime or {})
+        return record
+
+    async def prepare_pdf(self, snapshot):
+        """实际文件和模型契约都相同时才加载上次未发布的页面。"""
+        if previous := self.runtime.get("pdf"):
+            self.saved_pages = await KnowledgeFileRepository().load_parse_pages(self.kb_id, self.file_id)
+            stages = {stage for stage, _ in self.saved_pages}
+            if "recognition" not in stages:
+                raise ValueError("未找到已保存的识别页，请重新解析")
+            # 首次校对服务不可用时没有任何校对成果，可以在原模型恢复后首次绑定。
+            if previous.get("review") is None and "review" not in stages:
+                previous = {**previous, "review": snapshot["review"]}
+            if previous != snapshot:
+                raise ValueError("原件或模型配置已变化，请恢复原配置后继续，或重新解析")
+        self.runtime = {"attempt_id": self.attempt_id, "pdf": snapshot}
+
+    async def prepare_ocr_review(self, snapshot, issue_ids):
+        """按同版疑点清单分配稳定序号，实际命中还要核对单条输入和回复。"""
+        self.ocr_units = {key: index for index, key in enumerate(sorted(issue_ids), 1)}
+        if len(self.ocr_units) != len(issue_ids):
+            raise ParseCheckpointError("OXR 校对问题编号重复，无法安全恢复")
+        if previous := self.runtime.get("ocr_review"):
+            if previous != snapshot:
+                raise ParseCheckpointError("OXR 校对模型、原文证据或规则已变化，请恢复原配置或重新解析")
+            self.saved_pages = await KnowledgeFileRepository().load_parse_pages(self.kb_id, self.file_id)
+            if not self.saved_pages:
+                raise ParseCheckpointError("OXR 校对进度缺失，请重新解析")
+        self.runtime = {**self.runtime, "ocr_review": snapshot}
+
+    def read_page(self, stage, page, input_hash):
+        """从已确认归属的同版回执中取出待重新校验的文本。"""
+        row = self.saved_pages.pop((stage, page), None)
+        if row and row.input_hash == input_hash and hashlib.sha256(row.response_text.encode()).hexdigest() == row.response_hash:
+            return row.response_text
+        return None
+
+    async def save_page(self, stage, page, input_hash, text):
+        """每个已验证的回执在独立的任务租约事务内提交。"""
+        repo = KnowledgeFileRepository()
+
+        async def save(session, task):
+            """阻止已取消、失权或撤权任务覆盖新页面。"""
+            if task.cancel_requested:
+                raise asyncio.CancelledError("解析任务已取消")
+            await repo.require_parse_manager(session, self.kb_id, self.operator_id)
+            record = await repo.update_parse_in_session(
+                session, kb_id=self.kb_id, file_id=self.file_id, task_id=self.task_id, owner=self.owner, data={},
+            )
+            if record is None:
+                raise asyncio.CancelledError("文件执行权已丢失")
+            await repo.save_parse_page(
+                session, record=record, runtime=self.runtime, stage=stage, page=page, input_hash=input_hash, text=text,
+            )
+
+        try:
+            await self.context.run_owned_transaction(save)
+        except Exception as exc:
+            raise ParseCheckpointError(f"解析进度保存失败（{type(exc).__name__}）") from None
 
     def register_executor(self, executor) -> None:
         """登记本次解析用到的模型执行器，失败路径据此取得已发生的用量。"""
@@ -58,7 +162,9 @@ class FileParseControl:
             if not live or cancelled:
                 raise asyncio.CancelledError("Task was cancelled or lease lost")
         if self.file_claimed:
-            record = await KnowledgeFileRepository().get_by_file_id(self.file_id)
+            record = await KnowledgeFileRepository().get_by_file_id(
+                self.file_id, kb_id=self.kb_id, parse_operator=self.operator_id,
+            )
             if (record is None or record.kb_id != self.kb_id or record.status != "parsing"
                     or record.processing_task_id != self.task_id or record.processing_owner != self.owner):
                 raise asyncio.CancelledError("File processing owner was lost")
@@ -74,12 +180,19 @@ class FileParseControl:
         await self.check_cancelled()
         return dict(self.runtime)
 
-    async def save_checkpoint(self, data: dict) -> None:
+    async def save_checkpoint(self, data: dict, *, submitting=False) -> None:
         """在现有任务lease事务内持久化远程ID。"""
         # 只记录已发生的远端副作用，取消不能丢掉已知任务编号；lease仍需有效。
         repo = KnowledgeFileRepository()
+        if self.context:
+            data = {**data, "attempt_id": self.attempt_id}
         if self.task_id and self.owner:
             async def operation(session, task):
+                """上传前检查取消，已取得的远端编号在有效租约内优先保留。"""
+                if submitting and task.cancel_requested:
+                    raise asyncio.CancelledError("解析任务已取消")
+                if self.context:
+                    await repo.require_parse_manager(session, self.kb_id, self.operator_id)
                 record = await repo.update_parse_in_session(
                     session, kb_id=self.kb_id, file_id=self.file_id,
                     task_id=self.task_id, owner=self.owner, data={"parse_runtime": data},
@@ -116,12 +229,15 @@ class FileParseControl:
         async def operation(session, task):
             if task.cancel_requested:
                 raise asyncio.CancelledError("Task was cancelled")
+            await repo.require_parse_manager(session, self.kb_id, self.operator_id)
             record = await repo.update_parse_in_session(
                 session, kb_id=self.kb_id, file_id=self.file_id,
                 task_id=self.context.task_id, owner=self.context.worker_id, data=data,
             )
             if record is None:
                 raise asyncio.CancelledError("File processing owner was lost")
+            if data.get("status") == "parsed":
+                await repo.clear_parse_pages(session, self.kb_id, self.file_id)
             if figure_task:
                 from yuxi.repositories.task_repository import TaskRepository
 

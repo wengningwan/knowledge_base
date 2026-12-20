@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from yuxi.knowledge.adsorption_contract import STRUCTURE_PROMPT_VERSION, STRUCTURE_VERSION
-from yuxi.permissions import ResourcePermission, require_knowledge_base_permission
+from yuxi.permissions import ResourcePermission, ResourcePermissionDenied, require_knowledge_base_permission
 from yuxi.repositories.knowledge_file_repository import merge_usage_envelope
 from yuxi.storage.postgres.models_business import User
 from yuxi.storage.postgres.models_knowledge import (
@@ -39,6 +40,8 @@ class KnowledgeStructureRepository:
         kb = await session.scalar(select(KnowledgeBase).where(KnowledgeBase.kb_id == kb_id))
         if user is None or kb is None:
             raise StructureNotFoundError("用户或知识库不存在")
+        if permission == ResourcePermission.MANAGE and (not user.department_id or user.role not in {"admin", "superadmin"}):
+            raise ResourcePermissionDenied("无权管理该知识库")
         require_knowledge_base_permission(user, kb, permission)
         statement = select(KnowledgeFile).where(
             KnowledgeFile.kb_id == kb_id, KnowledgeFile.file_id == file_id, KnowledgeFile.is_folder.is_(False),
@@ -132,12 +135,19 @@ class KnowledgeStructureRepository:
             session, kb_id=revision.kb_id, file_id=revision.file_id, uid=uid,
             permission=ResourcePermission.MANAGE, lock=lock,
         )
-        if record.markdown_file != revision.markdown_file:
+        if record.status not in {"indexed", "done"} or record.markdown_file != revision.markdown_file:
             raise StructureConflictError("正文已变化，本次实验抽取已失效")
         latest = await self.latest(session, kb_id=revision.kb_id, file_id=revision.file_id)
         if latest.revision_id != revision.revision_id:
             raise StructureConflictError("已有更新的实验抽取版本")
         return revision, record
+
+    async def flush_extraction(self, session):
+        """在含有模型回执的写入边界隔离数据库错误参数。"""
+        try:
+            await session.flush()
+        except SQLAlchemyError as exc:
+            raise RuntimeError(f"实验抽取结果保存失败（{type(exc).__name__}）") from None
 
     async def save_result(self, session, *, task_id, uid, result, model_usage=None):
         """只在有效 Task lease 内保存完整草稿，等待任务终态提交；用量记录与草稿同一事务写入。"""
@@ -158,21 +168,27 @@ class KnowledgeStructureRepository:
             revision_id=task_id, card_index=index, content=card,
         ) for index, card in enumerate(result["cards"]))
         # 保存候选和任务成功分属两个事务，终态落定前仍可能被取消。
-        revision.coverage = {**result["coverage"], "canonical": result["canonical"],
-                             "stage_results": (revision.coverage or {}).get("stage_results", {})}
+        revision.coverage = {
+            **result["coverage"], "canonical": result["canonical"],
+            **{k: v for k, v in (revision.coverage or {}).items() if k in {"resume_input", "stage_results"}},
+        }
         if model_usage is not None:
             revision.model_usage = model_usage
         revision.schema_version = result["schema_version"]
         revision.prompt_version = result["prompt_version"]
         revision.updated_at = utc_now()
-        await session.flush()
+        await self.flush_extraction(session)
 
-    async def save_extraction_progress(self, session, *, task_id, uid, inventory=None, checkpoint=None):
+    async def save_extraction_progress(
+        self, session, *, task_id, uid, inventory=None, checkpoint=None, resume_input=None,
+    ):
         """在当前 Task lease 内保存清单或一份通过验证的请求结果。"""
         revision, _file = await self.require_input(session, task_id=task_id, uid=uid, lock=True)
         if revision.status != "pending":
             raise StructureConflictError("实验草稿已结束")
         coverage = dict(revision.coverage or {})
+        if resume_input is not None:
+            coverage["resume_input"] = resume_input
         if inventory is not None:
             coverage["experiment_inventory"] = inventory
         if checkpoint is not None:
@@ -180,6 +196,7 @@ class KnowledgeStructureRepository:
             coverage["stage_results"] = {**coverage.get("stage_results", {}), key: value}
         revision.coverage = coverage
         revision.updated_at = utc_now()
+        await self.flush_extraction(session)
 
     async def finish_success(self, session, task, result):
         """与 Task success 同事务把已保存候选标记为机器草稿。"""
@@ -192,9 +209,12 @@ class KnowledgeStructureRepository:
             or not (revision.coverage or {}).get("canonical")
         ):
             raise ValueError("实验任务没有保存完整抽取结果")
-        revision.coverage = {key: value for key, value in revision.coverage.items() if key != "stage_results"}
+        revision.coverage = {
+            key: value for key, value in revision.coverage.items() if key not in {"stage_results", "resume_input"}
+        }
         revision.status = "draft"
         revision.updated_at = utc_now()
+        await self.flush_extraction(session)
 
     async def finish_failure(self, session, task, error):
         """随 Task 终态收敛失败或取消，保留真实失败原因。"""

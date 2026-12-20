@@ -49,6 +49,20 @@ def content_digest(value) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def resume_model_digest(model_spec: str) -> str:
+    """按实际部署、路由和生成配置绑定回执，允许同一服务更换鉴权密钥。"""
+    from yuxi.models.providers.cache import model_cache
+
+    info = model_cache.get_model_info(model_spec)
+    if info is None or info.model_type != "chat" or not info.provider_id or not info.model_id:
+        raise PdfModelUnavailable("原模型已不可用，请检查模型配置或重新执行")
+    headers = {key: value for key, value in info.headers.items() if key.lower() not in {"authorization", "x-api-key"}}
+    return content_digest([
+        info.provider_id, info.provider_type, info.base_url, info.model_id, headers,
+        info.extra, info.request_body_overrides, info.supports_image_input, info.include_user_uid,
+    ])
+
+
 def _account_stats(account: UsageAccount) -> dict:
     """记账对象的快照沿用执行器对外的键名，正常返回数由结局推导。"""
     data = account.snapshot()
@@ -82,11 +96,12 @@ return 1
 class PdfModelExecutor:
     """同端点模型跨文件共享额度；请求持续期间续租，不设置请求时限。"""
 
-    def __init__(self, model_spec, *, control=None, stage="review", model=None):
+    def __init__(self, model_spec, *, control=None, stage="review"):
         self.model_spec = model_spec
         self.control = control
         self.stage = stage
-        self.model = model
+        self.model = None
+        self.resume_digest = None
         self.concurrency = 2
         self.vision_calls = 0
         self.provider_type = None
@@ -128,7 +143,7 @@ class PdfModelExecutor:
     def unknown_usage_requests(self) -> int:
         return self.total.unknown_usage_requests
 
-    async def initialize(self):
+    async def initialize(self, *, max_tokens=None):
         """读取有效并发配置，PDF请求显式关闭SDK固定超时与自动重试。"""
         from yuxi.config.options import document_model_concurrency_policy
         from yuxi.models.chat import select_model
@@ -136,8 +151,15 @@ class PdfModelExecutor:
         async with document_model_concurrency_policy() as limit:
             self.concurrency = limit
         if self.model is None:
-            self.model = select_model(self.model_spec, timeout=None, max_retries=0, safe_error_logging=True)
-        self._configuration()
+            # 同步构造客户端前后比对配置，避免把变更后的端点与先前的回执绑定。
+            digest = resume_model_digest(self.model_spec)
+            options = {"max_tokens": max_tokens} if max_tokens is not None else {}
+            model = select_model(self.model_spec, timeout=None, max_retries=0, safe_error_logging=True, **options)
+            self._configuration()
+            if digest != resume_model_digest(self.model_spec):
+                raise PdfModelUnavailable("模型配置已变化，请重试")
+            self.model = model
+            self.resume_digest = digest
         return self
 
     async def request(

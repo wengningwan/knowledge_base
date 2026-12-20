@@ -58,7 +58,7 @@ async def published_usage_envelope(repo, file_id: str, kb_id: str, attempt_id: s
         history = superseded_index_history(previous_usage)
         if history:
             model_usage["index_history"] = history
-        for key in ("last_unpublished_parse", "graph_history"):
+        for key in ("last_unpublished_parse", "parse_history", "graph_history"):
             if previous_usage.get(key):
                 model_usage[key] = previous_usage[key]
         return model_usage
@@ -281,7 +281,7 @@ class KnowledgeBase(ABC):
         self, kb_id: str, file_id: str, operator_id: str | None = None, *,
         additional_params: dict[str, Any], processing_task_id: str | None = None,
         processing_owner: str | None = None, task_context=None, reparse: bool = False,
-        auto_index_enabled: bool = False,
+        auto_index_enabled: bool = False, parse_params: dict | None = None, expected_attempt_id: str | None = None,
     ) -> dict:
         """生成同次解析的正文和附属产物，持有owner的任务才能发布。"""
         import uuid
@@ -291,7 +291,7 @@ class KnowledgeBase(ABC):
             FileParseControl, cleanup_unpublished_attempt, save_parse_bundle,
         )
         from yuxi.services.ocr_service import parse_document_result
-        from yuxi.services.model_usage import unpublished_parse
+        from yuxi.services.model_usage import superseded_parse_history, unpublished_parse
         from yuxi.storage.minio import get_minio_client
 
         attempt_id = uuid.uuid4().hex
@@ -315,15 +315,18 @@ class KnowledgeBase(ABC):
             }
             if operator_id:
                 claim["updated_by"] = operator_id
-            record = await repo.update_fields_if_status(
-                kb_id=kb_id, file_id=file_id, allowed_statuses=allowed, data=claim,
+            if parse_params:
+                if expected_attempt_id and not reparse:
+                    raise ValueError("继续解析不能修改参数")
+                claim["processing_params"] = sanitize_processing_params(
+                    resolve_processing_params(additional_params, previous.get("processing_params"), parse_params),
+                    file_type=previous.get("file_type"),
+                )
+            record = await control.claim(
+                allowed=allowed, expected=expected_attempt_id, reparse=reparse, data=claim,
             )
-            if record is None:
-                raise ValueError("文件正在处理或当前状态不允许解析")
             file_meta = self._file_record_to_meta(record)
             control.filename = str(file_meta.get("filename") or file_meta.get("original_filename") or file_id)
-            control.file_claimed = True
-            control.runtime = dict(getattr(record, "parse_runtime", None) or {})
 
         try:
             file_path = file_meta.get("minio_url") or file_meta.get("path")
@@ -333,6 +336,17 @@ class KnowledgeBase(ABC):
                 kb_additional_params=additional_params,
                 file_processing_params=file_meta.get("processing_params"),
             )
+            if expected_attempt_id and not reparse:
+                if remote := control.runtime.get("oxr"):
+                    if file_meta["file_type"] not in {"pdf", "png", "jpg", "jpeg"}:
+                        raise ValueError("OXR 进度与原文件不匹配，请重新解析")
+                    params.update(remote.get("params") or {})
+                    params.update(pdf_parse_mode="ocr", ocr_engine="oxr_ocr")
+                else:
+                    pinned = (control.runtime.get("pdf") or {}).get("params") or {}
+                    if file_meta["file_type"] != "pdf" or pinned.get("pdf_parse_mode") != "model":
+                        raise ValueError("解析进度与文件不匹配，请重新解析")
+                    params.update(pinned)
             params["image_bucket"] = get_minio_client().KB_BUCKETS["images"]
             params["image_prefix"] = f"{kb_id}/kb-images/{file_id}/{attempt_id}"
             params["_defer_figure_analysis"] = task_context is not None and os.path.splitext(str(file_path).split("?", 1)[0])[1].lower() == ".pdf"
@@ -345,6 +359,16 @@ class KnowledgeBase(ABC):
                 figure_job_id = uuid.uuid4().hex
                 figure_stage["task_id"] = figure_job_id
             result.metadata["auto_index_enabled"] = auto_index_enabled
+            if expected_attempt_id and not reparse:
+                counts = control.reused
+                if control.runtime.get("oxr"):
+                    reused = f"续查原 OXR 任务，复用校对 {counts['issue']} 项、公式草稿 {counts['formula']} 项"
+                else:
+                    reused = (
+                        f"复用识别 {counts['recognition']} 页、校对 {counts['review']} 页、跨页接续 {counts['seam']} 处、"
+                        f"图位定位 {counts['location']} 页、终审 {counts['final']} 页"
+                    )
+                await task_context.set_message(f"{reused}，正在保存解析结果")
             markdown_url, assets_url = await save_parse_bundle(kb_id, file_id, attempt_id, result, control)
             figure_task = None
             if figure_job_id:
@@ -384,6 +408,8 @@ class KnowledgeBase(ABC):
                     logger.warning(f"[pdf_figures] 投递待重试 task_id={figure_task['id']} error={type(exc).__name__}")
             published_meta = await self._load_file_meta(kb_id, file_id)
             published_meta["review_status"] = result.metadata.get("review_status", "not_requested")
+            if control.runtime.get("pdf") or control.runtime.get("oxr"):
+                published_meta["reused"] = control.reused
             return published_meta
         except (Exception, asyncio.CancelledError) as exc:
             await cleanup_unpublished_attempt(kb_id, file_id, attempt_id)
@@ -396,7 +422,9 @@ class KnowledgeBase(ABC):
                     control.usage_snapshot(), attempt_id=attempt_id,
                     status="cancelled" if cancelled else "failed", reason=error, ended_at=utc_isoformat(),
                 )
-                patch = {"schema_version": 1, "last_unpublished_parse": unpublished}
+                patch = {
+                    "schema_version": 1, "last_unpublished_parse": unpublished, "parse_history": superseded_parse_history,
+                }
             except Exception as usage_exc:
                 logger.warning(f"[model_usage] file_id={file_id} unpublished_snapshot_failed error={type(usage_exc).__name__}")
             published = await repo.update_fields_if_status(

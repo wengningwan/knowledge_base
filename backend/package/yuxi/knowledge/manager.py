@@ -594,6 +594,8 @@ class KnowledgeBaseManager:
         task_context=None,
         reparse: bool = False,
         auto_index_enabled: bool = False,
+        parse_params: dict | None = None,
+        expected_attempt_id: str | None = None,
     ) -> dict:
         """Parse file to Markdown"""
         config = await self.get_kb_config(kb_id)
@@ -610,6 +612,8 @@ class KnowledgeBaseManager:
                 task_context=task_context,
                 reparse=reparse,
                 auto_index_enabled=auto_index_enabled,
+                parse_params=parse_params,
+                expected_attempt_id=expected_attempt_id,
             ),
         )
 
@@ -858,15 +862,21 @@ class KnowledgeBaseManager:
         creator_uids = [record.created_by for record in records if getattr(record, "created_by", None)]
         from yuxi.repositories.user_repository import UserRepository
 
-        child_counts, creators = await asyncio.gather(
+        child_counts, creators, resumes = await asyncio.gather(
             repo.count_children_by_parent_ids(kb_id=kb_id, parent_ids=folder_ids),
             UserRepository().list_by_uids(creator_uids),
+            repo.parse_summaries(kb_id, [
+                row.file_id for row in records if not row.is_folder and row.status in {"parsing", "error_parsing"}
+            ]),
         )
         creators = {user.uid: user for user in creators}
         items = [
             self._file_record_list_item(record, child_counts, creators.get(getattr(record, "created_by", None)))
             for record in records
         ]
+        for item in items:
+            if item["file_id"] in resumes:
+                item["parse_resume"] = resumes[item["file_id"]]
         normalize_path_prefix = getattr(repo, "_normalize_path_prefix", lambda value: value or "")
 
         result = {

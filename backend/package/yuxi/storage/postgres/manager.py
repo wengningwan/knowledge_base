@@ -25,7 +25,7 @@ from yuxi.utils.singleton import SingletonMeta
 
 AGENT_RUN_TERMINAL_STATUS_SQL = ", ".join(f"'{status}'" for status in AGENT_RUN_TERMINAL_STATUSES)
 BUSINESS_SCHEMA_VERSION = 10
-KNOWLEDGE_SCHEMA_VERSION = 7
+KNOWLEDGE_SCHEMA_VERSION = 8
 SCHEMA_VERSION_TABLE = "yuxi_schema_migrations"
 MESSAGE_STAR_RATING_SCHEMA_STATEMENTS = (
     """
@@ -667,6 +667,13 @@ class PostgresManager(metaclass=SingletonMeta):
             await conn.run_sync(BusinessBase.metadata.drop_all)
             await conn.run_sync(KnowledgeBase.metadata.drop_all)
         logger.info("PostgreSQL tables dropped")
+
+    async def upgrade_knowledge_schema_v7_to_v8(self) -> None:
+        """为已有知识库幂等创建单页解析恢复表。"""
+        self._check_initialized()
+        table = KnowledgeBase.metadata.tables["knowledge_parse_checkpoints"]
+        async with self.async_engine.begin() as conn:
+            await conn.run_sync(table.create, checkfirst=True)
 
     async def ensure_knowledge_schema(self):
         """确保知识库 schema 包含所有必要字段"""

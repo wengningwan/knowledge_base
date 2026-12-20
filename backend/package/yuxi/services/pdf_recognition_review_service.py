@@ -19,7 +19,7 @@ from yuxi.knowledge.parser.pdf_recognition import (
 from yuxi.knowledge.parser.pdf_recognition_source import matches_source_formula
 from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction, preserves_protected
 from yuxi.models.chat import ModelRequestError
-from yuxi.services.pdf_model_execution import InvalidPdfModelResponse
+from yuxi.services.pdf_model_execution import InvalidPdfModelResponse, content_digest
 from yuxi.utils.logging_config import logger
 
 TEXT_KINDS = {"text", "title", "caption", "table", "formula"}
@@ -73,13 +73,12 @@ async def review_recognition_page(file_path, page, image, document, executor) ->
     """在一次请求中对照整页及两栏放大图核对初稿和程序登记的疑点。"""
     left = await render_pdf_region_async(file_path, page, [0, 0, 0.53, 1], scale=5)
     right = await render_pdf_region_async(file_path, page, [0.47, 0, 1, 1], scale=5)
+    prompt = json.dumps(
+        {"blocks": _review_blocks(document.blocks), "targets": _source_review_targets(document.reviews)},
+        ensure_ascii=False,
+    )
     return await _request_review(
-        executor,
-        json.dumps(
-            {"blocks": _review_blocks(document.blocks), "targets": _source_review_targets(document.reviews)},
-            ensure_ascii=False,
-        ),
-        [image, left, right], system_prompt=PAGE_REVIEW_PROMPT, batch_id=f"review-page-{page}", group="page",
+        executor, prompt, [image, left, right], system_prompt=PAGE_REVIEW_PROMPT, page=page, group="page",
         apply=lambda text: _apply_page_review(document, page, text),
     )
 
@@ -94,7 +93,7 @@ async def review_recognition_seam(file_path, left_page, left, right, executor) -
         executor,
         json.dumps(_review_blocks([previous, current]), ensure_ascii=False),
         [await render_pdf_region_async(file_path, page, [0, 0, 1, 1]) for page in (left_page, left_page + 1)],
-        system_prompt=SEAM_REVIEW_PROMPT, batch_id=f"review-seam-{left_page}", group="seam", apply=_validate_seam,
+        system_prompt=SEAM_REVIEW_PROMPT, page=left_page, group="seam", apply=_validate_seam,
     )
     if seam is None:
         return 0
@@ -139,7 +138,7 @@ async def review_recognition_final(file_path, page, blocks, context, targets, jo
             "targets": prompt_targets, "joins": prompt_joins,
         }, ensure_ascii=False),
         [await render_pdf_region_async(file_path, number, box, scale=scale) for number, box, scale in regions],
-        system_prompt=FINAL_REVIEW_PROMPT, batch_id=f"review-final-{page}", group="final",
+        system_prompt=FINAL_REVIEW_PROMPT, page=page, group="final",
         apply=lambda text: _validate_final_review(page, blocks, targets, joins, text),
     )
 
@@ -303,8 +302,26 @@ def collect_recognition_uncertainties(document) -> None:
     ]
 
 
-async def _request_review(executor, prompt, images, *, system_prompt, batch_id, apply, group=None):
-    """复用原图和输入，针对协议错误或暂时请求失败重试一次；协议失败回报给执行器，计入未通过校验。"""
+async def _request_review(executor, prompt, images, *, system_prompt, page, apply, group):
+    """按本次草稿和有序原图重验回执，跨页接续以左页编号定位。"""
+    batch_id = f"review-{group}-{page}"
+    stage = "review" if group == "page" else group
+    control = executor.control if executor.control and executor.control.context else None
+    if control:
+        input_hash = content_digest([
+            executor.resume_digest, page, system_prompt, prompt, [content_digest(item) for item in images],
+        ])
+        cached = control.read_page(stage, page, input_hash)
+        if cached:
+            try:
+                result = apply(cached)
+            except InvalidRecognitionResponse:
+                pass
+            else:
+                if group != "final" or not result[2]:
+                    executor.record_cache_hit("vision", group=group)
+                    control.reused[stage] += 1
+                    return result
     for attempt in (1, 2):
         response = None
         try:
@@ -313,7 +330,7 @@ async def _request_review(executor, prompt, images, *, system_prompt, batch_id, 
             )
             if response.truncated:
                 raise InvalidRecognitionResponse("response_truncated")
-            return apply(response.text)
+            result = apply(response.text)
         except (InvalidRecognitionResponse, InvalidPdfModelResponse, ModelRequestError) as exc:
             if response is not None and not response.truncated:
                 executor.reject(response)
@@ -327,6 +344,11 @@ async def _request_review(executor, prompt, images, *, system_prompt, batch_id, 
                 raise
             if isinstance(exc, (InvalidRecognitionResponse, InvalidPdfModelResponse)):
                 system_prompt += "\n请重新完成本次核对，严格按上述字段和类型输出一个完整 JSON 对象。"
+        else:
+            # 终审的 unverified 表示本页未核实，不能把未完成的检查当成可复用结果。
+            if control and (group != "final" or not result[2]):
+                await control.save_page(stage, page, input_hash, response.text)
+            return result
 
 
 def _validate_seam(text: str) -> dict | None:

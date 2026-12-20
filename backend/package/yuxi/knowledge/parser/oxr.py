@@ -104,12 +104,28 @@ class OXRParser(BaseDocumentProcessor):
                     and remote.get("source_hash") == source_hash
                     and remote.get("server_url_fingerprint") == fingerprint
                 )
+                if "oxr" in checkpoint and not can_resume:
+                    raise self._error("OXR 原件或服务已变化，或远端任务不可继续，请确认后重新解析", "resume_conflict")
+                resolved = {key: options[key] for key in (
+                    "document_review_model", "document_review_vision_final_authority", "image_analysis_model",
+                ) if key in options}
+                if can_resume and "params" not in remote and control and control.context:
+                    # 旧编号首次续查时固定实际生效的模型，后续继续不受默认值变更影响。
+                    checkpoint["oxr"] = {**remote, "params": resolved}
+                    await control.save_checkpoint(checkpoint)
                 async with httpx.AsyncClient(follow_redirects=False) as client:
                     # 远端调用的起止时刻随元数据留给模型用量记录；恢复任务时沿用首次提交的时刻。
                     started_at = remote.get("started_at") if isinstance(remote.get("started_at"), str) else None
                     if not can_resume:
                         await self._check(control)
                         started_at = utc_isoformat()
+                        remote = {
+                            "source_hash": source_hash, "server_url_fingerprint": fingerprint,
+                            "started_at": started_at, "params": resolved,
+                        }
+                        if control is not None and control.context:
+                            # 上传已送达但本地未收到编号时，下一次只能由管理者明确选择重新提交。
+                            await control.save_checkpoint({**checkpoint, "oxr": remote}, submitting=True)
                         with path.open("rb") as source:
                             mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
                             files = [("file", (path.name, source, mime))]
@@ -126,12 +142,7 @@ class OXRParser(BaseDocumentProcessor):
                         remote_task_id = submitted.get("task_id") if isinstance(submitted, dict) else None
                         if not isinstance(remote_task_id, str) or not remote_task_id or len(remote_task_id) > 512:
                             raise self._error("OXR 提交响应缺少有效 task_id", "invalid_response")
-                        checkpoint["oxr"] = {
-                            "remote_task_id": remote_task_id,
-                            "source_hash": source_hash,
-                            "server_url_fingerprint": fingerprint,
-                            "started_at": started_at,
-                        }
+                        checkpoint["oxr"] = {**remote, "remote_task_id": remote_task_id}
                         if control is not None:
                             # 已知提交编号先落地；取消只阻止后续查询和发布。
                             save = asyncio.create_task(control.save_checkpoint(checkpoint))
@@ -184,10 +195,9 @@ class OXRParser(BaseDocumentProcessor):
                             if control is not None:
                                 checkpoint["oxr"]["terminal_status"] = "failed"
                                 await control.save_checkpoint(checkpoint)
-                            detail = str(data.get("error") or body.get("message") or "未返回失败原因")
-                            raise self._error(f"OXR 解析失败: {detail}", "remote_failed")
+                            raise self._error("OXR 远端解析失败，请检查服务后重新解析", "remote_failed")
                         if status not in {"queuing", "processing"}:
-                            raise self._error(f"OXR 返回未知状态: {status[:80]}", "invalid_status")
+                            raise self._error("OXR 返回未知状态，请稍后继续查询", "invalid_status")
                         await self._pause(deadline, control)
         except TimeoutError as exc:
             raise self._error("OXR 等待超过本地任务期限，远端任务未取消", "deadline_exceeded") from exc
@@ -215,9 +225,9 @@ class OXRParser(BaseDocumentProcessor):
         except ValueError as exc:
             raise self._error("OXR 响应不是 JSON", "invalid_response") from exc
         if not isinstance(body, dict) or body.get("code") != 0:
-            code = body.get("code") if isinstance(body, dict) else None
-            detail = str(body.get("message", "未返回错误详情")) if isinstance(body, dict) else "响应不是对象"
-            raise self._error(f"OXR 业务错误 code={code}: {detail}", "remote_error")
+            # 远端错误详情可能回显原文或任务编号。
+            action = "提交结果无法确认，请核实远端状态" if files else "无法查询原任务，请确认服务和任务是否可用"
+            raise self._error(f"OXR {action}", "remote_error")
         return body
 
     async def _pause(self, deadline, control) -> None:

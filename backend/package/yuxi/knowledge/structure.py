@@ -79,9 +79,9 @@ from yuxi.knowledge.table_observations import (
     table_named_in_sources,
     table_rows,
 )
-from yuxi.models.chat import ModelRequestError, select_model
+from yuxi.models.chat import ModelRequestError
 from yuxi.services.model_usage import UsageAccount
-from yuxi.services.pdf_model_execution import InvalidPdfModelResponse, PdfModelExecutor, run_pdf_workers
+from yuxi.services.pdf_model_execution import InvalidPdfModelResponse, PdfModelExecutor, content_digest, run_pdf_workers
 from yuxi.utils.datetime_utils import utc_now
 from yuxi.utils.logging_config import logger
 
@@ -328,7 +328,7 @@ class InvalidPaperStageAnswer(ValueError):
 
 
 async def extract_paper_record(
-    markdown: str, *, file_id: str, source_hash: str, model_spec: str, parse_assets: dict | None, chunks: list[dict],
+    markdown: str, *, file_id: str, source_hash: str, executor: PdfModelExecutor, parse_assets: dict | None, chunks: list[dict],
     reuse_batches: bool, control,
 ) -> dict:
     """建立原文索引和共用目录，按实验读卡，再按差额复核。"""
@@ -343,10 +343,6 @@ async def extract_paper_record(
     quantities, sample_axes, table_grids, source_check, source_index = await asyncio.to_thread(
         scan_paper_sources, primary_refs, sources,
     )
-    model = select_model(model_spec, safe_error_logging=True, timeout=None, max_tokens=12000, max_retries=0)
-    executor = await PdfModelExecutor(
-        model_spec, control=control, stage="paper_structure", model=model,
-    ).initialize()
     audit_usage, audit_slots = {}, asyncio.Condition()
     submissions = PaperSubmissions()
 
@@ -1935,31 +1931,33 @@ async def _request_stage(
     usage_group = stage.split("-", 1)[0]
     source_ids = {source["evidence_id"] for item in payload["sources"]
                   for source in (item, *item.get("provenance_segments", ()))}
-    cache_key = executor.cache_key(
-        {"kb_id": control.kb_id, "file_id": control.file_id, "source_hash": source_hash,
-         "prompt_version": STRUCTURE_PROMPT_VERSION, "stage": stage},
-        {"system": system, "request": payload},
-    )
+    # 自动纠错只改变当次重试提示。持久键按原始批次计算，提交位置沿用成功尝试。
+    cache_key = content_digest([control.input_digest, stage, system, payload])
     await control.check_cancelled()
-    cached = None
-    if reuse_batches and cache_key:
-        cached = control.stage_results.get(cache_key) or await executor.read_cache(cache_key)
-    if cached is not None:
+    saved = control.saved_batch(cache_key, stage) if reuse_batches else None
+    if reuse_batches and not saved and control.has_legacy_batches:
+        legacy_key = executor.cache_key(
+            {"kb_id": control.kb_id, "file_id": control.file_id, "source_hash": source_hash,
+             "prompt_version": STRUCTURE_PROMPT_VERSION, "stage": stage},
+            {"system": system, "request": payload},
+        )
+        if legacy_key in control.stage_results:
+            saved = f"{stage}:cache", control.stage_results[legacy_key]
+    if saved is not None:
+        batch, cached = saved
         try:
             result, notices = validate_stage_answer(
-                deepcopy(cached), stage, schema, source_ids, payload, sources, submission_batch=f"{stage}:cache",
+                deepcopy(cached), stage, schema, source_ids, payload, sources, submission_batch=batch,
                 submissions=submissions,
             )
         except (RecursionError, ValueError, TypeError, KeyError):
             pass
         else:
             if not notices:
-                submissions.capture(f"{stage}:cache", cached, source_ids)
+                submissions.capture(batch, cached, source_ids)
                 executor.record_cache_hit("text", group=usage_group)
                 if usage_group == "audit":
                     audit_usage[stage]["cache_hit"] = True
-                if cache_key not in control.stage_results:
-                    await control.publish_inventory(checkpoint=(cache_key, cached))
                 return result, notices
     audit = audit_usage.get(stage)
     account = UsageAccount() if audit is not None else None
@@ -2023,9 +2021,8 @@ async def _request_stage(
             submissions.failed[f"{stage}:{attempt}"] = problem
             system += f"\n上次阶段响应未通过校验（{problem}）。请完整返回本阶段 JSON。"
             continue
-        if cache_key and not notices and not response.truncated:
-            await executor.store_validated(cache_key, response_json)
-            await control.publish_inventory(checkpoint=(cache_key, response_json))
+        if not notices and not response.truncated:
+            await control.save_batch(cache_key, batch, response_json)
         logger.info(
             "[knowledge_structure] task_id={} batch_id={} attempt={} stage_complete elapsed_s={:.2f} sources={}",
             control.task_id, stage, attempt, monotonic() - started, len(source_ids),

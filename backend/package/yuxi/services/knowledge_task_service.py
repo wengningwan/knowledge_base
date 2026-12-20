@@ -130,12 +130,6 @@ async def run_knowledge_ingest(context: TaskContext) -> dict:
                     f"[3/3] 入库文件 {index}/{len(parsed_files)}",
                 )
                 try:
-                    await knowledge_base.update_file_params(
-                        kb_id,
-                        record["file_id"],
-                        indexing_params,
-                        operator_id=operator_id,
-                    )
                     processed_items[record["index"]] = await knowledge_base.index_file(
                         kb_id,
                         record["file_id"],
@@ -230,8 +224,6 @@ async def _run_file_ids(context: TaskContext, *, action: str) -> dict:
             f"正在{label}第 {index}/{len(file_ids)} 个文档",
         )
         try:
-            if params:
-                await knowledge_base.update_file_params(kb_id, file_id, params, operator_id=operator_id)
             if action == "parse":
                 result = await knowledge_base.parse_file(
                     kb_id,
@@ -239,6 +231,8 @@ async def _run_file_ids(context: TaskContext, *, action: str) -> dict:
                     operator_id=operator_id,
                     task_context=context,
                     reparse=bool(payload.get("reparse")),
+                    expected_attempt_id=(payload.get("expected_attempt_ids") or {}).get(file_id),
+                    parse_params=params,
                     **processing_owner,
                 )
             else:
@@ -306,21 +300,15 @@ async def _run_pending_files(context: TaskContext, *, action: str) -> dict:
             )
             try:
                 if action == "parse":
-                    if params:
-                        try:
-                            await knowledge_base.update_file_params(kb_id, file_id, params, operator_id=operator_id)
-                        except Exception as exc:
-                            logger.error("Failed to update params for pending parse file %s: %s", file_id, exc)
                     result = await knowledge_base.parse_file(
                         kb_id,
                         file_id,
                         operator_id=operator_id,
                         task_context=context,
+                        parse_params=params,
                         **processing_owner,
                     )
                 else:
-                    if params:
-                        await knowledge_base.update_file_params(kb_id, file_id, params, operator_id=operator_id)
                     result = await knowledge_base.index_file(
                         kb_id,
                         file_id,

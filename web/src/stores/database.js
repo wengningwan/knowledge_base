@@ -519,15 +519,17 @@ export const useDatabaseStore = defineStore('database', () => {
     }
   }
 
-  async function parseFiles(fileIds, params = {}, reparse = false) {
+  async function parseFiles(fileIds, params = {}, reparse = false, expectedAttemptIds = null) {
     const registerTask = taskerStore.createTaskRegistration()
     if (fileIds.length === 0) return
     state.chunkLoading = true
     try {
-      const data = await documentApi.parseDocuments(kbId.value, fileIds, params, reparse)
+      const data = await documentApi.parseDocuments(kbId.value, fileIds, params, reparse, expectedAttemptIds)
       if (data.status === 'success' || data.status === 'queued') {
         enableAutoRefresh('auto')
-        message.success(data.message || '解析任务已提交')
+        message.success(expectedAttemptIds && !reparse
+          ? '已提交继续解析任务，解析完成后请手动入库'
+          : data.message || '解析任务已提交')
         if (data.task_id) {
           registerTask({
             task_id: data.task_id,

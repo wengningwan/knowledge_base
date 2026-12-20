@@ -438,7 +438,7 @@ function callNote(stage) {
   if (stage.truncated_responses > 0) parts.push(`${stage.truncated_responses} 次被截断`)
   const withoutUsage = stage.unknown_usage_requests - stage.failed_requests
   if (withoutUsage > 0) parts.push(`${withoutUsage} 次响应未带用量`)
-  if (stage.cache_hits > 0) parts.push(`${stage.cache_hits} 次命中缓存`)
+  if (stage.cache_hits > 0) parts.push(`复用 ${stage.cache_hits} 次结果`)
   return parts.join('；')
 }
 

@@ -93,6 +93,18 @@ class ParseDocumentsRequest(BaseModel):
     file_ids: list[str] = Field(default_factory=list)
     params: dict | None = None
     reparse: bool = False
+    expected_attempt_ids: dict[str, Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]] | None = None
+
+    @model_validator(mode="after")
+    def validate_resume(self):
+        """继续或放弃进度都要指定与文件一一对应的尝试版本。"""
+        expected = self.expected_attempt_ids
+        if expected is not None:
+            if not expected or len(expected) != len(self.file_ids) or set(expected) != set(self.file_ids):
+                raise ValueError("解析版本必须与文件一一对应")
+            if not self.reparse and self.params:
+                raise ValueError("继续解析不能修改参数")
+        return self
 
 
 class ConfirmDocumentReviewRequest(BaseModel):
@@ -862,6 +874,7 @@ async def _enqueue_document_action_task(
     db_info: KnowledgeBaseDetail,
     action: str,
     reparse: bool = False,
+    expected_attempt_ids: dict[str, str] | None = None,
 ) -> dict:
     """提交管理端指定文件的解析或入库任务。"""
     label = "解析" if action == "parse" else "入库"
@@ -875,6 +888,7 @@ async def _enqueue_document_action_task(
                 "params": params,
                 "operator_id": operator_id,
                 "reparse": reparse,
+                **({"expected_attempt_ids": expected_attempt_ids} if expected_attempt_ids else {}),
             },
         )
         return {"message": f"{label}任务已提交", "status": "queued", "task_id": task.id}
@@ -950,6 +964,13 @@ async def parse_documents(
     file_ids = _validate_direct_document_action_file_ids(file_ids)
     logger.debug(f"Parse documents for kb_id {kb_id}: {file_ids} {params=}")
     db_info = await _ensure_database_supports_documents(kb_id, "文档解析")
+    from yuxi.services.knowledge_parse_service import ParseConflictError, validate_parse_request
+
+    expected = payload.expected_attempt_ids if isinstance(payload, ParseDocumentsRequest) else None
+    try:
+        await validate_parse_request(kb_id, file_ids, expected or {}, reparse=reparse)
+    except ParseConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return await _enqueue_document_action_task(
         kb_id=kb_id,
         file_ids=file_ids,
@@ -958,6 +979,7 @@ async def parse_documents(
         db_info=db_info,
         action="parse",
         reparse=reparse,
+        expected_attempt_ids=expected,
     )
 
 

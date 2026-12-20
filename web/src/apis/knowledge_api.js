@@ -333,11 +333,12 @@ export const documentApi = {
    * @param {Object} params - 处理参数（如 ocr_engine）
    * @returns {Promise} - 解析任务结果
    */
-  parseDocuments: async (kbId, fileIds, params = {}, reparse = false) => {
+  parseDocuments: async (kbId, fileIds, params = {}, reparse = false, expectedAttemptIds = null) => {
     return apiAdminPost(`/api/knowledge/databases/${kbId}/documents/parse`, {
       file_ids: fileIds,
       params,
-      reparse
+      reparse,
+      ...(expectedAttemptIds && { expected_attempt_ids: expectedAttemptIds })
     })
   },
 

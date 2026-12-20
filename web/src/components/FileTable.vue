@@ -10,9 +10,19 @@
     >
       <template #footer>
         <a-button key="back" @click="handleParseConfigCancel">取消</a-button>
-        <a-button key="submit" type="primary" @click="handleParseConfigConfirm">开始解析</a-button>
+        <a-button key="submit" type="primary" :loading="parseConfigModalLoading" @click="handleParseConfigConfirm">
+          {{ discardAttempts ? '放弃进度并重新解析' : '开始解析' }}
+        </a-button>
       </template>
       <div class="parse-params">
+        <a-alert
+          v-if="discardAttempts"
+          type="warning"
+          show-icon
+          :message="discardOXR
+            ? '重新解析会放弃原 OXR 任务和校对进度。原任务可能仍在运行，再次提交可能重复计费。'
+            : '重新解析会清除已保存的识别、校对、跨页接续、图位定位和终审进度。'"
+        />
         <a-alert
           v-if="isPendingParseOperation"
           class="parse-pending-alert"
@@ -305,6 +315,15 @@
           </div>
           <div style="display: flex; gap: 2px">
             <a-button
+              v-if="resumableRows.length"
+              type="link"
+              :loading="batchParsing"
+              :disabled="lock"
+              @click="resumeFiles(resumableRows, true)"
+            >
+              继续解析（{{ resumableRows.length }}）
+            </a-button>
+            <a-button
               type="link"
               @click="handleBatchParse"
               :loading="batchParsing"
@@ -383,20 +402,23 @@
               v-if="!readonly && hasStatusAction(row)"
               type="button"
               class="file-status-pill file-status-action"
-              :disabled="lock"
+              :disabled="lock || batchParsing"
               :title="getStatusActionTitle(row)"
               @click.stop="handleStatusAction(row)"
             >
               <span v-if="getStatusIcon(text)" :class="['file-status-icon', getStatusTone(text)]">
                 <component :is="getStatusIcon(text)" />
               </span>
-              <span>{{ getStatusText(text) }}</span>
+              <span>{{ hasParseAttempt(row) ? getFilePrimaryAction(row).label : getStatusText(text) }}</span>
             </button>
             <span v-else class="file-status-pill file-status-static">
               <span v-if="getStatusIcon(text)" :class="['file-status-icon', getStatusTone(text)]">
                 <component :is="getStatusIcon(text)" />
               </span>
               <span>{{ getStatusText(text) }}</span>
+            </span>
+            <span v-if="row.parse_resume" class="saved-pages" :title="parseProgressTitle(row.parse_resume)">
+              {{ parseProgressLabel(row.parse_resume) }}
             </span>
           </template>
         </div>
@@ -499,14 +521,14 @@
                     type="text"
                     block
                     @click="handleParseFile(row)"
-                    :disabled="lock"
+                    :disabled="lock || batchParsing"
                   >
                     <template #icon><component :is="h(FileText)" size="14" /></template>
                     {{ getFilePrimaryAction(row)?.label || '解析文件' }}
                   </a-button>
 
                   <a-button
-                    v-if="!readonly && canReparseFile(row)"
+                    v-if="!readonly && (canReparseFile(row) || canResumeParse(row))"
                     type="text"
                     block
                     @click="handleReparseFile(row)"
@@ -595,6 +617,8 @@ import {
   canParseFile,
   canReindexFile,
   canReparseFile,
+  canResumeParse,
+  hasParseAttempt,
   canRestructureFile,
   canSelectFile,
   getFilePrimaryAction,
@@ -686,8 +710,26 @@ const hasStatusAction = (record) => {
   return Boolean(getFilePrimaryAction(record))
 }
 
+/** 文件列表展示可核实的本地进度或远端提交状态。 */
+const parseProgressLabel = ({ oxr, stages, saved, total }) => {
+  if (!oxr) return `已存 ${saved}/${total} 页`
+  if (oxr === 'failed') return 'OXR 已失败'
+  if (oxr === 'unknown') return '提交待确认'
+  const count = stages.issue + stages.formula
+  return count ? `已存 ${count} 项` : 'OXR 已提交'
+}
+
+/** 按实际处理单元说明已保存成果，远端任务编号留在服务端。 */
+const parseProgressTitle = ({ oxr, stages, saved, total }) => {
+  if (oxr === 'unknown') return '未收到 OXR 任务编号，请先确认远端是否已接收文件'
+  if (oxr === 'failed') return 'OXR 已报告失败，请检查服务后重新解析'
+  if (oxr) return `可续查原 OXR 任务，已保存校对 ${stages.issue} 项、公式草稿 ${stages.formula} 项`
+  return `已保存识别 ${saved}/${total} 页、校对 ${stages.review} 页、跨页接续 ${stages.seam} 处、图位定位 ${stages.location} 页、终审 ${stages.final} 页`
+}
+
 const getStatusActionTitle = (record) => {
   const action = getFilePrimaryAction(record)
+  if (hasParseAttempt(record)) return parseProgressTitle(record.parse_resume)
   if (action) return action.label
   return getStatusText(record.status)
 }
@@ -962,6 +1004,8 @@ const pendingParseTotal = ref(0)
 const defaultOcrEngine = ref('')
 
 const isReparseOperation = ref(false)
+const discardAttempts = ref(null)
+const discardOXR = ref(false)
 const canChoosePdfRecognition = ref(true)
 const isParseModelRecognition = computed(() => parseParams.value.pdf_parse_mode === 'model')
 const isParseOxrEnabled = computed(() => !isParseModelRecognition.value && parseParams.value.ocr_engine === 'oxr_ocr')
@@ -1094,7 +1138,7 @@ const canBatchDelete = computed(() => {
 const canBatchParse = computed(() => {
   return selectedRowKeys.value.some((key) => {
     const file = files.value.find((f) => f.file_id === key)
-    return !lock.value && canParseFile(file)
+    return !lock.value && canParseFile(file) && !hasParseAttempt(file)
   })
 })
 
@@ -1180,6 +1224,19 @@ const handleBatchDelete = () => {
   store.handleBatchDelete()
 }
 
+const resumableRows = computed(() =>
+  files.value.filter((row) => canResumeParse(row) && selectedRowKeys.value.includes(row.file_id))
+)
+
+/** 提交选中失败文件的当前版本，保留原参数。 */
+const resumeFiles = async (rows, batch = false) => {
+  if (readonly.value || lock.value || batchParsing.value || !rows.length) return
+  const versions = Object.fromEntries(rows.map((row) => [row.file_id, row.parse_resume.attempt_id]))
+  const submitted = await store.parseFiles(Object.keys(versions), {}, false, versions)
+  if (submitted && batch) selectedRowKeys.value = []
+  if (!submitted) await store.loadDocumentFiles({ isBackground: true })
+}
+
 const canBatchReparse = computed(() => selectedRowKeys.value.some((key) =>
   canReparseFile(files.value.find((file) => file.file_id === key))))
 
@@ -1198,10 +1255,8 @@ const handleBatchReparse = () => {
 }
 
 const handleReparseFile = async (record) => {
-  if (readonly.value || lock.value || !canReparseFile(record)) return
-  await handleParseFile(record)
-  isReparseOperation.value = true
-  parseConfigModalTitle.value = '重新解析参数配置'
+  if (readonly.value || lock.value || !(canReparseFile(record) || canResumeParse(record))) return
+  await handleParseFile(record, true)
 }
 
 const handleBatchParse = async () => {
@@ -1209,7 +1264,7 @@ const handleBatchParse = async () => {
   if (readonly.value) return
   const validKeys = selectedRowKeys.value.filter((key) => {
     const file = files.value.find((f) => f.file_id === key)
-    return canParseFile(file)
+    return canParseFile(file) && !hasParseAttempt(file)
   })
 
   if (validKeys.length === 0) {
@@ -1332,15 +1387,21 @@ const handleDownloadFile = async (record) => {
   }
 }
 
-const handleParseFile = async (record) => {
-  isReparseOperation.value = false
+const handleParseFile = async (record, reparse = false) => {
   closePopover(record.file_id)
+  if (!reparse && canResumeParse(record)) return resumeFiles([record])
+  isReparseOperation.value = reparse || hasParseAttempt(record)
+  discardOXR.value = Boolean(record.parse_resume?.oxr)
+  discardAttempts.value = hasParseAttempt(record)
+    ? { [record.file_id]: record.parse_resume.attempt_id }
+    : null
   currentParseFileIds.value = [record.file_id]
   isBatchParseOperation.value = false
   isPendingParseOperation.value = false
   pendingParseTotal.value = 0
-  parseConfigModalTitle.value =
-    record.status === 'error_parsing' ? '重试解析参数配置' : '解析参数配置'
+  parseConfigModalTitle.value = isReparseOperation.value
+    ? '重新解析参数配置'
+    : record.status === 'error_parsing' ? '重试解析参数配置' : '解析参数配置'
 
   const { file_type: fileType, filename, processing_params: processingParams } = await loadRecordMetadata(record)
   const isPdf =
@@ -1355,8 +1416,9 @@ const handleParseConfigConfirm = async () => {
     const params = buildDocumentParseParams(parseParams.value)
     const result = isPendingParseOperation.value
       ? await store.parsePendingFiles(params, pendingParseTotal.value)
-      : await store.parseFiles(currentParseFileIds.value, params, isReparseOperation.value)
+      : await store.parseFiles(currentParseFileIds.value, params, isReparseOperation.value, discardAttempts.value)
     if (result) {
+      discardAttempts.value = null
       currentParseFileIds.value = []
       pendingParseTotal.value = 0
       if (isBatchParseOperation.value || isPendingParseOperation.value) {
@@ -1375,6 +1437,7 @@ const handleParseConfigConfirm = async () => {
 }
 
 const handleParseConfigCancel = () => {
+  discardAttempts.value = null
   isReparseOperation.value = false
   parseConfigModalVisible.value = false
   currentParseFileIds.value = []
@@ -1764,8 +1827,14 @@ import { generatePixelAvatar } from '@/utils/pixelAvatar'
   height: 16px;
 }
 
+.saved-pages {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
 .file-status-cell {
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
   color: var(--gray-700);
   white-space: nowrap;
