@@ -4,6 +4,8 @@
 类型：feature
 Owner：backend/package/yuxi/services/pdf_recognition_review_service.py
 
+终审未完成时保留候选并暂停入库的处理已由[校对未完成停止发布](2026-12-21-model-pdf-review-failure-stops-publish.md)取代。本记录保留终审的输入、候选写回和人工交接规则。
+
 ## 问题
 
 发布前的程序核对将换行断词、页眉页码和已经保留的表格片段当成待确认差异。同栏定位也可能缺少完整上下文，给出删除正确参考文献页码的候选。成稿中可定位的漏字和引文差异需要继续处理。

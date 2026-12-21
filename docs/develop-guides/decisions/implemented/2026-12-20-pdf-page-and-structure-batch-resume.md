@@ -4,6 +4,8 @@
 类型：feature
 Owner：backend/package/yuxi/services/knowledge_parse_service.py
 
+「沿用原参数」的约束已由[继续解析更换校对模型](2026-12-21-resume-parse-allows-review-model-change.md)修订：仅正文校对模型可在单文件继续时显式更换并清除校对回执。
+
 ## 问题
 
 模型 PDF 并发识别时，先完成的页不一定连续。结构化的默认模型和插图说明也可能在两次执行间发生变化。只记录任务进度无法判断哪些模型调用可以跳过。管理者需要保留已经通过校验的结果，并且能主动放弃这些结果重新执行。

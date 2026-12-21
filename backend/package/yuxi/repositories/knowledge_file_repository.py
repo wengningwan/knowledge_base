@@ -247,7 +247,11 @@ class KnowledgeFileRepository:
                         state = "failed"
                     summary.update(oxr=state)
                 elif runtime.get("pdf"):
-                    summary.update(total=runtime["pdf"]["pages"], saved=saved["recognition"], reviewed=saved["review"])
+                    pdf_runtime = runtime["pdf"]
+                    summary.update(
+                        total=pdf_runtime["pages"], saved=saved["recognition"], reviewed=saved["review"],
+                        review_model=(pdf_runtime.get("params") or {}).get("document_review_model") or "",
+                    )
                 summaries[file_id] = summary
             return summaries
 
@@ -282,6 +286,13 @@ class KnowledgeFileRepository:
         """与主动重做或正文指针发布同步清理。"""
         page = KnowledgeParseCheckpoint
         await session.execute(delete(page).where(page.kb_id == kb_id, page.file_id == file_id))
+
+    async def clear_parse_stages(self, session, *, record, stages):
+        """清除指定解析阶段的回执，其余阶段继续供「继续解析」复用。"""
+        page = KnowledgeParseCheckpoint
+        await session.execute(delete(page).where(
+            page.kb_id == record.kb_id, page.file_id == record.file_id, page.stage.in_(stages),
+        ))
 
     async def update_parse_in_session(
         self, session, *, kb_id, file_id, task_id, owner, data

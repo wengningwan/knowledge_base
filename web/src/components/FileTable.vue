@@ -106,6 +106,46 @@
       </div>
     </a-modal>
 
+    <!-- 继续解析：仅可更换正文校对模型 -->
+    <a-modal
+      v-model:open="resumeModalVisible"
+      title="继续解析"
+      :confirm-loading="parseConfigModalLoading"
+      width="560px"
+      @cancel="closeResumeModal"
+    >
+      <div v-if="resumeModalFile">
+        <p class="param-description">
+          已保存识别 {{ resumeModalFile.parse_resume.saved }}/{{ resumeModalFile.parse_resume.total }} 页、校对
+          {{ resumeModalFile.parse_resume.stages?.review || 0 }} 页、跨页接续
+          {{ resumeModalFile.parse_resume.stages?.seam || 0 }} 处、终审
+          {{ resumeModalFile.parse_resume.stages?.final || 0 }} 页，将继续使用，只补缺失和失败的部分。
+        </p>
+        <div class="setting-item">
+          <div>
+            <div class="setting-label">正文校对模型</div>
+            <div class="setting-content">
+              <ModelSelectorComponent
+                :model_spec="resumeReviewModel"
+                :disabled="parseConfigModalLoading"
+                placeholder="未选择：不启用模型校对"
+                display-name="short"
+                clearable
+                @select-model="(value) => (resumeReviewModel = value)"
+              />
+            </div>
+            <p class="param-description">
+              更换模型将清除已保存的校对、接续和终审进度并按新模型重跑；识别与图位进度保留。与当前模型相同时直接沿用。
+            </p>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <a-button key="back" @click="closeResumeModal">取消</a-button>
+        <a-button key="submit" type="primary" :loading="parseConfigModalLoading" @click="confirmResume">继续解析</a-button>
+      </template>
+    </a-modal>
+
     <!-- 入库/重新入库参数配置模态框 -->
     <a-modal
       v-model:open="indexConfigModalVisible"
@@ -1228,11 +1268,43 @@ const resumableRows = computed(() =>
   files.value.filter((row) => canResumeParse(row) && selectedRowKeys.value.includes(row.file_id))
 )
 
+const resumeModalVisible = ref(false)
+const resumeModalFile = ref(null)
+const resumeReviewModel = ref('')
+
+/** 打开继续解析弹窗，预填当前校对模型。 */
+const openResumeModal = (record) => {
+  if (readonly.value || lock.value || !canResumeParse(record)) return
+  resumeModalFile.value = record
+  resumeReviewModel.value = record.parse_resume.review_model || ''
+  resumeModalVisible.value = true
+}
+
+const closeResumeModal = () => {
+  resumeModalVisible.value = false
+  resumeModalFile.value = null
+  resumeReviewModel.value = ''
+}
+
+/** 校对模型不变时沿用原参数；变化时仅提交校对模型，由后端清除校对进度。 */
+const confirmResume = async () => {
+  const record = resumeModalFile.value
+  if (!record) return
+  const nextModel = (resumeReviewModel.value || '').trim()
+  const params = nextModel && nextModel !== (record.parse_resume.review_model || '')
+    ? { document_review_model: nextModel }
+    : {}
+  resumeModalVisible.value = false
+  resumeModalFile.value = null
+  await resumeFiles([record], false, params)
+  resumeReviewModel.value = ''
+}
+
 /** 提交选中失败文件的当前版本，保留原参数。 */
-const resumeFiles = async (rows, batch = false) => {
+const resumeFiles = async (rows, batch = false, params = {}) => {
   if (readonly.value || lock.value || batchParsing.value || !rows.length) return
   const versions = Object.fromEntries(rows.map((row) => [row.file_id, row.parse_resume.attempt_id]))
-  const submitted = await store.parseFiles(Object.keys(versions), {}, false, versions)
+  const submitted = await store.parseFiles(Object.keys(versions), params, false, versions)
   if (submitted && batch) selectedRowKeys.value = []
   if (!submitted) await store.loadDocumentFiles({ isBackground: true })
 }
@@ -1389,7 +1461,7 @@ const handleDownloadFile = async (record) => {
 
 const handleParseFile = async (record, reparse = false) => {
   closePopover(record.file_id)
-  if (!reparse && canResumeParse(record)) return resumeFiles([record])
+  if (!reparse && canResumeParse(record)) return openResumeModal(record)
   isReparseOperation.value = reparse || hasParseAttempt(record)
   discardOXR.value = Boolean(record.parse_resume?.oxr)
   discardAttempts.value = hasParseAttempt(record)

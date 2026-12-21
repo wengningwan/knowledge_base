@@ -16,6 +16,16 @@ class ParseCheckpointError(RuntimeError):
     """恢复数据不可用时必须停止，禁止降级成可选校对失败。"""
 
 
+# 继续解析允许显式替换的唯一参数：换正文校对模型时清除校对回执并按新模型重跑。
+RESUME_PARSE_PARAM_KEYS = frozenset({"document_review_model"})
+
+
+def _locked_pdf(snapshot):
+    """识别锁定契约：除正文校对模型及其指纹外的全部恢复输入。"""
+    params = {key: value for key, value in snapshot["params"].items() if key != "document_review_model"}
+    return {**snapshot, "review": None, "params": params}
+
+
 async def validate_parse_request(kb_id, file_ids, expected, *, reparse):
     """在任务提交前拦截错误归属或过期的解析请求。"""
     rows = await KnowledgeFileRepository().parse_versions(kb_id, file_ids)
@@ -76,18 +86,46 @@ class FileParseControl:
         return record
 
     async def prepare_pdf(self, snapshot):
-        """实际文件和模型契约都相同时才加载上次未发布的页面。"""
+        """识别契约完全一致才复用页回执；仅正文校对模型变化时清除校对回执。"""
+        repo = KnowledgeFileRepository()
         if previous := self.runtime.get("pdf"):
-            self.saved_pages = await KnowledgeFileRepository().load_parse_pages(self.kb_id, self.file_id)
+            self.saved_pages = await repo.load_parse_pages(self.kb_id, self.file_id)
             stages = {stage for stage, _ in self.saved_pages}
             if "recognition" not in stages:
                 raise ValueError("未找到已保存的识别页，请重新解析")
             # 首次校对服务不可用时没有任何校对成果，可以在原模型恢复后首次绑定。
             if previous.get("review") is None and "review" not in stages:
                 previous = {**previous, "review": snapshot["review"]}
+            if _locked_pdf(previous) != _locked_pdf(snapshot):
+                raise ValueError("原件或识别模型已变化，请恢复原配置后继续，或重新解析")
             if previous != snapshot:
-                raise ValueError("原件或模型配置已变化，请恢复原配置后继续，或重新解析")
+                # 仅正文校对模型或其配置变化：旧校对回执按指纹必然失效，清除并立即保存新契约。
+                await self._replace_review_checkpoints(repo, snapshot)
         self.runtime = {"attempt_id": self.attempt_id, "pdf": snapshot}
+
+    async def _replace_review_checkpoints(self, repo, snapshot):
+        """清除旧校对回执，并把新校对契约与本次尝试号写入文件恢复输入。"""
+        new_runtime = {"attempt_id": self.attempt_id, "pdf": snapshot}
+
+        async def operation(session, task):
+            """在任务租约事务内锁定文件、清除校对阶段并保存新契约。"""
+            if task.cancel_requested:
+                raise asyncio.CancelledError("解析任务已取消")
+            await repo.require_parse_manager(session, self.kb_id, self.operator_id)
+            record = await repo.update_parse_in_session(
+                session, kb_id=self.kb_id, file_id=self.file_id, task_id=self.task_id, owner=self.owner, data={},
+            )
+            if record is None:
+                raise asyncio.CancelledError("文件执行权已丢失")
+            await repo.clear_parse_stages(session, record=record, stages=("review", "seam", "final"))
+            if record.parse_runtime != new_runtime:
+                record.parse_runtime = dict(new_runtime)
+
+        try:
+            await self.context.run_owned_transaction(operation)
+        except Exception as exc:
+            raise ParseCheckpointError(f"校对契约变更保存失败（{type(exc).__name__}）") from None
+        self.saved_pages = await repo.load_parse_pages(self.kb_id, self.file_id)
 
     async def prepare_ocr_review(self, snapshot, issue_ids):
         """按同版疑点清单分配稳定序号，实际命中还要核对单条输入和回复。"""

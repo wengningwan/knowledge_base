@@ -145,7 +145,7 @@ system_options = Option(
                 "key": "default_document_review_vision_final_authority",
                 "label": "正文校对视觉终裁与自动处置",
                 "type": "boolean",
-                "default": False,
+                "default": True,
             },
             {
                 "key": "document_model_concurrency",

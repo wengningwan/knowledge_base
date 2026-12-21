@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 import uuid
 from collections import defaultdict
@@ -53,10 +54,13 @@ from yuxi.utils.logging_config import logger
 class PdfRecognitionError(DocumentParserException):
     """只公开页号、安全原因和请求身份，不携带文档或供应商原文。"""
 
-    def __init__(self, page: int | None, reason: str, request_id: str | None = None):
+    def __init__(self, page: int | None, reason: str, request_id: str | None = None, detail: str | None = None):
         """把失败定位绑定到当前识别页和请求。"""
         self.page, self.reason, self.request_id = page, reason, request_id
-        location = f"第 {page} 页" if page is not None else "读取页数"
+        if page is not None:
+            location = f"第 {page} 页"
+        else:
+            location = "校对环节" if reason == "review_incomplete" else "读取页数"
         explanation = {
             "incomplete_page": "模型未完整识别本页",
             "response_truncated": "模型输出达到长度上限，内容不完整",
@@ -75,9 +79,13 @@ class PdfRecognitionError(DocumentParserException):
             "recognition_model_unavailable": "文档识别模型配置或共享服务不可用",
             "task_deadline_exceeded": "解析任务超过剩余执行时间",
             "recognition_failed": "文档模型识别未完成",
+            "review_incomplete": "自动校对未完成，继续解析只补失败的校对，已识别正文和已通过的校对将复用",
         }.get(reason, "模型返回内容不符合识别格式")
+        message = f"PDF 模型识别失败：{location}，{explanation}"
+        if detail:
+            message += f"（{detail}）"
         super().__init__(
-            f"PDF 模型识别失败：{location}，{explanation}（reason={reason}，request_id={request_id or '-'}）",
+            f"{message}（reason={reason}，request_id={request_id or '-'}）",
             "pdf_model_recognition",
             reason,
         )
@@ -386,8 +394,12 @@ async def recognize_pdf_document(file_path: str, params: dict, control=None) -> 
         review_stage["execution"] = review_executor.stats()
     result.metadata["recognition_review"] = review_stage
     if review_stage["failed_checks"]:
-        result.metadata["review_status"] = "incomplete"
-    elif any(row["status"] == "unresolved" for row in result.reviews):
+        # 已启用的校对未完成就停止发布：正文不发布、页回执保留，由「继续解析」只补失败的校对。
+        logger.warning(f"{prefix} review=incomplete checks={review_stage['failed_checks']}")
+        raise PdfRecognitionError(
+            None, "review_incomplete", detail=_review_failure_detail(review_stage["failed_checks"]),
+        )
+    if any(row["status"] == "unresolved" for row in result.reviews):
         result.metadata["review_status"] = "needs_review"
     elif review_spec:
         result.metadata["review_status"] = "completed"
@@ -696,6 +708,22 @@ def _final_review_identity(row: dict) -> tuple:
     candidate = row.get("candidates", {}).get("native", row.get("suggested_content"))
     location = row.get("block_id") or tuple(row.get("bbox") or ())
     return row["page"], location, row.get("before"), candidate if candidate is not None else row["id"]
+
+
+def _review_failure_detail(failed_checks: list[str]) -> str:
+    """把失败的校对标签汇总成页码清单，文件列表据此提示可继续解析。"""
+    names = {"page": "逐页校对", "seam": "跨页接续", "final": "成稿终审"}
+    groups = defaultdict(set)
+    for label in failed_checks:
+        if match := re.fullmatch(r"(page|seam|final)-(\d+)(?:-unverified)?", label):
+            groups[names[match[1]]].add(int(match[2]))
+        else:
+            groups["校对模型初始化"].add(0)
+    parts = [
+        f"{name}第 {'、'.join(map(str, sorted(pages)))} 页" if pages != {0} else f"{name}失败"
+        for name, pages in groups.items()
+    ]
+    return "、".join(parts)
 
 
 def _recognition_usage(usage: dict | None) -> dict:

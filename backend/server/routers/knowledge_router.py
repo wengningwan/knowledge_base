@@ -41,6 +41,7 @@ from yuxi.permissions import (
     resolve_knowledge_base_permission,
 )
 from yuxi.services.knowledge_folder_service import knowledge_folder_service
+from yuxi.services.knowledge_parse_service import RESUME_PARSE_PARAM_KEYS
 from yuxi.services.knowledge_task_service import GraphBuildConflictError, enqueue_knowledge_graph, reset_knowledge_graph
 from yuxi.services.ocr_service import parse_document
 from yuxi.services.task_service import tasker
@@ -103,7 +104,9 @@ class ParseDocumentsRequest(BaseModel):
             if not expected or len(expected) != len(self.file_ids) or set(expected) != set(self.file_ids):
                 raise ValueError("解析版本必须与文件一一对应")
             if not self.reparse and self.params:
-                raise ValueError("继续解析不能修改参数")
+                unexpected = set(self.params) - RESUME_PARSE_PARAM_KEYS
+                if unexpected:
+                    raise ValueError("继续解析不能修改除正文校对模型外的参数")
         return self
 
 

@@ -288,6 +288,7 @@ class KnowledgeBase(ABC):
 
         from yuxi.repositories.knowledge_file_repository import KnowledgeFileRepository
         from yuxi.services.knowledge_parse_service import (
+            RESUME_PARSE_PARAM_KEYS,
             FileParseControl, cleanup_unpublished_attempt, save_parse_bundle,
         )
         from yuxi.services.ocr_service import parse_document_result
@@ -316,8 +317,9 @@ class KnowledgeBase(ABC):
             if operator_id:
                 claim["updated_by"] = operator_id
             if parse_params:
-                if expected_attempt_id and not reparse:
-                    raise ValueError("继续解析不能修改参数")
+                unexpected = set(parse_params) - RESUME_PARSE_PARAM_KEYS
+                if expected_attempt_id and not reparse and unexpected:
+                    raise ValueError("继续解析不能修改除正文校对模型外的参数")
                 claim["processing_params"] = sanitize_processing_params(
                     resolve_processing_params(additional_params, previous.get("processing_params"), parse_params),
                     file_type=previous.get("file_type"),
@@ -346,6 +348,8 @@ class KnowledgeBase(ABC):
                     pinned = (control.runtime.get("pdf") or {}).get("params") or {}
                     if file_meta["file_type"] != "pdf" or pinned.get("pdf_parse_mode") != "model":
                         raise ValueError("解析进度与文件不匹配，请重新解析")
+                    # 继续时仅放行正文校对模型：识别模型与原件契约保持锁定。
+                    pinned = {key: value for key, value in pinned.items() if key != "document_review_model"}
                     params.update(pinned)
             params["image_bucket"] = get_minio_client().KB_BUCKETS["images"]
             params["image_prefix"] = f"{kb_id}/kb-images/{file_id}/{attempt_id}"
