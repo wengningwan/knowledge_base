@@ -1,0 +1,23 @@
+/* 弹窗最大化公共态：配合 composables/useModalDrag 使用，wrapClassName 追加本类即可生效。
+   选择器带 .ant-modal-wrap 前缀抬高特异性，确保覆盖各弹窗自身的 top/宽度规则（如 .file-detail .ant-modal 的 top: 20px）。 */
+.ant-modal-wrap.modal-maximized-window .ant-modal {
+  top: 0;
+  max-width: 100vw;
+  padding: 0;
+}
+
+.ant-modal-wrap.modal-maximized-window .ant-modal-content {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 0;
+}
+
+.ant-modal-wrap.modal-maximized-window .ant-modal-header {
+  flex: 0 0 auto;
+}
+
+.ant-modal-wrap.modal-maximized-window .ant-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+}

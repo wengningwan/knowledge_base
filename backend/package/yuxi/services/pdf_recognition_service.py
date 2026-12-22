@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import time
+import unicodedata
 import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -599,6 +600,7 @@ async def _review_final_document(result, file_path, prefix, control, executor, c
     headings = [{"page": block["page"], "title": block["content"][:160]} for block in result.blocks if block["type"] == "title"]
     blocks = {block["id"]: block for block in result.blocks}
     native_failed_pages, candidates, outcomes = [], {}, {}
+    native_by_page = {}
 
     async def review_page(page: int) -> None:
         """查找本页原文候选，并让终审模型检查这一页。"""
@@ -612,6 +614,7 @@ async def _review_final_document(result, file_path, prefix, control, executor, c
             native = []
         page_blocks = by_page.get(page, [])
         candidates[page] = await asyncio.to_thread(check_final_source_page, page, page_blocks, native)
+        native_by_page[page] = native
         if executor is None:
             return
         context = {"scope": "document", "markdown": full_draft} if full_draft is not None else {
@@ -629,7 +632,7 @@ async def _review_final_document(result, file_path, prefix, control, executor, c
         async def confirm() -> int:
             """仅保存通过协议校验的结果，异常时保留既有候选。"""
             outcomes[page] = await review_recognition_final(
-                file_path, page, page_blocks, context, candidates[page], joins, executor,
+                file_path, page, page_blocks, context, candidates[page], joins, executor, native=native,
             )
             return 0
 
@@ -649,32 +652,49 @@ async def _review_final_document(result, file_path, prefix, control, executor, c
         decisions, model_rows, _ = outcomes.get(page, ({}, [], True))
         model_seams = {row["block_id"] for row in model_rows if row.get("recognition_split")}
         manual = model_rows + [
-            row for row in seam_rows if row["page"] == page and row["block_id"] not in model_seams
+            row
+            for row in seam_rows
+            if row["page"] == page
+            and row["block_id"] not in model_seams
+            and not _join_backed_by_text_layer(row, blocks, native_by_page)
         ]
         for row in manual:
             pending_by_block[row["block_id"]].append(row)
         for row in candidates[page] + manual:
+            text_layer_backed = _finding_backed_by_text_layer(row, native_by_page.get(page, ()))
             row.pop("final_source_details", None)
             identity = _final_review_identity(row)
             existing = seen.get(identity, [])
             decision = decisions.get(row["id"])
-            if decision == "keep":
+            if decision == "keep" and not text_layer_backed:
                 for receipt in existing:
                     receipt.update(status="checked", source="model", reason="成稿终审已对照原图确认当前文字")
                 continue
+            # 同块的接续核对（model_recognition_seam）与文字替换互不影响，
+            # 不作为阻断文字层铁证自动修正的其他待确认。
             other_pending = any(
-                item["status"] == "unresolved" and _final_review_identity(item) != identity
+                item["status"] == "unresolved" and item.get("kind") != "model_recognition_seam"
+                and _final_review_identity(item) != identity
                 for item in pending_by_block[row["block_id"]]
             )
-            if decision == "adopt" and not other_pending:
+            if not other_pending and (decision == "adopt" or text_layer_backed):
                 block = blocks[row["block_id"]]
                 after = row["candidates"]["native"]
                 block["content"] = after
-                for receipt in existing or [row]:
-                    receipt.update(
-                        status="checked", source="model", after=after,
-                        reason="成稿终审已对照原图修正这处文字",
-                    )
+                if text_layer_backed and decision != "adopt":
+                    # 文字层双条件铁证（候选在文字层出现、成稿写法无依据）：
+                    # 模型未采纳（keep/uncertain/缺裁决）也强制修正，不给造字留正文。
+                    for receipt in existing or [row]:
+                        receipt.update(
+                            status="machine_corrected", source="system", after=after,
+                            reason="程序按 PDF 文字层自动修正：候选写法在文字层中出现，成稿写法无文字层依据",
+                        )
+                else:
+                    for receipt in existing or [row]:
+                        receipt.update(
+                            status="checked", source="model", after=after,
+                            reason="成稿终审已对照原图修正这处文字",
+                        )
                 corrected += 1
                 if not existing:
                     result.reviews.append(row)
@@ -696,6 +716,86 @@ async def _review_final_document(result, file_path, prefix, control, executor, c
     }
     logger.info(f"{prefix} final_source_check={result.metadata['final_source_check']}")
     return corrected
+
+
+def _finding_backed_by_text_layer(row, native) -> bool:
+    """文字层双条件铁证：候选窗口在文字层出现、成稿窗口不在。
+
+    仅限单差异、非引文类文字候选；文字层不可用时不启用，
+    该场景回退为模型裁决或人工待确认。
+    """
+    details = row.get("final_source_details") or []
+    if len(details) != 1 or details[0].get("citation") or not native:
+        return False
+
+    def norm(value) -> str:
+        return unicodedata.normalize("NFKC", "".join(str(value).split()))
+
+    detail = details[0]
+    left_tail = norm(detail.get("left"))[-8:]
+    right_head = norm(detail.get("right"))[:8]
+    original = norm(detail.get("original"))
+    current = norm(detail.get("current"))
+    native_key = norm("".join(str(item.get("content", "")) for item in native))
+    if not native_key or (not left_tail and not right_head):
+        return False
+    # 长窗口会跨过成稿与文字层的行聚合边界（公式编号、行序差异），
+    # 改用前后短窗口与差异片段的三段拼接对齐验证。
+    backed = (left_tail + original + right_head) in native_key
+    contradicted = (left_tail + current + right_head) not in native_key
+    return backed and contradicted
+
+
+def _text_backed_in_native(content: str, native_key: str) -> bool:
+    """块文字在其页文字层有依据：头/中/尾 12 字窗口滑 6 字任一命中。"""
+    if not native_key:
+        return False
+    text = unicodedata.normalize("NFKC", "".join(str(content).split()))
+    if not text:
+        return False
+    if len(text) <= 12:
+        return text in native_key
+    probes = (text[:12], text[len(text) // 2 - 6 : len(text) // 2 + 6], text[-12:])
+    return any(probe[i:i + 6] in native_key for probe in probes for i in range(max(1, len(probe) - 5)))
+
+
+def _text_backed_with_split_tolerance(content: str, native_key: str) -> bool:
+    """带跨页拆词容错的文字层核验：识别补全/缺字时去头去尾变体再试。
+
+    原文跨页处专挑词中拆（“有限元”拆成“的有”+“限元”），识别会把
+    前页残词补全，导致块首尾与文字层差 1-2 字；直接滑窗会误判“无依据”。
+    """
+    if _text_backed_in_native(content, native_key):
+        return True
+    text = unicodedata.normalize("NFKC", "".join(str(content).split()))
+    for start in (0, 1, 2):
+        for end in (0, 1, 2):
+            variant = text[start : len(text) - end if end else None]
+            if len(variant) >= 12 and _text_backed_in_native(variant, native_key):
+                return True
+    return False
+
+
+def _join_backed_by_text_layer(row, blocks, native_by_page) -> bool:
+    """接缝两侧块文字在其页文字层可寻址（含跨页拆词容错）时，视为有依据的接续。
+
+    用于豁免仅因位置启发式（接续块离页首远）登记的核对项；
+    文字层缺失或含变体仍不命中时保守登记，交人工核对。
+    """
+    block = blocks.get(row.get("block_id"))
+    join = (block or {}).get("recognition_join") or {}
+    previous = blocks.get(join.get("block_id"))
+    if block is None or previous is None:
+        return False
+    cur_native_key = unicodedata.normalize(
+        "NFKC", "".join(str(item.get("content", "")) for item in native_by_page.get(block.get("page"), ()))
+    )
+    prev_native_key = unicodedata.normalize(
+        "NFKC", "".join(str(item.get("content", "")) for item in native_by_page.get(previous.get("page"), ()))
+    )
+    return _text_backed_with_split_tolerance(previous.get("content") or "", prev_native_key) and _text_backed_with_split_tolerance(
+        block.get("content") or "", cur_native_key
+    )
 
 
 def _final_review_identity(row: dict) -> tuple:

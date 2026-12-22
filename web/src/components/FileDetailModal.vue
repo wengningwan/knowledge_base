@@ -1,15 +1,20 @@
 <template>
   <a-modal
     v-model:open="visible"
-    :width="['review', 'experiments', 'usage'].includes(viewMode) ? '1200px' : '800px'"
+    :width="modalWidth"
     :footer="null"
     :closable="false"
-    wrap-class-name="file-detail"
+    :wrap-class-name="maximized ? 'file-detail modal-maximized-window' : 'file-detail'"
     @after-open-change="afterOpenChange"
-    :bodyStyle="{ height: '80vh', padding: '0' }"
+    :bodyStyle="{ height: maximized ? 'auto' : '80vh', padding: '0' }"
   >
     <template #title>
-      <div class="modal-title-wrapper">
+      <div
+        ref="titleBarRef"
+        class="modal-title-wrapper"
+        :class="{ 'title-draggable': canDragTitle }"
+        @pointerdown="onTitlePointerDown"
+      >
         <!-- 左侧：文件名和图标 -->
         <div class="file-title">
           <FileTypeIcon :name="file?.filename" :size="18" />
@@ -55,6 +60,18 @@
               </a-menu>
             </template>
           </a-dropdown>
+
+          <!-- 最大化/还原按钮：窄屏本来就近全屏，直接隐藏 -->
+          <button
+            v-if="!isNarrowScreen"
+            class="custom-max-btn"
+            :title="maximized ? '还原' : '最大化'"
+            :aria-label="maximized ? '还原文件详情' : '最大化文件详情'"
+            @click="toggleMaximize"
+          >
+            <Minimize2 v-if="maximized" :size="16" />
+            <Maximize2 v-else :size="16" />
+          </button>
 
           <!-- 自定义关闭按钮 -->
           <button class="custom-close-btn" aria-label="关闭文件详情" @click="visible = false">
@@ -200,6 +217,7 @@
 <script setup>
 import { computed, h, onBeforeUnmount, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
+import { useModalDrag } from '@/composables/useModalDrag'
 import { documentApi } from '@/apis/knowledge_api'
 import { getWorkspaceKnowledgeFileContent } from '@/apis/workspace_api'
 import { getPreviewTypeByPath, normalizePreviewResponse } from '@/utils/file_preview'
@@ -224,7 +242,7 @@ import {
 } from '@/utils/document_parse_state'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
 import AgentFilePreview from '@/components/AgentFilePreview.vue'
-import { Download, ChevronDown, FileSearch, FileText, Rows3, Image, ScanText, FlaskConical, Gauge, X } from '@lucide/vue'
+import { Download, ChevronDown, FileSearch, FileText, Rows3, Image, ScanText, FlaskConical, Gauge, Maximize2, Minimize2, X } from '@lucide/vue'
 
 const props = defineProps({
   open: {
@@ -351,6 +369,7 @@ const resetLocalState = () => {
   parseLoader.reset()
   resetSourcePreview()
   viewMode.value = 'markdown'
+  resetWindowed()
 }
 
 const normalizeFileMeta = (meta = {}) => ({
@@ -375,6 +394,30 @@ const ensureApiSuccess = (data, fallbackMessage) => {
 
 // 视图模式
 const viewMode = ref('markdown')
+
+// 拖动与最大化：窗口化行为由 useModalDrag 提供，transform 不参与页面文档流，关闭后复位。
+const titleBarRef = ref(null)
+const {
+  maximized,
+  isNarrowScreen,
+  canDrag: canDragTitle,
+  toggleMaximize,
+  onHandlePointerDown: onTitlePointerDown,
+  clampOffset: clampDragOffset,
+  resetWindowed
+} = useModalDrag({
+  getModalEl: () => titleBarRef.value?.closest('.ant-modal') || null,
+  getHandleEl: () => titleBarRef.value,
+  skipSelector: '.header-controls'
+})
+const modalWidth = computed(() => {
+  if (maximized.value) return '100vw'
+  return ['review', 'experiments', 'usage'].includes(viewMode.value) ? '1200px' : '800px'
+})
+
+// flush post 保证视图宽度已落 DOM 后再按新矩形收敛偏移。
+watch(modalWidth, clampDragOffset, { flush: 'post' })
+
 const hasContent = computed(
   () =>
     (contentState.value.lines && contentState.value.lines.length > 0) || contentState.value.content
@@ -425,7 +468,8 @@ const availableViewModes = computed(() => {
   if (hasMarkdownPreview.value) modes.push('markdown')
   if (hasChunkPreview.value) modes.push('chunks')
   if (canPreviewParseAssets(file.value)) modes.push('figures', 'review')
-  if (hasMarkdownPreview.value) modes.push('experiments')
+  // 实验卡片与 Chunks 同为已入库（done/indexed）后可用，复用同一状态判断。
+  if (hasChunkPreview.value) modes.push('experiments')
   modes.push('usage')
   return modes
 })
@@ -879,6 +923,12 @@ onBeforeUnmount(resetLocalState)
   min-width: 0;
 }
 
+/* 仅在可拖状态下显示移动光标；touch-action 保证触屏按住标题栏时不触发页面滚动。 */
+.modal-title-wrapper.title-draggable {
+  cursor: move;
+  touch-action: none;
+}
+
 /* 文件标题样式 */
 .file-title {
   display: flex;
@@ -949,8 +999,9 @@ onBeforeUnmount(resetLocalState)
   }
 }
 
-/* 自定义关闭按钮 */
-.custom-close-btn {
+/* 标题栏右侧图标按钮（最大化 / 关闭） */
+.custom-close-btn,
+.custom-max-btn {
   display: flex;
   align-items: center;
   justify-content: center;

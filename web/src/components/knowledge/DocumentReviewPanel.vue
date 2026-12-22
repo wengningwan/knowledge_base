@@ -88,7 +88,7 @@
               <p v-else-if="comparison.kind === 'snapshot'" class="review-hint">这里展示整段文字处理前后的内容，可能包含其他问题的修改，请结合当前核对范围判断。</p>
               <p v-if="comparison.kind === 'snapshot' && !hasChanges" class="review-hint">处理前后的文字没有变化。</p>
               <div class="review-text-block">
-                <span class="review-text-label">{{ comparison.kind === 'snapshot' ? '处理前文字' : 'PDF识别文字' }}</span>
+                <span class="review-text-label">{{ comparison.kind === 'snapshot' ? '处理前文字' : '机器初认文字' }}</span>
                 <p class="review-diff"><template v-for="(part, index) in beforeParts" :key="index"><mark v-if="part.type === 'math' && part.diff !== 'equal'" class="review-difference" v-html="part.html" /><span v-else-if="part.type === 'math'" v-html="part.html" /><mark v-else-if="part.type === 'delete'" class="review-difference">{{ part.text }}</mark><span v-else>{{ part.text }}</span></template><span v-if="!comparison.before" class="review-hint">未识别到文字</span></p>
               </div>
               <div v-if="comparison.after !== null" class="review-text-block">
@@ -113,10 +113,9 @@
           </section>
           <section v-if="saveReview && sourceSha256 && state.attempt_id" class="review-editor" aria-label="人工校对并同步正文">
             <div class="review-section-heading">
-              <h4>{{ activeBlock ? '校对后正文（完整段落）' : '补入遗漏正文' }}</h4>
+              <h4>{{ activeBlock ? '定稿文字（确认后写入 MD）' : '补入遗漏正文' }}</h4>
               <span v-if="!candidateOutdated">
-                <button v-if="active.suggested_content" type="button" class="review-action" :disabled="saving" @click="draft = active.suggested_content">采用机器草稿</button>
-                <button v-if="active.candidates?.native" type="button" class="review-action" :disabled="saving" @click="draft = active.candidates.native">采用 PDF 提取文字</button>
+                <button v-if="comparison.kind === 'candidate' && comparison.after" type="button" class="review-action" :disabled="saving" @click="draft = comparison.after">填入修正建议</button>
               </span>
             </div>
             <p v-if="candidateOutdated" class="review-hint">该段正文已修改，请参考原图，在当前正文中核对其余差异。</p>
@@ -169,7 +168,27 @@
       <a-modal v-if="imageExpanded" :open="true" title="原文裁图" width="900px" :footer="null" @cancel="imageExpanded = false">
         <MarkdownPreview :content="sourceImage" compact />
       </a-modal>
-      <a-modal v-if="pageExpanded && canLocatePage" :open="true" :title="`原文页定位 · ${pageLabel(active?.page)}`" width="900px" :footer="null" @cancel="pageExpanded = false">
+      <a-modal
+        v-if="pageExpanded && canLocatePage"
+        :open="true"
+        width="900px"
+        :footer="null"
+        :closable="false"
+        @cancel="pageExpanded = false"
+      >
+        <template #title>
+          <div
+            ref="pageDragBarRef"
+            class="review-page-title"
+            :class="{ 'title-draggable': pageCanDrag }"
+            @pointerdown="onPagePointerDown"
+          >
+            <span class="review-page-title-text">原文页定位 · {{ pageLabel(active?.page) }}</span>
+            <button type="button" class="review-page-close-btn" aria-label="关闭原文页定位" @click="pageExpanded = false">
+              <X :size="15" />
+            </button>
+          </div>
+        </template>
         <PdfPreview :url="pdfUrl" :page="active?.page" :highlight-regions="pageHighlights" class="review-pdf-preview" />
       </a-modal>
     </template>
@@ -178,9 +197,10 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { ChevronLeft, ChevronRight, FileSearch, ZoomIn } from '@lucide/vue'
+import { ChevronLeft, ChevronRight, FileSearch, X, ZoomIn } from '@lucide/vue'
 import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
 import PdfPreview from '@/components/common/PdfPreview.vue'
+import { useModalDrag } from '@/composables/useModalDrag'
 import { knowledgeAssetImageMarkdown } from '@/utils/document_parse_state'
 import {
   groupDocumentReviews, reviewStatusLabel, reviewKindLabel, reviewComparison,
@@ -208,6 +228,19 @@ const partIndex = ref(0)
 const listPage = ref(1)
 const imageExpanded = ref(false)
 const pageExpanded = ref(false)
+// 原文页定位弹窗的拖动行为；弹窗随 v-if 重挂载，关闭时清空拖动位置，保证每次打开都是干净状态。
+const pageDragBarRef = ref(null)
+const {
+  canDrag: pageCanDrag,
+  onHandlePointerDown: onPagePointerDown,
+  resetWindowed: resetPageWindowed
+} = useModalDrag({
+  getModalEl: () => pageDragBarRef.value?.closest('.ant-modal') || null,
+  getHandleEl: () => pageDragBarRef.value
+})
+watch(pageExpanded, (open) => {
+  if (!open) resetPageWindowed()
+})
 const contextPage = ref(1)
 const pageSize = 8
 const groups = computed(() => groupDocumentReviews(props.state.reviews))
@@ -427,14 +460,15 @@ button:focus-visible, summary:focus-visible, select:focus-visible { outline: 2px
 .review-workspace { display: grid; grid-template-columns: 224px minmax(0, 1fr); border: 1px solid var(--gray-150); border-radius: 8px; background: var(--gray-0); }
 .review-sidebar { min-width: 0; border-right: 1px solid var(--gray-150); }
 .review-list-heading { padding: 14px 12px; margin: 0; font-weight: 600; display: flex; justify-content: space-between; gap: 8px; }
-.review-page, .review-item-meta, .review-hint, .review-text-label, .review-pagination, .review-navigation, .review-source-empty { color: var(--color-text-secondary); font-size: 12px; font-weight: 400; }
+.review-page, .review-item-meta, .review-pagination, .review-navigation { color: var(--color-text-secondary); font-size: 12px; font-weight: 400; }
+.review-hint, .review-text-label, .review-source-empty { color: var(--color-text-secondary); font-size: 14px; font-weight: 400; }
 .review-list { display: flex; flex-direction: column; }
 .review-item { min-width: 0; width: 100%; padding: 12px; display: flex; flex-direction: column; gap: 6px; text-align: left; border: 0; border-top: 1px solid var(--gray-150); background: transparent; color: var(--color-text); }
 .review-item:hover { background: var(--gray-25); }
 .review-item[aria-current="true"] { background: var(--main-30); box-shadow: inset 3px 0 var(--main-color); }
-.review-item-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 600; }
+.review-item-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 14px; font-weight: 600; }
 .review-page { flex-shrink: 0; }
-.review-excerpt { font-size: 12px; line-height: 1.6; color: var(--color-text-secondary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.review-excerpt { font-size: 14px; line-height: 1.6; color: var(--color-text-secondary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .review-excerpt :deep(.katex), .review-anchor-excerpt :deep(.katex) { font-size: 1.05em; }
 .review-excerpt :deep(.katex-render-fallback), .review-anchor-excerpt :deep(.katex-render-fallback) { color: #cc0000; }
 .review-item-meta { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -443,19 +477,19 @@ button:focus-visible, summary:focus-visible, select:focus-visible { outline: 2px
 .review-detail-header, .review-section-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
 h3, h4, p { margin: 0; }
 h3 { font-size: 16px; font-weight: 600; display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; }
-h4 { font-size: 13px; font-weight: 600; }
+h4 { font-size: 14px; font-weight: 600; }
 .review-detail-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .review-detail-tags :deep(.ant-tag) { margin: 0; }
 .review-action { display: inline-flex; gap: 4px; align-items: center; justify-content: center; border: 0; border-radius: 4px; background: transparent; color: var(--main-color); font-size: 12px; padding: 4px; }
 .review-action:hover:not(:disabled) { background: var(--main-50); }
-.review-part-selector { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+.review-part-selector { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 14px; }
 select { background: var(--gray-0); color: var(--color-text); border: 1px solid var(--gray-200); border-radius: 4px; padding: 6px 8px; max-width: 100%; }
 .review-notice { font-size: 13px; background: var(--color-warning-50); color: var(--color-warning-700); padding: 10px 12px; border-radius: 4px; }
-.review-reason { font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
-.review-cluster-excerpt { margin: 4px 0 0; font-size: 12px; line-height: 1.6; color: var(--color-text-secondary); overflow-wrap: anywhere; }
+.review-reason { font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.review-cluster-excerpt { margin: 4px 0 0; font-size: 14px; line-height: 1.6; color: var(--color-text-secondary); overflow-wrap: anywhere; }
 .review-cluster-excerpt :deep(.katex) { font-size: 1.05em; }
 .review-cluster-excerpt :deep(.katex-render-fallback) { color: #cc0000; }
-.review-comparison { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
+.review-comparison { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; padding-top: 16px; border-top: 1px solid var(--gray-150); }
 .review-source, .review-text { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .review-source { align-self: start; }
 .review-source :deep(img) { max-height: 360px; width: 100%; object-fit: contain; }
@@ -465,14 +499,14 @@ select { background: var(--gray-0); color: var(--color-text); border: 1px solid 
 .review-target { padding: 12px; background: var(--gray-25); border-radius: 6px; display: flex; flex-direction: column; gap: 8px; }
 .review-target mark, .review-difference { color: var(--color-text); background: var(--color-warning-100); text-decoration: none; }
 .review-text-label { display: block; margin-bottom: 8px; }
-.review-diff { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 13px; line-height: 1.8; margin: 0; }
+.review-diff { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; line-height: 1.8; margin: 0; }
 .review-diff :deep(.katex) { font-size: 1.05em; }
 .review-diff :deep(.katex-display) { margin: 0.25rem 0; overflow-x: auto; overflow-y: hidden; }
 .review-diff :deep(.katex-render-fallback) { color: #cc0000; }
-.review-disclosure { font-size: 13px; min-width: 0; }
+.review-disclosure { font-size: 14px; min-width: 0; }
 .review-disclosure summary { cursor: pointer; color: var(--main-color); padding: 4px 0; }
 .review-editor { display: flex; flex-direction: column; gap: 12px; padding-top: 16px; border-top: 1px solid var(--gray-150); }
-.review-keep-danger { padding: 8px 12px; border: 1px solid var(--color-error-500); border-radius: 6px; background: var(--color-error-500); color: var(--gray-0); font: inherit; font-size: 13px; }
+.review-keep-danger { padding: 8px 12px; border: 1px solid var(--color-error-500); border-radius: 6px; background: var(--color-error-500); color: var(--gray-0); font: inherit; font-size: 14px; }
 .review-keep-danger:hover:not(:disabled) { background: var(--color-error-700); border-color: var(--color-error-700); }
 .review-keep-danger:disabled { background: var(--gray-100); border-color: var(--gray-150); color: var(--color-text-tertiary); }
 .review-source-actions { display: flex; align-items: center; gap: 4px; }
@@ -487,11 +521,16 @@ select { background: var(--gray-0); color: var(--color-text); border: 1px solid 
 .review-anchor-excerpt { flex: 1; min-width: 0; line-height: 1.6; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .review-anchor-badge { flex-shrink: 0; color: var(--main-color); font-weight: 600; }
 .review-pdf-preview { max-height: 70vh; overflow-y: auto; }
-.review-editor-label { font-size: 13px; }
-.review-editor textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 160px; padding: 12px; border: 1px solid var(--gray-200); border-radius: 6px; background: var(--gray-0); color: var(--color-text); font: inherit; font-size: 13px; line-height: 1.8; }
+.review-page-title { min-width: 0; display: flex; align-items: center; gap: 8px; }
+.review-page-title.title-draggable { cursor: move; touch-action: none; }
+.review-page-title-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.review-page-close-btn { margin-left: auto; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border: 0; border-radius: 6px; background: transparent; color: var(--color-text-secondary); cursor: pointer; }
+.review-page-close-btn:hover { background: var(--gray-100); color: var(--color-text); }
+.review-editor-label { font-size: 14px; }
+.review-editor textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 160px; padding: 12px; border: 1px solid var(--gray-200); border-radius: 6px; background: var(--gray-0); color: var(--color-text); font: inherit; font-size: 14px; line-height: 1.8; }
 .review-editor textarea:focus-visible { outline: 2px solid var(--main-color); outline-offset: 2px; }
 .review-editor-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
-.review-save { padding: 8px 12px; border: 1px solid var(--main-color); border-radius: 6px; background: var(--main-color); color: var(--gray-0); font: inherit; font-size: 13px; }
+.review-save { padding: 8px 12px; border: 1px solid var(--main-color); border-radius: 6px; background: var(--main-color); color: var(--gray-0); font: inherit; font-size: 14px; }
 .review-save:disabled { background: var(--gray-100); border-color: var(--gray-150); color: var(--color-text-tertiary); }
 .review-save-error { color: var(--color-error-700); font-size: 13px; }
 .review-disclosure[open] summary { margin-bottom: 12px; }

@@ -126,10 +126,10 @@ export function reviewComparison(record) {
   const before = record.before ?? record.candidates?.ocr ?? ''
   const corrected = record.status === 'machine_corrected' && record.applied !== false
   if (!corrected && record.candidates?.native && record.candidates.native !== before) {
-    return { before, after: record.candidates.native, label: 'PDF提取文字', kind: 'candidate' }
+    return { before, after: record.candidates.native, label: '修正建议', kind: 'candidate' }
   }
   if (typeof record.suggested_content === 'string' && record.kind === 'model_recognition_unclear') {
-    return { before, after: record.suggested_content, label: '模型建议', kind: 'candidate' }
+    return { before, after: record.suggested_content, label: '修正建议', kind: 'candidate' }
   }
   if (typeof record.after === 'string') return { before, after: record.after, label: '处理后文字', kind: 'snapshot' }
   return { before, after: null, label: '', kind: 'none' }

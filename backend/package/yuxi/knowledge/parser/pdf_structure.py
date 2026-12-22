@@ -181,12 +181,15 @@ def normalize_oxr_result(payload: dict) -> ParsedDocument:
 
 
 def render_document(blocks: list[dict], urls: dict[str, str] | None = None) -> str:
-    """按块顺序渲染正文，保留公式、HTML、图片与原图注。"""
+    """按块顺序渲染正文，保留公式、HTML、图片与原图注；跨页接续不穿越中间可见块。"""
     parts = []
     part_indexes = {}
     previous = None
     references = False
-    for block in blocks:
+    orders = {}
+    visible_orders = []
+    for i, block in enumerate(blocks):
+        orders[block.get("id")] = i
         kind = block["type"]
         if kind in {"page_header", "page_footer"}:
             continue
@@ -212,11 +215,17 @@ def render_document(blocks: list[dict], urls: dict[str, str] | None = None) -> s
             content = _delimit_text_math(content)
         join = block.get("recognition_join")
         if join and join["block_id"] in part_indexes:
-            index = part_indexes[join["block_id"]]
-            parts[index] += join["separator"] + content
-            part_indexes[block.get("id")] = index
-            previous = block
-            continue
+            # 接续两半之间隔着图、图题或其他可见块时不再穿越拼接，续句按文档序独立成段，
+            # 保持与原 PDF 一致的视觉顺序；页眉页脚与空块不算间隔。
+            prev_order = orders.get(join["block_id"])
+            if prev_order is not None and not any(
+                prev_order < order < i for order in visible_orders
+            ):
+                index = part_indexes[join["block_id"]]
+                parts[index] += join["separator"] + content
+                part_indexes[block.get("id")] = index
+                previous = block
+                continue
         boundaries = _reference_boundaries(content) if references and kind == "text" else []
         if boundaries:
             starts, ends = [0, *boundaries], [*boundaries, len(content)]
@@ -226,6 +235,7 @@ def render_document(blocks: list[dict], urls: dict[str, str] | None = None) -> s
         else:
             parts.append(content)
         part_indexes[block.get("id")] = len(parts) - 1
+        visible_orders.append(i)
         previous = block
     return "\n\n".join(parts).strip()
 
@@ -323,10 +333,11 @@ _PIPE_ROW = re.compile(r"^\|.*\|$")
 # 字符（b_jj、q_stj），上标保持单字符防 S^Ha 类词尾粘连；花括号内容仅认 ASCII，Unicode
 # 上下标（C₂H₆）原样可读不加工；脚注引用/单位定界后只否决连排延续字符（^ { _ \），
 # 放行行首脚注（^{a}Integral）与单位连写（cm^{-3}s^{-1}）。
-_MATH_SCRIPT_PART = r"(?:[_](?:\{[\w+−*/·,-]+\}|[\w*]{1,3})|[\^](?:\{[\w+−*/·,-]+\}|[\w*]))"
+_MATH_SCRIPT_PART = r"(?:[_](?:\{[\w+−*/·.,-]+\}|[\w*]{1,3})|[\^](?:\{[\w+−*/·.,-]+\}|[\w*]))"
 _MATH_ATOM = (
     rf"(?:(?:[A-Z][a-z]?(?:{_MATH_SCRIPT_PART})?)+"
-    rf"|(?:[a-z]{{1,3}}|[Α-Ωα-ω])(?:{_MATH_SCRIPT_PART}){{1,2}})"
+    rf"|(?:[a-z]{{1,3}}|[Α-Ωα-ω])(?:{_MATH_SCRIPT_PART}){{1,2}}"
+    rf"|\d+(?:\.\d+)?\s*[A-Za-z0-9]{{0,3}}(?:{_MATH_SCRIPT_PART})?)"
 )
 _MATH_UNIT = r"[a-zA-Z]{1,3}\^\{[+−-]?\d+\}"
 _MATH_CITATION = r"(?:^|(?<=[\w.)\]\s]))\^\{(?:[0-9][0-9,\s\-–]*|[a-zA-Z][a-zA-Z0-9,\-]*)\}"
@@ -340,11 +351,14 @@ _MATH_FRAGMENT = re.compile(
 
 
 def _wrap_math_fragment(match: re.Match) -> str:
-    """片段包裹：必须含上下标成分，且仅收 ASCII 与希腊字母内容防 KaTeX 渲染异常。"""
+    """片段包裹：必须含上下标成分，且仅收 ASCII、希腊字母与 unicode 负号防 KaTeX 渲染异常。"""
     token = match.group(0)
     if "_" not in token and "^" not in token:
         return token
-    if not all(ord(char) < 128 or 0x0391 <= ord(char) <= 0x03C9 for char in token):
+    if not all(
+        ord(char) < 128 or 0x0391 <= ord(char) <= 0x03C9 or char in "−–"
+        for char in token
+    ):
         return token
     return f"${token}$"
 

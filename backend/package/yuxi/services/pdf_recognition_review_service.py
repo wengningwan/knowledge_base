@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import unicodedata
 from copy import deepcopy
 from dataclasses import replace
 from random import uniform
 
-from yuxi.knowledge.parser.pdf_native import render_pdf_region_async
+from yuxi.knowledge.parser.pdf_native import (
+    read_native_page_async,
+    render_pdf_region_async,
+)
 from yuxi.knowledge.parser.pdf_recognition import (
     InvalidRecognitionResponse,
     decode_recognition_json,
@@ -112,7 +117,7 @@ async def review_recognition_seam(file_path, left_page, left, right, executor) -
     return 0
 
 
-async def review_recognition_final(file_path, page, blocks, context, targets, joins, executor):
+async def review_recognition_final(file_path, page, blocks, context, targets, joins, executor, native=()):
     """结合成稿上下文、整页原图和疑点裁图，返回该页终审结果。"""
     regions = [(page, [0, 0, 1, 1], 3), (page, [0, 0, 0.53, 1], 5), (page, [0.47, 0, 1, 1], 5)]
     prompt_joins = []
@@ -139,11 +144,63 @@ async def review_recognition_final(file_path, page, blocks, context, targets, jo
         }, ensure_ascii=False),
         [await render_pdf_region_async(file_path, number, box, scale=scale) for number, box, scale in regions],
         system_prompt=FINAL_REVIEW_PROMPT, page=page, group="final",
-        apply=lambda text: _validate_final_review(page, blocks, targets, joins, text),
+        apply=lambda text: _validate_final_review(page, blocks, targets, joins, text, native),
     )
 
 
-def _validate_final_review(page, blocks, targets, joins, text):
+def _issue_text_layer_verdict(current, original, block_content, native):
+    """终审意见的三级文字层核验：返回 (判定, 文字层定位bbox)。
+
+    判定 backed=模型有据、conflict=语言习惯误报、unknown=无法核验。
+    三段拼接窗口（current 前后各 8 字 + original/current）兜底纯数字、
+    英文类建议；文字层可定位成稿写法时同时返回实际行 bbox，供校正
+    模型给出的定位框。
+    """
+    def norm(value) -> str:
+        return unicodedata.normalize("NFKC", "".join(str(value).split()))
+
+    native_key = norm("".join(str(item.get("content", "")) for item in native))
+    original_norm = norm(original)
+    current_norm = norm(current)
+    if not native_key:
+        return "unknown", None
+    located = None
+    best_hits = 0
+    if block_content and current_norm:
+        # 文字层按视觉行聚合，成稿窗口常跨行：用滑动 8 字窗口取命中最多的行。
+        for row in native:
+            row_bbox = row.get("bbox")
+            row_content = norm(row.get("content"))
+            if not row_bbox or len(row_bbox) != 4 or not row_content:
+                continue
+            pieces = max(1, len(current_norm) - 7)
+            hits = sum(1 for i in range(pieces) if current_norm[i:i + 8] in row_content)
+            if hits > best_hits:
+                best_hits = hits
+                located = list(row_bbox)
+    window_backed = window_conflict = False
+    if block_content and current_norm and current_norm in norm(block_content):
+        raw = block_content.find(current)
+        if raw >= 0:
+            left = block_content[max(0, raw - 8):raw]
+            right = block_content[raw + len(current): raw + len(current) + 8]
+            window_backed = norm(left + original + right) in native_key
+            window_conflict = norm(left + current + right) in native_key
+    if window_backed != window_conflict:
+        # 窗口一真一假即有定论：单字、短串替换也能精确拦截语言先验误报
+        # （如被误改的字在页面另一处出现过，全文命中不代表位置正确）。
+        return ("backed" if window_backed else "conflict"), located
+    if original_norm and original_norm in native_key:
+        return "backed", located
+    segments = re.findall(r"[\u4e00-\u9fff]{6,}", original_norm)
+    if segments and any(segment in native_key for segment in segments):
+        return "backed", located
+    if not segments:
+        return "unknown", located
+    return "conflict", located
+
+
+def _validate_final_review(page, blocks, targets, joins, text, native=()):
     """校验终审结论及可供人工核对的原文位置，避免任意重写。"""
     payload = decode_recognition_json(text)
     if (
@@ -206,10 +263,26 @@ def _validate_final_review(page, blocks, targets, joins, text):
             candidate = before.replace(current, original, 1)
             if block["type"] == "formula":
                 candidate = format_recognition_formula(candidate) if candidate.strip() else candidate
+        block_content = block["content"] if target is not None else ""
+        verdict, located = _issue_text_layer_verdict(current, original, block_content, native)
+        prefix = ""
+        if verdict == "conflict":
+            # 模型声称的原文在文字层中无依据：可能为语言习惯改写的误报，
+            # 不采信也不丢弃——标注冲突交人工以原图为准。
+            prefix = "【文字层冲突】疑似按语言习惯补写，请以原图裁图为准仔细核对。"
+            logger.warning(
+                f"[pdf_review] final issue text-layer conflict page={page} "
+                f"original={original[:40]!r}"
+            )
+        if located is not None and overlap_fraction(box, located) < 0.2:
+            # 模型给的定位框与文字层实际位置偏差过大：按文字层坐标校正裁图。
+            box = located
+            prefix += "【定位已校正】"
+        issue_reason = prefix + item["reason"]
         reviews.append({
             "id": f"review-final-{page}-{index}", "kind": "model_recognition_unclear", "status": "unresolved",
             "block_id": target, "page": page, "bbox": box, "before": before,
-            "reason": item["reason"], "suggested_content": candidate,
+            "reason": issue_reason, "suggested_content": candidate,
         })
 
     if (item := payload["join_issue"]) is not None:
@@ -249,12 +322,41 @@ def _supports_final_keep(target: dict, evidence) -> bool:
     return True
 
 
+def _expand_review_box_to_rows(box, native) -> list:
+    """意见框高度不足一行字高时，扩展到覆盖相交的文字层行。
+
+    模型给的定位框常是细条（半行高），直接渲染只截到字的腰部；
+    扩展到相交的文字层行后裁图展示完整行，便于人工对照。
+    """
+    x0, y0, x1, y1 = (float(value) for value in box)
+    if y1 - y0 >= 0.02 or not native:
+        return [x0, y0, x1, y1]
+    rows = []
+    for item in native:
+        row_box = item.get("bbox")
+        if not row_box or len(row_box) != 4:
+            continue
+        overlap = min(y1, row_box[3]) - max(y0, row_box[1])
+        row_height = row_box[3] - row_box[1]
+        if row_height > 0 and overlap / row_height >= 0.3:
+            rows.append(row_box)
+    if not rows:
+        return [x0, y0, x1, y1]
+    return [
+        min(x0, min(row[0] for row in rows)),
+        min(y0, min(row[1] for row in rows)),
+        max(x1, max(row[2] for row in rows)),
+        max(y1, max(row[3] for row in rows)),
+    ]
+
+
 async def attach_recognition_review_images(document, file_path, control=None) -> None:
     """为待确认项登记原图，沿用解析版本的图片上传和授权。"""
     from pypdfium2 import PdfiumError
 
     from yuxi.services.pdf_document_service import normalize_document_image
 
+    native_by_page: dict[int, list] = {}
     for row in document.reviews:
         if row["status"] != "unresolved":
             continue
@@ -266,9 +368,14 @@ async def attach_recognition_review_images(document, file_path, control=None) ->
                 await control.check_cancelled()
             asset_id = f"{row['id']}_{field}"
             try:
-                box = region["bbox"]
+                page = region["page"]
+                native = native_by_page.get(page)
+                if native is None:
+                    native = await read_native_page_async(file_path, page)
+                    native_by_page[page] = native
+                box = _expand_review_box_to_rows(region["bbox"], native)
                 scale = 3 if (box[2] - box[0]) * (box[3] - box[1]) >= 0.5 else 5
-                image = await render_pdf_region_async(file_path, region["page"], box, scale=scale)
+                image = await render_pdf_region_async(file_path, page, box, scale=scale)
                 image, mime = await asyncio.to_thread(normalize_document_image, image)
             except (PdfiumError, OSError, ValueError) as exc:
                 logger.warning(f"[pdf_recognition] review_crop={asset_id} page={region['page']} error={type(exc).__name__}")

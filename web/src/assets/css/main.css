@@ -2,6 +2,7 @@
 @import './base.dark.css';
 @import './shorts.css';
 @import './dashboard.css';
+@import './modal-window.css';
 @import './code-highlight.less';
 
 :root {
