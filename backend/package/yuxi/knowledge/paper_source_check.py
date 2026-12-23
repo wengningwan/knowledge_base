@@ -272,7 +272,9 @@ def extend_plan(plan, supplement, known_ids, reserved, notices):
                 if identity != (compact_source(owner), compact_source(current["name"])):
                     notices.append(("ambiguous_experiment_scope", "补读的实验名称与原编号不符，未合并。", {"record": run}))
                     continue
-                current["design"].extend(term for term in run["design"] if term not in current["design"])
+                # design 在字段契约中可选，模型可能不返回；缺键时补空列表再合并，与全仓 .get 惯例一致。
+                current_design = current.setdefault("design", [])
+                current_design.extend(term for term in run.get("design", ()) if term not in current_design)
                 for side in ("methods", "results"):
                     refs = current[side]["evidence_ids"]
                     refs.extend(ref for ref in run[side]["evidence_ids"] if ref not in refs)

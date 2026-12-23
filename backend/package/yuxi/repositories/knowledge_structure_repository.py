@@ -31,6 +31,15 @@ class StructureConflictError(ValueError):
     """正文或任务版本变化，需要重新读取。"""
 
 
+# 结构化失败写入文件行的错误前缀：续跑入口用它区分「纯结构化失败」与「入库环节失败」。
+STRUCTURE_FAILURE_MESSAGE_PREFIXES = ("结构化失败：", "结构化已取消：")
+
+
+def is_structure_failure_message(message: str | None) -> bool:
+    """判断文件错误信息是否来自结构化失败或取消（分块与向量完好，可只重跑抽取）。"""
+    return bool(message) and str(message).startswith(STRUCTURE_FAILURE_MESSAGE_PREFIXES)
+
+
 class KnowledgeStructureRepository:
     """只在调用者拥有的事务内读写实验记录。"""
 
@@ -135,7 +144,11 @@ class KnowledgeStructureRepository:
             session, kb_id=revision.kb_id, file_id=revision.file_id, uid=uid,
             permission=ResourcePermission.MANAGE, lock=lock,
         )
-        if record.status not in {"indexed", "done"} or record.markdown_file != revision.markdown_file:
+        # 结构化失败落库的 error_indexing（错误带前缀）说明分块与向量完好，允许只重跑抽取。
+        status_ok = record.status in {"indexed", "done"} or (
+            record.status == "error_indexing" and is_structure_failure_message(record.error_message)
+        )
+        if not status_ok or record.markdown_file != revision.markdown_file:
             raise StructureConflictError("正文已变化，本次实验抽取已失效")
         latest = await self.latest(session, kb_id=revision.kb_id, file_id=revision.file_id)
         if latest.revision_id != revision.revision_id:
@@ -199,8 +212,8 @@ class KnowledgeStructureRepository:
         await self.flush_extraction(session)
 
     async def finish_success(self, session, task, result):
-        """与 Task success 同事务把已保存候选标记为机器草稿。"""
-        revision, _file = await self.require_input(
+        """与 Task success 同事务把已保存候选标记为机器草稿，并把结构化失败文件恢复为已入库。"""
+        revision, file = await self.require_input(
             session, task_id=task.id, uid=task.payload["operator_id"], lock=True,
         )
         if (
@@ -214,15 +227,44 @@ class KnowledgeStructureRepository:
         }
         revision.status = "draft"
         revision.updated_at = utc_now()
+        # require_input 已持文件行锁；仅结构化失败落库的 error_indexing 需要恢复，其余状态不动。
+        if file.status == "error_indexing" and is_structure_failure_message(file.error_message):
+            file.status = "indexed"
+            file.error_message = None
+            file.updated_by = revision.operator_id
+            file.updated_at = utc_now()
         await self.flush_extraction(session)
 
     async def finish_failure(self, session, task, error):
-        """随 Task 终态收敛失败或取消，保留真实失败原因。"""
+        """随 Task 终态收敛失败或取消，并把结构化失败同步到文件行；状态原因一律不抛出。"""
         revision = await session.get(KnowledgeStructureRevision, task.id)
-        if revision is not None and revision.status == "pending":
-            revision.status = "cancelled" if task.cancel_requested else "failed"
-            revision.error_message = error
-            revision.updated_at = utc_now()
+        if revision is None or revision.status != "pending":
+            return
+        cancelled = bool(task.cancel_requested)
+        revision.status = "cancelled" if cancelled else "failed"
+        revision.error_message = error
+        revision.updated_at = utc_now()
+        # 调用方已持 Task 行锁，这里再取文件行锁（与 finish_index 同序），排除并发的意图创建与重新入库。
+        record = await session.scalar(
+            select(KnowledgeFile).where(
+                KnowledgeFile.kb_id == revision.kb_id, KnowledgeFile.file_id == revision.file_id,
+            ).with_for_update()
+        )
+        if record is None or record.markdown_file != revision.markdown_file:
+            return
+        # indexed/done 的失败照常落状态；结构化失败续跑的再次失败也允许刷新错误信息。
+        status_updatable = record.status in {"indexed", "done"} or (
+            record.status == "error_indexing" and is_structure_failure_message(record.error_message)
+        )
+        if not status_updatable:
+            return
+        latest = await self.latest(session, kb_id=revision.kb_id, file_id=revision.file_id)
+        if latest is None or latest.revision_id != revision.revision_id:
+            return  # 已有更新版本，旧任务的迟到失败不改写文件状态
+        record.status = "error_indexing"
+        record.error_message = f"结构化{'已取消' if cancelled else '失败'}：{error}"
+        record.updated_by = revision.operator_id
+        record.updated_at = utc_now()
 
     async def read_result(self, session, revision):
         """只返回指定版本的卡片和证据。"""

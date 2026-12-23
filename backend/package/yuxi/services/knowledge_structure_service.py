@@ -45,6 +45,7 @@ from yuxi.repositories.knowledge_structure_repository import (
     KnowledgeStructureRepository,
     StructureConflictError,
     StructureNotFoundError,
+    is_structure_failure_message,
 )
 from yuxi.repositories.task_repository import TaskRepository
 from yuxi.services.model_usage import stats_record
@@ -77,7 +78,7 @@ async def finish_index_with_structure(
         )
         structure_task = await _create_structure_intent(
             session, file=published_file, model_spec=kb.llm_model_spec,
-            source_hash=source_hash, operator_id=operator_id,
+            source_hash=source_hash, operator_id=operator_id, reuse_batches=True,
         )
 
     if processing_task_id is not None and processing_owner is not None:
@@ -126,13 +127,17 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                 },
                 "message": revision.error_message or "", "cards": [], "evidence": [],
                 "review_status": "machine_only",
+                # 结构化失败落库的 error_indexing：分块与向量完好，面板可直接续跑而无需重试入库。
+                "structure_only_resume": (
+                    file.status == "error_indexing" and is_structure_failure_message(file.error_message)
+                ),
             }
             if file.markdown_file != revision.markdown_file:
-                result.update(status="stale", message="正文已变化，请重新入库生成当前版本实验草稿。")
+                result.update(status="stale", structure_only_resume=False, message="正文已变化，请重新入库生成当前版本实验草稿。")
                 return result
             markdown = await _read_structure_markdown(revision.markdown_file, kb_id=kb_id, file_id=file_id)
             if source_sha256(markdown) != revision.source_sha256:
-                result.update(status="stale", message="正文内容与抽取版本不一致，请重新入库。")
+                result.update(status="stale", structure_only_resume=False, message="正文内容与抽取版本不一致，请重新入库。")
                 return result
             if "experiment_inventory" in coverage:
                 result["coverage"]["experiment_inventory"] = coverage["experiment_inventory"]
@@ -510,8 +515,10 @@ async def retry_experiment_cards(kb_id, file_id, *, uid, revision_id, expected_s
                 or previous.status not in {"failed", "cancelled"}
             ):
                 raise StructureConflictError("实验草稿或正文已变化，请刷新后重试")
-            if file.status not in {"indexed", "done"}:
-                raise StructureConflictError("请等待原文入库成功后重试")
+            # 结构化失败落库的 error_indexing（错误带前缀）说明分块与向量完好，允许直接续跑抽取。
+            structure_only_failure = file.status == "error_indexing" and is_structure_failure_message(file.error_message)
+            if file.status not in {"indexed", "done"} and not structure_only_failure:
+                raise StructureConflictError("文件未处于已入库状态，请先在文件列表执行「重试入库」再继续结构化")
             if not await repo.has_paper_chunks(
                 session, kb_id=kb_id, file_id=file_id, source_sha256=expected_source_sha256,
             ):
@@ -563,8 +570,10 @@ async def restructure_experiment_cards(kb_id, file_id, *, uid, model_spec, expec
             )
             if not _is_pdf_file(file):
                 raise ValueError("规范实验 JSON 需要可核对页码的 PDF 原件")
-            if file.status not in {"indexed", "done"}:
-                raise StructureConflictError("请等待原文入库成功后再重新结构化")
+            # 同「继续结构化」：结构化失败落库的 error_indexing 允许直接换模型全新抽取。
+            structure_only_failure = file.status == "error_indexing" and is_structure_failure_message(file.error_message)
+            if file.status not in {"indexed", "done"} and not structure_only_failure:
+                raise StructureConflictError("文件未处于已入库状态，请先在文件列表执行「重试入库」再重新结构化")
             latest = await repo.latest(session, kb_id=kb_id, file_id=file_id)
             if latest is not None and latest.status == "pending":
                 raise StructureConflictError("已有结构化任务进行中，请等待完成或先取消")
@@ -644,7 +653,12 @@ async def run_knowledge_structure(context):
             "schema": STRUCTURE_VERSION, "prompt": STRUCTURE_PROMPT_VERSION,
         }
         if previous_input and previous_input != snapshot:
-            raise StructureConflictError("模型、正文证据或抽取规则已变化，请重新结构化")
+            if not context.payload.get("reuse_batches"):
+                raise StructureConflictError("模型、正文证据或抽取规则已变化，请重新结构化")
+            # 继承路径的批次无法复用（分块配置或附属数据漂移）：清空转全新重跑，不再把重试入库打回失败。
+            logger.warning(f"[knowledge_structure] task_id={context.task_id} resume_input_mismatch fresh_restart")
+            previous_input, saved = None, {}
+            control.stage_results = {}
         if not previous_input:
             await control.publish_inventory(resume_input=snapshot)
         control.input_digest = content_digest([revision.kb_id, revision.file_id, snapshot])
@@ -820,8 +834,28 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
         and previous.source_sha256 == source_hash and previous.model_spec == model_spec
     ):
         return None
-    payload = {"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": reuse_batches}
-    if reuse_batches:
+    # 先判定继承资格再写 payload：仅兼容的失败版本可复用批次；首次入库或规则版本变化时全新抽取。
+    # 模型兼容语义：库未配入库模型时沿用 resume_input 固定的实际模型续跑（revision.model_spec 为空、
+    # worker 回落系统默认，与传入值比较会恒不等）；库显式配置了不同的模型则视为换模型，放弃批次、
+    # 按库模型全新抽取。legacy 版本（无固定模型）仍要求 model_spec 与 parse_assets_file 一致。
+    saved = (previous.coverage or {}) if previous is not None else {}
+    pinned = (saved.get("resume_input") or {}).get("model")
+    model_compatible = pinned is None or not model_spec or pinned == model_spec
+    inherit = bool(
+        reuse_batches and previous is not None and previous.status in {"failed", "cancelled"}
+        and previous.source_sha256 == source_hash and previous.markdown_file == file.markdown_file
+        and previous.prompt_version == STRUCTURE_PROMPT_VERSION and previous.schema_version == STRUCTURE_VERSION
+        and model_compatible and (
+            pinned is not None or (
+                previous.model_spec == model_spec and previous.parse_assets_file == file.parse_assets_file
+            )
+        )
+    )
+    if inherit and pinned:
+        # 续跑沿用已固定的实际模型；仅当库显式配置了不同模型时才不会走到这里。
+        model_spec = pinned
+    payload = {"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": inherit}
+    if inherit:
         payload["resume_from_revision_id"] = previous.revision_id
     task = await tasker.create_in_session(
         session, name=f"实验卡片：{file.filename}", task_type=TASK_TYPE, payload=payload,
@@ -830,19 +864,12 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
         session, task_id=task.id, file=file, model_spec=model_spec,
         source_sha256=source_hash, operator_id=operator_id,
     )
-    if (
-        reuse_batches and previous is not None and previous.status in {"failed", "cancelled"}
-        and previous.source_sha256 == source_hash and previous.markdown_file == file.markdown_file
-    ):
-        saved = previous.coverage or {}
-        if saved.get("resume_input"):
+    if inherit:
+        if pinned:
             # 新修订必须在投递前已拥有全部恢复输入，即使刚排队就被取消也能继续。
             revision.parse_assets_file = previous.parse_assets_file
             revision.coverage = {k: v for k, v in saved.items() if k in {"resume_input", "stage_results"}}
-        elif (
-            previous.model_spec == model_spec and previous.parse_assets_file == file.parse_assets_file
-            and previous.prompt_version == revision.prompt_version and previous.schema_version == revision.schema_version
-        ):
+        else:
             revision.coverage = {"stage_results": saved.get("stage_results", {})}
         await repo.flush_extraction(session)
     return task

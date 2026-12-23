@@ -35,7 +35,12 @@
         </div>
         <div v-else class="empty-result">未找到匹配的文件</div>
       </div>
-      <FileDetailModal v-model:open="modalOpen" :kb-id="selectedKbId" :file-id="selectedFileId" />
+      <FileDetailModal
+        v-model:open="modalOpen"
+        :kb-id="selectedKbId"
+        :file-id="selectedFileId"
+        :visible-modes="QA_VISIBLE_VIEW_MODES"
+      />
     </template>
   </BaseToolCall>
 </template>
@@ -45,6 +50,7 @@ import { computed, ref } from 'vue'
 import { FileText } from '@lucide/vue'
 import BaseToolCall from '../BaseToolCall.vue'
 import FileDetailModal from '@/components/FileDetailModal.vue'
+import { QA_VISIBLE_VIEW_MODES } from '@/utils/knowledge_file_policy'
 import { parseToolCallArgs } from '../toolRegistry'
 
 const props = defineProps({

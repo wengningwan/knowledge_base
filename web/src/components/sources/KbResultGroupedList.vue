@@ -46,6 +46,7 @@
       v-model:open="fileDetailOpen"
       :kb-id="fileDetailKbId"
       :file-id="fileDetailFileId"
+      :visible-modes="QA_VISIBLE_VIEW_MODES"
     />
   </div>
 </template>
@@ -55,6 +56,7 @@ import { computed, ref } from 'vue'
 import { FileText, Eye } from '@lucide/vue'
 import KbFileChunksModal from './KbFileChunksModal.vue'
 import FileDetailModal from '@/components/FileDetailModal.vue'
+import { QA_VISIBLE_VIEW_MODES } from '@/utils/knowledge_file_policy'
 import { groupKnowledgeChunks } from '@/utils/kbResultGroups.js'
 
 const props = defineProps({

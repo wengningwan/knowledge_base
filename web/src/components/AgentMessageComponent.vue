@@ -126,6 +126,7 @@
     v-model:open="sourceOpen"
     :kb-id="sourcePaper.kb_id"
     :file-id="sourcePaper.file_id"
+    :visible-modes="QA_VISIBLE_VIEW_MODES"
   />
 </template>
 
@@ -144,6 +145,7 @@ import { buildMentionDisplayLabels } from '@/utils/mention_utils'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
 import { enrichTaskToolCalls } from '@/components/ToolCallingResult/toolRegistry'
 import FileDetailModal from '@/components/FileDetailModal.vue'
+import { QA_VISIBLE_VIEW_MODES } from '@/utils/knowledge_file_policy'
 import { parseKnowledgeSourceLink } from '@/utils/knowledgeSourceLinks'
 
 const sourcePaper = ref(null)

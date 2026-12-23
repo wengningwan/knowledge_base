@@ -192,6 +192,7 @@
         :key="`experiments-${file.file_id}`"
         :kb-id="kbId"
         :file-id="file.file_id"
+        :file-status="file.status"
         :can-manage="canManage"
       />
       <KeepAlive :max="1">
@@ -257,7 +258,9 @@ const props = defineProps({
     type: [String, Number],
     default: ''
   },
-  canManage: { type: Boolean, default: false }
+  canManage: { type: Boolean, default: false },
+  // 受限入口（问答引用链接等）只开放白名单页签；null 表示不限制。
+  visibleModes: { type: Array, default: null }
 })
 
 const emit = defineEmits(['update:open', 'closed', 'review-saved'])
@@ -471,6 +474,10 @@ const availableViewModes = computed(() => {
   // 实验卡片与 Chunks 同为已入库（done/indexed）后可用，复用同一状态判断。
   if (hasChunkPreview.value) modes.push('experiments')
   modes.push('usage')
+  // 受限入口按白名单裁剪页签，顺序保持原有优先级。
+  if (Array.isArray(props.visibleModes)) {
+    return modes.filter((mode) => props.visibleModes.includes(mode))
+  }
   return modes
 })
 const hasAvailableView = computed(() => availableViewModes.value.length > 0)
@@ -532,7 +539,11 @@ const loadBasicInfo = async () => {
     }
 
     file.value = nextFile
-    viewMode.value = getDefaultDetailView(nextFile)
+    // 默认页签不在白名单内时回退到白名单首个可用项。
+    const defaultView = getDefaultDetailView(nextFile)
+    viewMode.value = availableViewModes.value.includes(defaultView)
+      ? defaultView
+      : availableViewModes.value[0] || 'markdown'
   } catch (error) {
     if (requestId !== basicRequestSeq) return
     console.error('加载文件基本信息失败:', error)

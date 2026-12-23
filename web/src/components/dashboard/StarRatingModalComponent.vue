@@ -77,8 +77,22 @@
               </div>
               <div class="qa-row">
                 <span class="qa-label">答：</span>
-                <span class="qa-text">{{ item.message_content }}</span>
+                <span
+                  class="qa-text"
+                  :class="{ collapsed: !expandedStates.get(`${item.id}-answer`) }"
+                >
+                  {{ item.message_content }}
+                </span>
               </div>
+              <a-button
+                v-if="shouldShowExpandButton(item.message_content)"
+                type="link"
+                size="small"
+                class="expand-button"
+                @click="toggleExpand(item.id)"
+              >
+                {{ expandedStates.get(`${item.id}-answer`) ? '收起' : '展开全部' }}
+              </a-button>
             </div>
 
             <div v-if="item.comment" class="comment-section">
@@ -142,6 +156,31 @@ const show = () => {
 
 defineExpose({ show })
 
+// 与反馈详情一致的折叠阈值（答内容超过 8 行才显示展开按钮）
+const CONFIG = {
+  MESSAGE_MAX_LINES: 8,
+  AVG_CHARS_PER_LINE: 30
+}
+
+// 展开状态映射（使用 Map 避免直接修改对象）
+const expandedStates = ref(new Map())
+
+// 估算文本行数（中英文混合按每行平均字符数折算）
+const estimateLines = (text) => {
+  if (!text) return 0
+  return Math.ceil(text.length / CONFIG.AVG_CHARS_PER_LINE)
+}
+
+const shouldShowExpandButton = (content) => {
+  return estimateLines(content) > CONFIG.MESSAGE_MAX_LINES
+}
+
+const toggleExpand = (itemId) => {
+  const key = `${itemId}-answer`
+  const currentState = expandedStates.value.get(key) ?? false
+  expandedStates.value.set(key, !currentState)
+}
+
 const loadStarRatings = async () => {
   loadingStarRatings.value = true
   try {
@@ -150,6 +189,8 @@ const loadStarRatings = async () => {
     })
     starRatings.value = response.items || []
     truncated.value = Boolean(response.truncated)
+    // 重置展开状态
+    expandedStates.value.clear()
   } catch (error) {
     console.error('加载星级评价列表失败:', error)
     message.error(error.message || '加载星级评价列表失败，请稍后重试')
@@ -382,7 +423,26 @@ watch(
     background: var(--gray-50);
     padding: 8px 10px;
     border-radius: 6px;
+    overflow: hidden;
+    transition: max-height 0.3s ease;
+
+    &.collapsed {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 8;
+      line-clamp: 8;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
   }
+}
+
+.expand-button {
+  align-self: flex-start;
+  padding: 0;
+  height: auto;
+  font-size: 12px;
+  color: var(--main-color);
 }
 
 .comment-section {

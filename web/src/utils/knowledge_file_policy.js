@@ -32,7 +32,7 @@ const PROCESSING_STATUSES = new Set(['processing', 'waiting', 'parsing', 'indexi
 const INDEXABLE_STATUSES = new Set(['parsed', 'error_indexing', 'done', 'indexed'])
 const PARSEABLE_STATUSES = new Set(['uploaded', 'error_parsing'])
 const DOWNLOADABLE_STATUSES = new Set(['done', 'indexed', 'parsed', 'error_indexing'])
-const CHUNK_PREVIEW_STATUSES = new Set(['done', 'indexed'])
+const CHUNK_PREVIEW_STATUSES = new Set(['done', 'indexed', 'error_indexing'])
 const STATUS_SORT_ORDER = {
   done: 1,
   indexed: 1,
@@ -144,3 +144,6 @@ export const getDefaultDetailView = (record) => {
   if (!canPreviewParsed(record) && canPreviewOriginal(record)) return 'source'
   return 'markdown'
 }
+
+/** 问答引用场景只开放源文件与 Markdown 页签，解析中间产物不对外暴露。 */
+export const QA_VISIBLE_VIEW_MODES = ['source', 'markdown']

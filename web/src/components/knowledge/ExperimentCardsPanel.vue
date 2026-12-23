@@ -33,6 +33,9 @@
             @submitted="refresh"
           />
         </div>
+        <div v-else-if="indexingFailed && canManage" class="resume-actions">
+          <span>请在文件列表对该文件执行「重试入库」，入库完成后回到这里继续结构化。</span>
+        </div>
       </template>
       <details v-if="inventory.length" :key="`inventory-${snapshot.revision_id}`" class="experiment-inventory">
         <summary>实验清单 · {{ inventory.length }} 组</summary>
@@ -104,6 +107,7 @@ import CanonicalExperimentWorkspace from './CanonicalExperimentWorkspace.vue'
 const props = defineProps({
   kbId: { type: [String, Number], required: true },
   fileId: { type: [String, Number], required: true },
+  fileStatus: { type: String, default: '' },
   canManage: { type: Boolean, default: false }
 })
 const snapshot = ref(null)
@@ -127,6 +131,13 @@ let disposed = false
 
 const active = computed(() => ['pending', 'running'].includes(snapshot.value?.status))
 const inventory = computed(() => snapshot.value?.coverage?.experiment_inventory || [])
+// 文件被标记为「重试入库」时分两种情况：结构化失败落库的（structure_only_resume，分块与向量完好）可直接续跑抽取；
+// 入库环节失败的（无该标志）chunk 可能不完整，必须先回列表重试入库，继续抽取会拿到残缺输入。
+const structureResumeOnly = computed(() =>
+  props.fileStatus === 'error_indexing' && snapshot.value?.structure_only_resume === true)
+const indexingFailed = computed(() =>
+  props.fileStatus === 'error_indexing' && snapshot.value?.structure_only_resume !== true)
+const revisionRetryable = computed(() => props.canManage && ['failed', 'cancelled'].includes(snapshot.value?.status))
 const hasResultCoverage = computed(() => inventory.value.some((group) => group.result_coverage))
 const extractionState = { true: '已完成', false: '待完成', needs_review: '待复核', null: '未标注出处' }
 const gapState = { missing: '未找到', rejected: '未通过校验', mismatched: '与清单不一致', misplaced: '保存在其他栏目' }
@@ -138,12 +149,24 @@ const formatResultCoverage = ({ basis, expected, found, accepted, inventory_comp
 }
 
 const canonicalRevisionId = computed(() => snapshot.value?.canonical_available ? snapshot.value.revision_id : '')
-const canRetry = computed(() => props.canManage && ['failed', 'cancelled'].includes(snapshot.value?.status))
-const statusLabel = computed(() => ({
-  not_generated: '尚未生成实验卡片', pending: '原文已入库，等待生成实验卡片',
-  running: '原文已入库，正在生成实验卡片',
-  failed: '原文已入库，实验卡片生成失败', cancelled: '实验卡片生成已取消', stale: '实验草稿对应旧正文'
-}[snapshot.value?.status] || '实验卡片状态未知'))
+const canRetry = computed(() => revisionRetryable.value && !indexingFailed.value)
+const statusLabel = computed(() => {
+  if (props.fileStatus === 'error_indexing' && revisionRetryable.value) {
+    if (structureResumeOnly.value) {
+      return snapshot.value?.status === 'cancelled'
+        ? '实验卡片生成已取消，原文索引完好，可直接继续结构化'
+        : '结构化失败，原文索引完好，可直接继续结构化'
+    }
+    return snapshot.value?.status === 'cancelled'
+      ? '实验卡片生成已取消，请在文件列表重试入库'
+      : '实验卡片生成失败，请在文件列表重试入库'
+  }
+  return ({
+    not_generated: '尚未生成实验卡片', pending: '原文已入库，等待生成实验卡片',
+    running: '原文已入库，正在生成实验卡片',
+    failed: '原文已入库，实验卡片生成失败', cancelled: '实验卡片生成已取消', stale: '实验草稿对应旧正文'
+  }[snapshot.value?.status] || '实验卡片状态未知')
+})
 const noticeType = computed(() => ['failed', 'cancelled', 'stale'].includes(snapshot.value?.status) ? 'warning' : 'info')
 
 /** 每次读取废弃旧请求；轮询只在任务进行中继续。 */
