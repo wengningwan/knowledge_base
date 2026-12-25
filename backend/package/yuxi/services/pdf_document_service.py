@@ -126,7 +126,10 @@ async def enrich_document(result, file_path: str, params: dict, control=None, *,
                 owner = native_figures.get(native["retry_with"], {}) if native.get("retry_with") else native
                 if failure := owner.get("location_failure"):
                     reason += f"。二次定位未通过（{failure}）"
-                data, widened, fallback_note = await _render_declared_region(file_path, block, result.blocks)
+                caption_id = by_figure.get(block["id"], {}).get("caption_block_id")
+                data, widened, fallback_note = await _render_declared_region(
+                    file_path, block, result.blocks, native_figures, caption_id
+                )
                 reason += fallback_note
                 if data is None:
                     block["content"] = f"【插图见原 PDF 第 {block['page']} 页】"
@@ -188,9 +191,84 @@ def _is_full_page_region(item: dict) -> bool:
     return box[2] - box[0] >= 0.9 and box[3] - box[1] >= 0.9
 
 
-_FALLBACK_EXPAND = 0.03
-_FALLBACK_GAP = 0.005
-_FALLBACK_OBSTACLE_TYPES = {"text", "title", "table", "formula", "page_header", "page_footer"}
+async def _render_declared_region(
+    file_path: str, block: dict, result_blocks: list[dict], native_figures: dict, caption_id: str | None
+) -> tuple[bytes | None, list[float] | None, str]:
+    """原生提取失败时裁剪声明区域，范围不可靠或渲染失败时返回占位原因。"""
+    from yuxi.knowledge.parser.pdf_native import render_pdf_region_async
+    from yuxi.knowledge.parser.pdf_repair_rules import figure_regions_conflict
+
+    bbox = block.get("bbox")
+    if not _finite_area_bbox(bbox):
+        return None, None, "。声明范围无效，未按声明区域兜底"
+    same_page = [candidate for candidate in result_blocks if candidate.get("page") == block["page"]]
+    widened = _widened_declared_region(bbox, same_page, caption_id)
+    if _is_full_page_region({"bbox": widened}):
+        return None, None, "。声明范围接近整页，混入正文风险高，未按声明区域兜底"
+
+    # 原生图和二次定位图已在遍历前确定，后出现的成功图位也优先于当前兜底图。
+    for other in same_page:
+        if other is block or other.get("type") not in {"picture", "chemical_structure"}:
+            continue
+        native = native_figures.get(other["id"], {})
+        if native.get("data"):
+            occupied = native["bbox"]
+        elif other.get("asset_id"):
+            occupied = other["bbox"]
+        else:
+            continue
+        if figure_regions_conflict(widened, occupied):
+            return None, None, f"。裁剪范围与同页插图 {other['id']} 重叠，未重复出图"
+    try:
+        return await render_pdf_region_async(file_path, block["page"], widened), widened, ""
+    except Exception as exc:  # noqa: BLE001
+        return None, None, f"。按声明区域兜底裁剪失败（{type(exc).__name__}）"
+
+
+def _widened_declared_region(seed: list[float], page_blocks: list[dict], caption_id: str | None) -> list[float]:
+    """按图注补全图例和轴标签，正文与图注只限制外扩，不裁掉原声明框。"""
+    x0, y0, x1, y1 = seed
+    obstacle_types = {"text", "title", "table", "formula", "page_header", "page_footer", "caption"}
+    obstacles = []
+    caption = None
+    nearest_gap = 0.12
+    for candidate in page_blocks:
+        kind, box = candidate.get("type"), candidate.get("bbox")
+        if kind not in obstacle_types or not _finite_area_bbox(box):
+            continue
+        obstacles.append((box, 0.002 if kind == "caption" else 0.005))
+        if kind != "caption" or (caption_id and candidate.get("id") != caption_id):
+            continue
+        overlap = min(x1, box[2]) - max(x0, box[0])
+        gap = max(box[1] - y1, y0 - box[3])
+        if overlap >= 0.3 * (x1 - x0) and 0 <= gap <= nearest_gap:
+            caption, nearest_gap = box, gap
+
+    # 障碍相对原图定位，避免跨栏图注把正文包进目标框。已贴住或压住原框的边不再外扩。
+    left, right = x0, x1
+    if caption:
+        left, right = min(left, caption[0]), max(right, caption[2])
+    left, right = max(0.0, left - 0.03), min(1.0, right + 0.03)
+    for (bx0, by0, bx1, by1), margin in obstacles:
+        if by1 <= y0 or by0 >= y1:
+            continue
+        if bx0 < x0:
+            left = max(left, bx1 + margin)
+        if bx1 > x1:
+            right = min(right, bx0 - margin)
+    left, right = min(x0, left), max(x1, right)
+
+    # 上下障碍只需与最终横向范围相交，紧贴的图注也能截停默认外扩。
+    top = max(0.0, y0 - 0.005)
+    bottom = min(1.0, y1 + (0.015 if caption and caption[1] >= y1 else 0.005))
+    for (bx0, by0, bx1, by1), margin in obstacles:
+        if bx1 <= left or bx0 >= right:
+            continue
+        if by0 < y0:
+            top = max(top, by1 + margin)
+        if by1 > y1:
+            bottom = min(bottom, by0 - margin)
+    return [round(value, 6) for value in (left, min(y0, top), right, max(y1, bottom))]
 
 
 def _finite_area_bbox(bbox) -> bool:
@@ -203,85 +281,6 @@ def _finite_area_bbox(bbox) -> bool:
     ):
         return False
     return bbox[2] > bbox[0] and bbox[3] > bbox[1]
-
-
-def _bands_overlap(a, b) -> bool:
-    """两框纵向投影存在实质重叠（超过千分之三页高）。"""
-    return min(a[3], b[3]) - max(a[1], b[1]) > 0.003
-
-
-def _widened_declared_region(seed: list[float], seed_id, page_blocks: list[dict]) -> list[float]:
-    """声明框并紧邻图注横向，再有限外扩，正文障碍截停，底边可及图注上缘。
-
-    模型声明框横向常偏紧且不稳定（裁掉图例或轴标签），图注与插图
-    左右对齐是期刊排版惯例，可作横向补全依据；外扩与纵向扩展都被
-    最近的正文障碍截停，保证不裁进邻栏正文。
-    """
-    matched, obstacles = [], []
-    for candidate in page_blocks:
-        box = candidate.get("bbox")
-        if candidate.get("id") == seed_id or not _finite_area_bbox(box):
-            continue
-        box = [float(value) for value in box]
-        if candidate.get("type") == "caption":
-            if _bands_overlap(box, seed):
-                continue
-            overlap = min(seed[2], box[2]) - max(seed[0], box[0])
-            width = seed[2] - seed[0]
-            gap = box[1] - seed[3] if box[1] >= seed[3] else seed[1] - box[3]
-            if width > 0 and overlap / width >= 0.3 and -0.015 <= gap <= 0.12:
-                matched.append(box)
-        elif candidate.get("type") in _FALLBACK_OBSTACLE_TYPES and _bands_overlap(box, seed):
-            obstacles.append(box)
-    x0, y0, x1, y1 = seed
-    for cap in matched:
-        x0, x1 = min(x0, cap[0]), max(x1, cap[2])
-    left_target, right_target = x0 - _FALLBACK_EXPAND, x1 + _FALLBACK_EXPAND
-    bottom_target = y1 + 0.005
-    cap_below = None
-    for cap in matched:
-        if cap[1] >= y1 and (cap_below is None or cap[1] < cap_below):
-            cap_below = cap[1]
-    if cap_below is not None:
-        bottom_target = max(bottom_target, min(cap_below - 0.002, y1 + 0.015))
-    for box in obstacles:
-        if box[2] <= x0:
-            left_target = max(left_target, box[2])
-        if box[0] >= x1:
-            right_target = min(right_target, box[0])
-        if box[1] >= y1:
-            bottom_target = min(bottom_target, box[1] - _FALLBACK_GAP)
-    return [
-        round(max(0.0, min(x0, left_target)), 6),
-        round(max(0.0, y0 - 0.005), 6),
-        round(min(1.0, max(x1, right_target)), 6),
-        round(min(1.0, max(y1, bottom_target)), 6),
-    ]
-
-
-async def _render_declared_region(
-    file_path: str, block: dict, result_blocks: list[dict]
-) -> tuple[bytes | None, list[float] | None, str]:
-    """原生提取失败时按修正声明框裁剪原PDF区域，返回图片、实际范围和原因补充。
-
-    模型识别对复合矢量插图常无原生证据可取，按修正后的声明框区域裁剪
-    是与 OCR 模式同源的兜底；声明框无效、修正后接近整页或渲染失败时
-    不产出图片，由调用方保持占位文字。取消异常不被捕获，照常向解析
-    任务传播。
-    """
-    from yuxi.knowledge.parser.pdf_native import render_pdf_region_async
-
-    bbox = block.get("bbox")
-    if not _finite_area_bbox(bbox):
-        return None, None, "。声明范围无效，未按声明区域兜底"
-    same_page = [candidate for candidate in result_blocks if candidate.get("page") == block["page"]]
-    widened = _widened_declared_region([float(value) for value in bbox], block.get("id"), same_page)
-    if _is_full_page_region({"bbox": widened}):
-        return None, None, "。声明范围接近整页，混入正文风险高，未按声明区域兜底"
-    try:
-        return await render_pdf_region_async(file_path, block["page"], widened), widened, ""
-    except Exception as exc:  # noqa: BLE001
-        return None, None, f"。按声明区域兜底裁剪失败（{type(exc).__name__}）"
 
 
 async def schedule_figure_analysis(result, params: dict, control=None) -> None:

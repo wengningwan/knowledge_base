@@ -34,6 +34,13 @@ def damaged_text(text: str) -> bool:
     return any(char == "\ufffd" or unicodedata.category(char) in {"Co", "Cs", "Cn"} or (unicodedata.category(char) == "Cc" and char not in "\n\r\t") for char in text)
 
 
+def figure_regions_conflict(first: list[float], second: list[float]) -> bool:
+    """同页插图的交集占任一图面积至少一成时，拒绝重复出图。"""
+    coverage = max(overlap_fraction(first, second), overlap_fraction(second, first))
+    # 归一坐标相减会让恰好 10% 的交集略低于阈值。
+    return round(coverage, 12) >= 0.1
+
+
 def overlap_fraction(inner, outer) -> float:
     """按原生区域面积计算覆盖率，坐标仍使用现有 PDFium 契约。"""
     if not inner or not outer:

@@ -103,13 +103,15 @@ worker 用唯一 attempt token claim Task 并续租 lease；重复投递和失�
 
 PDF 识别方式由应用服务入口解析。`pdf_parse_mode=model` 使用显式选择的 `document_recognition_model` 逐页读取原图。启用 `document_review_model` 时，每页独立校对，确定的修改应用到本页块，未决项携带原图裁图发布。相邻页检查正文和引文续接后，程序按页码和页内阅读顺序渲染 Markdown。 [正文校对服务](../../backend/package/yuxi/services/pdf_recognition_review_service.py)
 
-PDFium 用原生对象定位插图。唯一匹配的 Form XObject 按完整对象渲染，独立位图按对象读取，分散绘图需要图注和原生版面支持。模型将多联图拆开时，解析器核对同一 Form 内的连续子图和总图注，确认归属后只发布一次完整插图。Markdown 和插图解析读取同一份图像资产，附属 JSON 保留已导出图片的来源。绘图边界无法确认时显示原 PDF 页码，并在附属 JSON 记录原因。 [PDF 原生插图决策](../develop-guides/decisions/implemented/2026-12-14-pdf-native-figure-objects.md) · [组合插图归属与页眉边界](../develop-guides/decisions/implemented/2026-12-14-pdf-form-panels.md)
+PDFium 用原生对象定位插图。唯一匹配的 Form XObject 按完整对象渲染，独立位图按对象读取，分散绘图需要图注和原生版面支持。模型将多联图拆开时，解析器核对同一 Form 内的连续子图和总图注，确认归属后只发布一次完整插图。Markdown 和插图解析读取同一份图像资产，附属 JSON 保留已导出图片的来源。 [PDF 原生插图决策](../develop-guides/decisions/implemented/2026-12-14-pdf-native-figure-objects.md) · [组合插图归属与页眉边界](../develop-guides/decisions/implemented/2026-12-14-pdf-form-panels.md)
 
 识别服务复用同页印刷文字[校准编号图注的位置](../develop-guides/decisions/implemented/2026-12-14-pdf-native-caption-alignment.md)，并核对同栏标题和正文的[实际印刷边界](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-text-boundaries.md)。图框和图注一起上下偏移时，解析器可按[图注位移校准图框](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-caption-offset.md)，仅在唯一匹配图注上方的完整 Form 或独立位图时采用。插图旁有[编号公式或额外文字](../develop-guides/decisions/implemented/2026-12-15-pdf-figure-neighboring-equations.md)时，解析器核对公式对象的位置和文字对成图的影响。校准位置只用于取图。
 
 单张页级位图与其他对象重叠时，PDFium 对照隐藏这些对象前后的画面，确认底色等对象不改变图像后保留完整位图。位图下方单独印刷的[成对子图标注](../develop-guides/decisions/implemented/2026-12-16-pdf-bitmap-ownership.md)经核实后与原图一起渲染，总图注仍在正文中独立显示。
 
-初次提取失败的图位按页合并，由文档识别模型[二次定位](../develop-guides/decisions/implemented/2026-12-14-pdf-figure-relocation.md)。每页至多一次，计入视觉识别用量。图位身份校验通过后，坐标按图位分别校验，PDFium 用原生对象确定最终边界，并检查成图是否带入已核实的正文行。无法确认时原图位保留页码，整页只作为定位输入。
+初次提取失败的图位按页合并，由文档识别模型[二次定位](../develop-guides/decisions/implemented/2026-12-14-pdf-figure-relocation.md)。每页至多一次，计入视觉识别用量。图位身份校验通过后，坐标按图位分别校验，PDFium 用原生对象确定最终边界，并检查成图是否带入已核实的正文行。整页只作为定位输入。
+
+模型识别仍未取得插图时，文档组合服务按首次识别的坐标[裁剪原 PDF](../develop-guides/decisions/implemented/2026-12-24-pdf-model-figure-region-fallback.md)。图注辅助补全宽度，正文和图注限制四边外扩。服务在渲染前[检查同页重叠](../develop-guides/decisions/implemented/2026-12-25-pdf-figure-crop-boundaries.md)，优先保留原生图和二次定位成功图。裁剪成功的图片标记为 `declared_region_fallback`。近整页、重叠冲突或渲染失败的图位保留页码，附属 JSON 的 `figure_source_unresolved` 记录原因，这些图位不参与插图分析。
 
 模型识别的单页及跨页复核在整份回执通过格式与目标校验后才应用。格式不合约定、连接失败、供应商超时或暂时不可用时，当前复核项最多重试一次。失败耗尽后保留识别正文，复核标记为 `incomplete`。插图说明遇到供应商限流时可等待后重试当前图片一次，失败后保留原图。每次实际调用单独记录，退避期间释放共享请求槽并检查任务取消与归属。 [有限重试决策](../develop-guides/decisions/implemented/2026-11-18-pdf-review-and-figure-retries.md)
 

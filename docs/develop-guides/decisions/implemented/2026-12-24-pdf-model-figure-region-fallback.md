@@ -14,9 +14,9 @@ Owner：backend/package/yuxi/services/pdf_document_service.py
 
 ### 实现方案
 
-文档组合服务 enrich_document 的模型识别插图分支：原生提取未取得数据时，先校验模型声明的 bbox 为四个有限数值且具正面积（`_finite_area_bbox`）；随后用 `_widened_declared_region` 修正边界——横向并入紧邻图注（纵向带内、横向重叠 ≥30%）的范围，每边再有限外扩 3% 页宽，扩展被最近的正文障碍（text/title/table/formula/page_header/footer，纵向重叠者）截停并留 0.5% 间隙，底边可扩至图注上缘前 2‰ 以容纳 x 轴刻度；修正后仍近整页（宽高均 ≥0.9，`_is_full_page_region` 同口径）则放弃。合格则调用与 OCR 模式相同的 `render_pdf_region_async` 按修正框渲染原 PDF 区域，成功即出图、把修正框写回块与 figure，标记来源 `declared_region_fallback`，诊断 `figure_region_fallback` 携带修正框与原始失败原因链（含二次定位失败详情）；渲染异常同样降级回占位文字并在诊断记录异常类型名。取消异常不被捕获，照常向上传播。bbox 缺失仍走既有的显式失败。出图后的资产进入既有发布、图片分析与用量链路，不新增参数或前端界面。
+模型识别模式下，文档组合服务在原生提取与二次定位未取得图片时，校验声明框为四个有限数值且具正面积，按[裁剪边界与同页去重规则](2026-12-25-pdf-figure-crop-boundaries.md)修正和筛选区域。修正后宽高均达到页面九成的框不出图。合格区域复用 OCR 使用的 `render_pdf_region_async` 渲染原 PDF，实际范围写回块和插图，来源为 `declared_region_fallback`。诊断 `figure_region_fallback` 保留修正框和原始失败原因。拒绝裁剪或渲染失败时保留页码和 `figure_source_unresolved` 诊断，渲染异常记录类型名。取消继续向上传播，缺少插图坐标仍显式失败。资产沿用既有发布、图片分析与用量链路。
 
-边界修正的依据：Nature Catalysis 案例实测识别模型声明框横向不稳定（同一图位两次解析左边界相差 6.75%、右边界相差 4.29%，裁掉 Y 轴刻度与图例），而图注块与插图左右对齐是期刊排版惯例；朴素的原生对象并集会连锁爆炸（484 对象页并至近整页），固定 padding 在双栏下无法兼顾左右，组合修正是实测唯一同时满足「不截断、不越界」的方案。
+该策略面向模型漏掉轴标签和图例的情况。Nature Catalysis 样本同一图位两次解析的左边界相差 6.75%、右边界相差 4.29%。期刊图注与图片左右对齐时，图注可以提供补宽依据。
 
 渲染质量与大小限制复用 PDF 原生解析的同一渲染函数与 `normalize_document_image` 上限；来源枚举与诊断语义由文档组合服务定义。
 
@@ -32,11 +32,11 @@ Owner：backend/package/yuxi/services/pdf_document_service.py
 
 ## 验证
 
+以下运行结果仅保留原有样本的历史记录。原记录中左右间隙和下方正文截停的通过结论与原实现不符，相关验收改由[裁剪边界与同页去重记录](2026-12-25-pdf-figure-crop-boundaries.md#验证)维护。
+
 | 验收主张 | 失败面 | 语义 Owner | 直接证据 / 命令 | 负向案例 | 当前结果 |
 |---|---|---|---|---|---|
 | 原生失败时按修正框兜底出图并记录来源与范围 | 静默丢弃图位或伪装原生来源 | 文档组合服务 | `docker compose exec api python -m pytest /tmp/test_figure_region_fallback.py -q`（test/unit/services 同名文件）11/11 通过；真实 PDF 容器内调 enrich_document，6 个真实失败图位全部出图且修正框写回块、figure 与诊断 | 渲染异常时降级占位并保留 figure_source_unresolved（reason 含异常类型名），声明框不写回 | Passed |
-| 图注并集与障碍截停修正横向边界 | 朴素并集连锁爆炸或越界裁进邻栏正文 | 文档组合服务 | 同一测试断言 caption 并入后的修正框、右侧正文障碍截停框；页 2 对象并集实测爆炸数据见本记录问题段 | 无横向重叠的 caption 不并入；障碍位于扩展区间时止于障碍边缘减 0.5% 间隙 | Passed |
-| 纵向底边扩至图注上缘且不越入图注 | 截掉 x 轴刻度或裁进图注文字 | 文档组合服务 | 同一测试断言底边等于图注上缘减 2‰；真实 PDF Fig.6 底边 0.505→0.511，Time (s) 标签恢复 | 下方正文障碍比图注更近时以障碍为准；无图注时仅扩 0.5% | Passed |
 | 原生图可用时不触发兜底 | 兜底替换或重复渲染原生资产 | 文档组合服务 | 同一测试断言零渲染调用、image_source 保持 pdf_form | 原生数据存在时未改写 image_source | Passed |
 | 近整页与无效声明框不裁剪 | 整页截图混入正文或送模型分析 | 文档组合服务 | 同一测试断言零渲染调用与占位文字；判定基于修正后框 | 声明框宽高均≥0.9（含修正后）或含非有限值时不得出图 | Passed |
 | 出图进入既有图片分析与发布链路 | 兜底图缺席分析或发布 | 文档组合服务与插图分析服务 | 运行级验证：6 张 PNG（69–470KB）进入 assets，markdown 6 处图片引用，figure_analysis 计入 figures 数量 | 无分析模型时状态为 not_requested 而非失败 | Passed |

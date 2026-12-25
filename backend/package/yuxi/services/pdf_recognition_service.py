@@ -433,7 +433,7 @@ async def _resolve_figures(result, file_path, executor, pages, control, figure_c
     """先提取原生插图，仅对未解决的图位按页请求一次视觉定位。"""
     from pypdfium2 import PdfiumError
 
-    from yuxi.knowledge.parser.pdf_repair_rules import overlap_fraction
+    from yuxi.knowledge.parser.pdf_repair_rules import figure_regions_conflict
 
     if not result.figures:
         return {}
@@ -502,10 +502,7 @@ async def _resolve_figures(result, file_path, executor, pages, control, figure_c
                 )
                 continue
             box = boxes[key]
-            if any(
-                other_id != key and max(overlap_fraction(box, other), overlap_fraction(other, box)) >= 0.1
-                for other_id, other in boxes.items()
-            ):
+            if any(other_id != key and figure_regions_conflict(box, other) for other_id, other in boxes.items()):
                 sources.setdefault(key, {})["location_failure"] = "与同页其他插图重叠"
                 continue
             sources[key] = candidates[key]
