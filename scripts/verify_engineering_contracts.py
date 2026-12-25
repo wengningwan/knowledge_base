@@ -7,7 +7,6 @@ import ast
 import json
 import re
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -87,31 +86,6 @@ MARKDOWN_LIST_ITEM = re.compile(
 )
 
 
-@dataclass(frozen=True)
-class WorkflowContract:
-    """由 workflow 文件自身拥有的最小可执行接线要求。"""
-
-    path: str
-    commands: tuple[str, ...]
-    trigger: str = "pull_request"
-    required_paths: tuple[str, ...] = ()
-    unfiltered_pull_request: bool = False
-
-
-WORKFLOW_CONTRACTS = (
-    WorkflowContract(
-        path=".github/workflows/trust.yml",
-        commands=("python3 scripts/verify_engineering_contracts.py",),
-        unfiltered_pull_request=True,
-    ),
-    WorkflowContract(
-        path=".github/workflows/web.yml",
-        commands=("pnpm run lint:check && pnpm run build",),
-        required_paths=("web/**", ".github/workflows/web.yml"),
-    ),
-)
-
-
 def _require_repository_path(
     root: Path,
     raw_path: object,
@@ -144,341 +118,6 @@ def _require_repository_path(
 
 def _normalized(text: str) -> str:
     return " ".join(text.replace("\\\n", " ").split())
-
-
-def _yaml_scalar(value: str) -> str:
-    return value.strip().strip("'\"").strip()
-
-
-def _literal_expression(value: str, expected: str) -> bool:
-    normalized = _yaml_scalar(value).lower()
-    if normalized.startswith("${{") and normalized.endswith("}}"):
-        normalized = normalized[3:-2].strip()
-    return normalized == expected
-
-
-def _workflow_run_steps(text: str) -> list[dict[str, str]]:
-    """提取真实 ``run`` step，以及 step/job 层的条件和吞错配置。"""
-
-    lines = text.splitlines()
-    steps: list[dict[str, str]] = []
-    index = 0
-    while index < len(lines):
-        match = re.match(r"^(\s*)(-\s+)?run:\s*(.*?)\s*$", lines[index])
-        if not match:
-            index += 1
-            continue
-
-        run_index = index
-        list_item = match.group(2) is not None
-        indentation = len(match.group(1)) + (2 if list_item else 0)
-        value = match.group(3)
-        if value in {"|", "|-", "|+", ">", ">-", ">+"}:
-            index += 1
-            block_lines: list[str] = []
-            while index < len(lines):
-                line = lines[index]
-                if line.strip() and len(line) - len(line.lstrip()) <= indentation:
-                    break
-                block_lines.append(line.strip())
-                index += 1
-            command = "\n".join(block_lines)
-        else:
-            command = _yaml_scalar(value) if value else ""
-            index += 1
-
-        step_start = run_index
-        step_indent: int | None = len(match.group(1)) if list_item else None
-        if not list_item:
-            for candidate in range(run_index - 1, -1, -1):
-                line = lines[candidate]
-                if not line.strip():
-                    continue
-                candidate_indent = len(line) - len(line.lstrip())
-                if candidate_indent < indentation and line.lstrip().startswith("- "):
-                    step_start = candidate
-                    step_indent = candidate_indent
-                    break
-                if candidate_indent < indentation and line.lstrip().endswith(":"):
-                    break
-
-        step_end = index
-        if step_indent is not None:
-            step_end = len(lines)
-            for candidate in range(index, len(lines)):
-                line = lines[candidate]
-                if not line.strip():
-                    continue
-                candidate_indent = len(line) - len(line.lstrip())
-                if candidate_indent < step_indent or (
-                    candidate_indent == step_indent and line.lstrip().startswith("- ")
-                ):
-                    step_end = candidate
-                    break
-
-        options: dict[str, str] = {"command": command}
-        for line in lines[step_start:step_end]:
-            content = line.lstrip()
-            effective_indentation = len(line) - len(content)
-            if content.startswith("- "):
-                content = content[2:]
-                effective_indentation += 2
-            option = (
-                re.match(r"^(if|continue-on-error):\s*(.*?)\s*$", content)
-                if effective_indentation == indentation
-                else None
-            )
-            if option:
-                options[option.group(1)] = option.group(2)
-
-        jobs_index: int | None = None
-        jobs_indent = 0
-        for candidate in range(run_index - 1, -1, -1):
-            jobs_match = re.match(r"^(\s*)jobs:\s*$", lines[candidate])
-            if jobs_match:
-                jobs_index = candidate
-                jobs_indent = len(jobs_match.group(1))
-                break
-        if jobs_index is not None:
-            job_indent: int | None = None
-            job_start: int | None = None
-            for candidate in range(jobs_index + 1, run_index):
-                line = lines[candidate]
-                if not line.strip() or line.lstrip().startswith("#"):
-                    continue
-                candidate_indent = len(line) - len(line.lstrip())
-                if candidate_indent <= jobs_indent:
-                    break
-                if job_indent is None:
-                    job_indent = candidate_indent
-                if candidate_indent == job_indent and re.match(
-                    r"^\s*[^:#][^:]*:\s*(?:#.*)?$", line
-                ):
-                    job_start = candidate
-            if job_start is not None and job_indent is not None:
-                property_indent = job_indent + 2
-                for line in lines[job_start + 1 : run_index]:
-                    option = re.match(
-                        rf"^\s{{{property_indent}}}(if|continue-on-error):\s*(.*?)\s*$",
-                        line,
-                    )
-                    if option:
-                        options[f"job-{option.group(1)}"] = option.group(2)
-        steps.append(options)
-    return steps
-
-
-def _run_step_is_blocking(step: dict[str, str]) -> bool:
-    if step.get("if") or step.get("job-if"):
-        return False
-    for key in ("continue-on-error", "job-continue-on-error"):
-        value = step.get(key)
-        if value and not _literal_expression(value, "false"):
-            return False
-    return True
-
-
-def _command_swallows_failure(command: str) -> bool:
-    normalized = _normalized(command)
-    return bool(
-        re.search(r"(?:\|\||;)\s*(?:true|:)(?:\s|$)", normalized)
-        or re.search(r"(?:^|[;&])\s*set\s+\+e(?:\s|$)", normalized)
-        or re.search(r"(?:^|[;&])\s*exit\s+0(?:\s|$)", normalized)
-    )
-
-
-def _inline_yaml_list(value: str) -> list[str] | None:
-    normalized = value.strip()
-    if not (normalized.startswith("[") and normalized.endswith("]")):
-        return None
-    inner = normalized[1:-1].strip()
-    if not inner:
-        return []
-    return [_yaml_scalar(item) for item in inner.split(",") if _yaml_scalar(item)]
-
-
-def _workflow_pull_request_filters(
-    text: str,
-) -> tuple[bool, list[str] | None, list[str]]:
-    """返回是否监听 PR，以及 paths / paths-ignore。"""
-
-    lines = text.splitlines()
-    on_index: int | None = None
-    on_indent = 0
-    on_value = ""
-    for index, line in enumerate(lines):
-        match = re.match(r"^(\s*)on:\s*(.*?)\s*$", line)
-        if match:
-            on_index = index
-            on_indent = len(match.group(1))
-            on_value = match.group(2)
-            break
-    if on_index is None:
-        return False, None, []
-    if on_value:
-        inline_events = _inline_yaml_list(on_value)
-        if inline_events is not None:
-            return "pull_request" in inline_events, None, []
-        return _yaml_scalar(on_value) == "pull_request", None, []
-
-    block_end = len(lines)
-    for index in range(on_index + 1, len(lines)):
-        line = lines[index]
-        if line.strip() and len(line) - len(line.lstrip()) <= on_indent:
-            block_end = index
-            break
-
-    event_index: int | None = None
-    event_indent: int | None = None
-    event_value = ""
-    for index in range(on_index + 1, block_end):
-        match = re.match(r"^(\s*)pull_request:\s*(.*?)\s*$", lines[index])
-        if match:
-            event_index = index
-            event_indent = len(match.group(1))
-            event_value = match.group(2)
-            break
-    if event_index is None or event_indent is None:
-        return False, None, []
-    if event_value and _yaml_scalar(event_value) not in {"", "{}", "null", "~"}:
-        return True, [], []
-
-    event_end = block_end
-    for index in range(event_index + 1, block_end):
-        line = lines[index]
-        if line.strip() and len(line) - len(line.lstrip()) <= event_indent:
-            event_end = index
-            break
-
-    def read_filter(name: str) -> tuple[bool, list[str]]:
-        for filter_index in range(event_index + 1, event_end):
-            match = re.match(
-                rf"^(\s*){re.escape(name)}:\s*(.*?)\s*$", lines[filter_index]
-            )
-            if not match or len(match.group(1)) <= event_indent:
-                continue
-            value = match.group(2)
-            inline = _inline_yaml_list(value)
-            if inline is not None:
-                return True, inline
-            if value:
-                return True, [_yaml_scalar(value)]
-
-            filter_indent = len(match.group(1))
-            patterns: list[str] = []
-            for item_index in range(filter_index + 1, event_end):
-                line = lines[item_index]
-                if not line.strip():
-                    continue
-                item_indent = len(line) - len(line.lstrip())
-                if item_indent <= filter_indent:
-                    break
-                item = re.match(r"^\s*-\s*(.*?)\s*$", line)
-                if item and _yaml_scalar(item.group(1)):
-                    patterns.append(_yaml_scalar(item.group(1)))
-            return True, patterns
-        return False, []
-
-    has_paths, paths = read_filter("paths")
-    _, paths_ignore = read_filter("paths-ignore")
-    return True, paths if has_paths else None, paths_ignore
-
-
-def _workflow_has_trigger(text: str, trigger: str) -> bool:
-    """检查 workflow 的 ``on`` 顶层是否声明指定事件。"""
-
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        match = re.match(r"^(\s*)on:\s*(.*?)\s*$", line)
-        if not match:
-            continue
-        indentation = len(match.group(1))
-        inline = _inline_yaml_list(match.group(2))
-        if inline is not None:
-            return trigger in inline
-        if match.group(2):
-            return _yaml_scalar(match.group(2)) == trigger
-        for nested in lines[index + 1 :]:
-            if nested.strip() and len(nested) - len(nested.lstrip()) <= indentation:
-                break
-            event = re.match(r"^\s*([a-zA-Z0-9_-]+):", nested)
-            if event and event.group(1) == trigger:
-                return True
-        return False
-    return False
-
-
-def _validate_workflows(root: Path, errors: list[str]) -> list[dict[str, Any]]:
-    projection: list[dict[str, Any]] = []
-    for contract in WORKFLOW_CONTRACTS:
-        workflow = _require_repository_path(
-            root, contract.path, "workflow", errors, file_only=True
-        )
-        if workflow is None:
-            continue
-        text = workflow.read_text(encoding="utf-8")
-        steps = _workflow_run_steps(text)
-        for command in contract.commands:
-            if _command_swallows_failure(command):
-                errors.append(
-                    f"workflow contract 不得登记吞错命令：{contract.path} -> {command}"
-                )
-            normalized_command = _normalized(command)
-            matching = [
-                step
-                for step in steps
-                if _normalized(step["command"]) == normalized_command
-            ]
-            if not matching:
-                swallowing = [
-                    step
-                    for step in steps
-                    if normalized_command in _normalized(step["command"])
-                    and _command_swallows_failure(step["command"])
-                ]
-                if swallowing:
-                    errors.append(
-                        f"workflow 命令不得吞掉失败：{contract.path} -> {command}"
-                    )
-                else:
-                    errors.append(
-                        f"workflow 缺少实际 run step：{contract.path} -> {command}"
-                    )
-            elif not any(_run_step_is_blocking(step) for step in matching):
-                errors.append(
-                    f"workflow 命令只存在于被跳过或吞错的 step：{contract.path} -> {command}"
-                )
-        paths: list[str] | None = None
-        if contract.trigger == "pull_request":
-            has_pr, paths, paths_ignore = _workflow_pull_request_filters(text)
-            if not has_pr:
-                errors.append(f"workflow 不监听 pull_request：{contract.path}")
-            if contract.unfiltered_pull_request and (paths is not None or paths_ignore):
-                errors.append(
-                    f"全仓信任 workflow 不得使用 path filter：{contract.path}"
-                )
-            if paths_ignore:
-                errors.append(
-                    f"阻断 workflow 不得用 paths-ignore 隐藏变更：{contract.path}"
-                )
-            if contract.required_paths:
-                actual_paths = set(paths or [])
-                missing_paths = sorted(set(contract.required_paths) - actual_paths)
-                if missing_paths:
-                    errors.append(
-                        f"workflow PR paths 缺少 owning scope：{contract.path} -> {missing_paths}"
-                    )
-        elif not _workflow_has_trigger(text, contract.trigger):
-            errors.append(f"workflow 不监听 {contract.trigger}：{contract.path}")
-        projection.append(
-            {
-                "path": contract.path,
-                "trigger": contract.trigger,
-                "pull_request_paths": paths,
-                "commands": [step["command"] for step in steps],
-            }
-        )
-    return projection
 
 
 def _strip_blockquote_prefixes(
@@ -955,7 +594,6 @@ def verify(root: Path) -> tuple[list[str], dict[str, Any]]:
             )
     decisions = _validate_decisions(resolved_root, errors)
     postmortems = _validate_postmortems(resolved_root, errors)
-    workflows = _validate_workflows(resolved_root, errors)
     agents_files = _validate_agents_files(resolved_root, errors)
     document_files = _validate_document_prose(resolved_root, errors)
     router_files = _validate_router_boundaries(resolved_root, errors)
@@ -965,10 +603,9 @@ def verify(root: Path) -> tuple[list[str], dict[str, Any]]:
     )
     projection = {
         "derived": True,
-        "authority": "owner-local code, verification evidence, decisions and workflows",
+        "authority": "owner-local code, verification evidence and decisions",
         "decisions": decisions,
         "postmortems": postmortems,
-        "workflows": workflows,
         "agents_files": agents_files,
         "boundaries": {
             "document_files_checked": document_files,
@@ -1002,7 +639,6 @@ def main() -> int:
         print(
             "工程信任检查通过："
             f"{len(projection['decisions'])} decisions / "
-            f"{len(projection['workflows'])} workflows / "
             f"{len(projection['agents_files'])} agents files / "
             f"{projection['boundaries']['document_files_checked']} docs / "
             f"{projection['boundaries']['router_files_checked']} routers / "

@@ -12,11 +12,11 @@ Owner：docs/develop-guides/testing-guidelines.md
 
 ### 实现方案
 
-删除后端、前端、CLI 的第一方测试、样本和测试专用性能工具，以及工程脚本的测试和审计负控样本。移除专用测试 workflow 与辅助脚本，从混合 workflow、Makefile、包配置、Docker 镜像和 Compose 中删除测试调用/依赖/挂载；同步锁文件并保持运行依赖版本。静态工程契约检查保留，workflow 契约只检查仍存在的执行入口。
+删除后端、前端、CLI 的第一方测试、样本和测试专用性能工具，以及工程脚本的测试和审计负控样本。清理 Makefile、包配置、Docker 镜像和 Compose 中的测试调用、依赖与挂载，同步锁文件并保持运行依赖版本。保留静态工程契约检查。
 
 当前验证规范、贡献指南、架构地图和 AGENTS 约定改为人工验证与实际证据记录，不要求重新生成已移除的测试。生产健康检查、运行时输入校验、知识库评估能力、供应链审计、lint、构建和发布入口继续保留。历史 decision/postmortem/changelog 中的测试结果保留为历史材料，不作为现有可执行入口。
 
-完全退役的 CI/E2E 决策移入 archived；仍有有效发布行为的记录以现存发布 workflow 为 Owner，并说明测试部分被取代。工程契约检查对 archived Owner 继续检查路径安全，允许历史文件已删除；其他 lifecycle 的 Owner 继续要求存在。
+已退役的决策移入 archived。工程契约检查对 archived Owner 继续检查路径安全，允许历史文件已删除，其他生命周期的 Owner 仍须存在。工作流检查的移除见[相关决定](2026-12-25-remove-workflow-contracts.md)。
 
 ## 替代方案
 

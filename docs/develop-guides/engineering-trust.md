@@ -6,7 +6,7 @@ Yuxi 把 Agent 或开发者提交的实现视为待证伪候选。完成状态�
 
 ## 权威模型：主张在语义 Owner 处闭合
 
-Yuxi 不维护可独立编辑的中央 risk/claim inventory，也不要求 claim ID。中央清单会复制源码、数据约束、验证记录和 workflow 已经拥有的事实，最终形成需要人工同步的第二真相。
+Yuxi 不维护可独立编辑的中央 risk/claim inventory，也不要求 claim ID。中央清单会复制源码、数据约束和验证记录已经拥有的事实，最终形成需要人工同步的第二真相。
 
 一个重要工程主张由最接近行为的语义 Owner 拥有，并在该 Owner 周围形成可追踪闭环：
 
@@ -16,20 +16,20 @@ Yuxi 不维护可独立编辑的中央 risk/claim inventory，也不要求 claim
 | 状态与副作用 | 实际写入代码、repository、数据约束及明确的 commit/publication 边界 |
 | 独立 oracle | 最接近风险、且有独立预期的人工操作、最终状态回读或真实探针 |
 | 负向案例 | 可人工复现目标缺陷或非法状态，并核对实际拒绝原因 |
-| 执行后果 | 实际选择该 oracle 的阻断 workflow，或对语义取舍负责的 Reviewer |
+| 执行后果 | 静态检查报告违规，独立 Reviewer 根据验收证据退回不符合要求的变更 |
 | 理由与代价 | 对应的 tracked decision record；当前行为仍以语义 Owner 为准 |
 
 这些材料可以分布在各自正确的位置，但必须能从一次变更追踪到同一个行为。改变持久状态、信任边界、长生命周期、权限、公开兼容或模型体验时，PR 直接用自然语言列出受影响主张及其 Owner、观察边界、oracle、负向案例和未验证范围；不得用中央登记完成来替代真实闭环。
 
 ## 派生审计投影
 
-`scripts/verify_engineering_contracts.py` 从当前 Owner-local 材料检查 decision lifecycle、workflow 接线、路径覆盖、分层 AGENTS 指令的链接/标题/预算和可机械判断的架构边界，并可临时输出审计投影：
+`scripts/verify_engineering_contracts.py` 检查决策记录、复盘模板、分层 AGENTS 指令、文档措辞以及路由、前端 API 和工作区路径边界。可用以下命令查看临时审计报告。
 
 ```bash
 python3 scripts/verify_engineering_contracts.py --report
 ```
 
-该输出由仓库事实重新生成，不提交、不手工编辑，也不反向定义事实。删除投影后应能从同一代码、decision 和 workflow 得到相同结果。Verifier 只证明引用、接线和部分边界检查真实存在；router/web 边界检查只覆盖静态可判部分，service 层事务、锁与 lease 语义仍由部署环境中真实 PostgreSQL 操作与状态回读证明。它也不判断目标是否值得、验收预期是否正确、oracle 是否真正独立、远端是否把检查设为 required，或某个 diff 是否被错误归类为 trivial。这些语义仍由 Reviewer 结合真实系统证据裁决。
+报告由当前仓库内容生成，无需提交或手工维护。静态检查只覆盖可从文件判断的规则。服务层事务、锁与 lease 语义需要在部署环境操作并回读 PostgreSQL 状态。Reviewer 负责判断变更分类、验收预期和证据独立性。
 
 ## 证据等级
 
@@ -54,7 +54,7 @@ python3 scripts/verify_engineering_contracts.py --report
 python3 scripts/verify_engineering_contracts.py
 ```
 
-Gate 必须只读、失败可诊断、拥有明确 Owner，并保持有限延迟。`trust.yml` 保留每个 PR 的静态工程契约检查，Web workflow 保留 lint 与构建，供应链审计及发布 workflow 保留各自职责。专用测试 workflow 与负控套件已移除；真实 HTTP、worker、外部 provider 和浏览器行为由用户在部署电脑人工验证并回读结果。Workflow 和验收预期的更新仍按生产代码审查。
+工程契约检查保持只读，失败时指出具体文件与原因。检查规则和验收预期的变更按生产代码审查。实际业务行为按[验证规范](./testing-guidelines.md)在部署电脑核对。
 
 运行时当前事实属于 `ARCHITECTURE.md`、对应代码 Owner 与真实运行结果；本页不复制 readiness、Run 或 checkpoint 契约。相关非显然取舍保存在 [工程决策记录](./decisions/README.md) 的聚焦 implemented records 中，审计时从这些局部 Owner 派生，不维护另一份手工状态表。
 

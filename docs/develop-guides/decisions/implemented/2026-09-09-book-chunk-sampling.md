@@ -23,4 +23,4 @@ Owner：backend/package/yuxi/knowledge/chunking/ragflow_like/nlp.py
 
 ## 验证
 
-`test_book_chunking_hierarchical_merge` 使用独立 `random.Random` 实例，保留两节精确内容 oracle。种子 94 在原实现稳定得到一个错误合并块，修复后与种子 0 均返回两个带章标题的节。运行 `docker compose exec -T api uv run --no-sync pytest test/unit/plugins/test_ragflow_like_chunking.py -q`，由后端 unit workflow 阻断回归。此修复沿用抽样接口、上限与分块返回契约，可直接记录为完整局部 bug-fix。
+`test_book_chunking_hierarchical_merge` 使用独立 `random.Random` 实例，保留两节精确内容 oracle。种子 94 在原实现稳定得到一个错误合并块，修复后与种子 0 均返回两个带章标题的节。运行 `docker compose exec -T api uv run --no-sync pytest test/unit/plugins/test_ragflow_like_chunking.py -q`。此修复沿用抽样接口、上限与分块返回契约，可直接记录为完整局部 bug-fix。

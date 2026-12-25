@@ -6,7 +6,7 @@
 
 - 先搜索 [Issues](https://github.com/xerrors/Yuxi/issues)，确认问题没有重复。
 - 如果任务来自 GitHub Project，读完任务描述、关联 Issue、验收标准和讨论，并确认任务已经分配给你。
-- 需求会改变架构、权限、持久化、运行生命周期、公开接口或模型可见输入时，先在 Issue 或 [Discussions](https://github.com/xerrors/Yuxi/discussions) 对齐方案，并建立 [工程决策记录](./decisions/README.md)。
+- 按 [Spec Loop 第 3 步](./spec-loop.md)判断是否需要独立方案评审。需求会改变架构、权限、持久化、运行生命周期、公开接口或模型可见输入时，先在 Issue 或 [Discussions](https://github.com/xerrors/Yuxi/discussions) 对齐方案，并建立 [工程决策记录](./decisions/README.md)。
 - 一个 PR 解决一个清楚的问题。无关的格式化、重构和“顺手优化”请另开 PR。
 
 修改不熟悉的模块前，先读 [ARCHITECTURE.md](https://github.com/xerrors/Yuxi/blob/main/ARCHITECTURE.md)，再从真实的路由、service、repository、Schema、Compose 和实际运行结果中定位实现。源码和真实结果比旧文档、历史 PR 或自动生成 Wiki 更可靠。
@@ -26,7 +26,7 @@ git switch -c docs/improve-guides
 
 `origin` 指向你的 Fork，`upstream` 指向 `xerrors/Yuxi`。不要把开发分支直接推送到 `upstream`，也不要在 `main` 上开发。
 
-如果开发期间 `main` 有更新，只有在出现冲突、CI 明确要求更新，或维护者要求时才同步 `upstream/main`。涉及 rebase 和强制推送时使用 `--force-with-lease`，并先确认该分支没有其他贡献者共同开发。
+如果开发期间 `main` 有更新，只有在出现冲突或维护者要求时才同步 `upstream/main`。涉及 rebase 和强制推送时使用 `--force-with-lease`，并先确认该分支没有其他贡献者共同开发。
 
 分支名可以使用：
 
@@ -99,17 +99,11 @@ make format
 
 在 PR 中写明实际操作或命令、环境、观察结果、未验证范围和剩余风险。源码审查、构建成功或 HTTP 200 都不能单独证明业务运行正确。
 
-## 5. 提交前 Review
+## 5. 交付与提交前 Review
 
-代码变更在 commit 前必须经过一个不继承当前开发上下文的独立 Reviewer。Reviewer 应读取完整需求、规范、完整 diff、相关源码、验证结果和未验证范围，重点检查：
+按 [Spec Loop 第 6 步](./spec-loop.md)安排独立审查。向 Reviewer 提供原始需求及追加约束、采纳的方案和本次变更的起点，附上实际验证结果和未验证范围。检查完整变更时包括已提交、已暂存和未暂存的相关修改，另查未跟踪的新文件。
 
-1. 主路径、边界、错误处理和人工验收步骤是否完整；
-2. 路由、服务、仓储和前端 API是否位于正确边界；
-3. 是否引入不必要的抽象、fallback、配置或维护表面；
-4. 权限、文件隔离、事务、Run ownership 和外部副作用是否闭合；
-5. 文档是否写对当前行为，oracle 是否独立，负向案例是否能让目标缺陷变红。
-
-发现影响功能、边界、证据可信度或认知负担的问题，先修正再提交。独立 Review 不能替代真实运行验证和最终事实回读。
+交付说明和 PR 分别给出需求符合性与工程质量结论。逐条依据可直接引用已有验收记录，说明阻断项的修正及复审结果。
 
 ## 6. Commit 和 Pull Request
 
@@ -135,25 +129,18 @@ PR 标题直接说明目标，正文说明背景、影响范围、验证命令�
 - **新功能**：说明用户场景、目标、非目标、设计取舍、接口/配置/迁移影响和验证结果。
 - **UI 改动**：附真实页面截图或录屏，覆盖关键状态和适用的浅色、暗色、响应式场景；没有截图就写明未完成视觉验证。
 
-Agent 创建 PR 前，先把拟提交的标题和完整正文展示给用户，得到明确确认后再创建。确认不代表跳过已约定的验证、敏感信息检查或 CI。
-
-PR 正文按创建方式选择模板：
-
-- Agent 创建的 PR 使用默认的 [Agent PR 模板](https://github.com/xerrors/Yuxi/blob/main/.github/PULL_REQUEST_TEMPLATE.md)；
-- 人工或其他非 Agent 方式创建的 PR 可使用[简化模板](https://github.com/xerrors/Yuxi/blob/main/.github/PULL_REQUEST_TEMPLATE/non-agent.md)。使用 GitHub compare 页面时增加 `template=non-agent.md` 查询参数，使用 GitHub CLI 时传入 `--template .github/PULL_REQUEST_TEMPLATE/non-agent.md`。
-
-模板复杂度不同，不改变非平凡或高风险变更的工程证据要求。来自 Fork 的 PR 默认无法读取主仓库 Secrets；不要通过修改工作流、打印环境变量或扩大权限绕过这一限制。如果验证必须依赖受保护凭证，应在 PR 中说明并由维护者执行对应检查。
+Agent 创建 PR 前，先把拟提交的标题和完整正文展示给用户，得到明确确认后再创建。仍需执行约定的验证和敏感信息检查。依赖受保护凭证的检查由维护者执行，在 PR 中说明未验证范围。
 
 ### 候选版本与正式发布
 
 维护者在发布前定稿版本号、changelog 和升级说明。功能更新以最近的正式 tag 为基线，例如 0.7.3 使用 `v0.7.2..HEAD`；候选版本之间的修复归并到对应功能，不单独替代完整发布说明。
 
 1. 在已审查的提交上创建候选 tag，例如 `v0.7.3-rc.1`，显式推送该 tag。需要对外试用时创建 GitHub Release 并标记 Pre-release。
-2. 在 Actions 核对该 tag 的工程契约、Ruff、Web、工程契约、依赖审计和文档构建结果；tag 检查覆盖保留的静态与构建入口。真实 provider 与生产备份恢复演练按[验证规范](./testing-guidelines.md)和[升级指南](../advanced/deployment.md)补充，记录未验证范围。
+2. 对照候选 tag，按[验证规范](./testing-guidelines.md)和[升级指南](../advanced/deployment.md)核对静态检查、构建、依赖审计与人工验证结果，记录未验证范围。
 3. 修复产生新提交时创建下一个候选 tag；已推送的候选 tag 保留原指向。
-4. 最终候选通过后，在同一提交新增正式 tag，并发布正式 Release。Release 正文保留相对上一正式版本的完整功能更新及升级注意事项。应用 tag 触发检查，文档站只在 main 分支推送时部署。
+4. 最终候选通过后，在同一提交新增正式 tag，并发布正式 Release。Release 正文保留相对上一正式版本的完整功能更新及升级注意事项。
 
-CLI 使用 `packages/yuxi-cli/pyproject.toml` 中的独立版本。需要发布 CLI 时先提交包版本和锁文件更新，再对明确的提交或 tag 手动运行 [Publish yuxi-cli](https://github.com/xerrors/Yuxi/actions/workflows/publish-yuxi-cli.yml)；应用 Release 不触发 PyPI 上传。CLI 版本未变时无需重复发布，上传失败须检查版本与 PyPI 状态。
+CLI 按 `packages/yuxi-cli/pyproject.toml` 中的版本独立发布。发布前核对包版本和锁文件，版本未变时无需重复发布。
 
 ## 7. 文档维护
 

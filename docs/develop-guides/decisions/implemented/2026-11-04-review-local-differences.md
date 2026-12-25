@@ -34,6 +34,6 @@ Owner：web/src/utils/documentReview.js
 | 真实模板只高亮局部差异 | utility 正确但模板仍标整段 | DocumentReviewPanel.vue | `node --test web/test/unit/document_review_runtime.test.js` | 长段候选 mark 只能包含修改字符；共同文字留在 span | Not run：本机禁止测试 |
 | 完整保留两侧文本及 Unicode | 拆分丢字或破坏代理对 | documentReview.js | 同一 unit 文件的重建与独立小矩阵 oracle | 空文本、重复字符、换行、完全不同长文 | Not run：本机禁止测试 |
 
-独立 LCS oracle 按行计算最少增删数，覆盖奇偶长度差、重复字符、长短不等输入、仅一个共同 Unicode 字符及固定种子的密集变化。现有 Web workflow（`.github/workflows/web.yml`）通过 `pnpm run test:unit` 选择这两个测试文件。
+独立 LCS oracle 按行计算最少增删数，覆盖奇偶长度差、重复字符、长短不等输入、仅一个共同 Unicode 字符及固定种子的密集变化。
 
 源码装配路径与测试断言已只读检查（Inspected）。`git diff --check` 已执行且无输出（Passed）。本机按项目约定不启动程序，不执行测试、构建和验证脚本；上述 unit、lint、build、工程 gate、文档构建及真实页面验证均为 Not run，需在另一台电脑执行。未获得运行结果，不能声明产品行为已通过。
