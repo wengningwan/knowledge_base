@@ -80,6 +80,14 @@ async def finish_index_with_structure(
             session, file=published_file, model_spec=kb.llm_model_spec,
             source_hash=source_hash, operator_id=operator_id, reuse_batches=True,
         )
+        # 结构化接管文件终态：新建意图或已有同输入在途任务时保持入库中，成功由 finish_success
+        # 置已入库、失败由 finish_failure 落 error_indexing；非 PDF 无结构化环节直接置已入库。
+        delegated = structure_task is not None
+        if not delegated and _is_pdf_file(published_file):
+            latest = await repo.latest(session, kb_id=kb_id, file_id=file_id)
+            delegated = latest is not None and latest.status == "pending"
+        if delegated:
+            published_file.status = "indexing"
 
     if processing_task_id is not None and processing_owner is not None:
         await TaskContext(processing_task_id, processing_owner).run_owned_transaction(finish)

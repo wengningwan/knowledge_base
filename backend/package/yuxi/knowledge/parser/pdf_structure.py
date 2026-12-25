@@ -201,8 +201,10 @@ def render_document(blocks: list[dict], urls: dict[str, str] | None = None) -> s
             continue
         content = _replace_asset_urls(content, urls or {})
         if kind == "title":
+            # 解析侧的标题块可能自带换行，折叠成单行标题，避免题名被原文索引拆成多个条目。
+            content = " ".join(content.lstrip("#").split())
             references = _is_reference_heading(content)
-            content = f"{'#' * int(block.get('level', 2))} {content.lstrip('#').strip()}"
+            content = f"{'#' * int(block.get('level', 2))} {content}"
         elif kind in {"formula", "chemical_equation"}:
             content = _delimit_formula(kind, str(block.get("format") or ""), content)
         elif kind == "code_block" and not content.startswith("```"):

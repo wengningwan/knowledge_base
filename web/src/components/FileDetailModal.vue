@@ -471,8 +471,9 @@ const availableViewModes = computed(() => {
   if (hasMarkdownPreview.value) modes.push('markdown')
   if (hasChunkPreview.value) modes.push('chunks')
   if (canPreviewParseAssets(file.value)) modes.push('figures', 'review')
-  // 实验卡片与 Chunks 同为已入库（done/indexed）后可用，复用同一状态判断。
-  if (hasChunkPreview.value) modes.push('experiments')
+  // 实验卡片在已入库（done/indexed）后可用；论文入库中（结构化进行中）也开放，便于跟踪抽取进度。
+  // 弹窗未打开时 file 为 null，页签可用性判断必须像既有 canXxx 一样容忍空值。
+  if (hasChunkPreview.value || file.value?.status === 'indexing') modes.push('experiments')
   modes.push('usage')
   // 受限入口按白名单裁剪页签，顺序保持原有优先级。
   if (Array.isArray(props.visibleModes)) {

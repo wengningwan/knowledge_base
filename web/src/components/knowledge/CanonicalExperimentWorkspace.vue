@@ -105,9 +105,6 @@
                     <button type="button" class="text-link curve-source-trigger" :aria-pressed="selection.curveId === item.series_set_id"
                       @click="openCurveSource(item)">{{ recordTitle(collection, item) }}</button>
                   </template>
-                  <template v-if="collection === 'series_sets'" #preview>
-                    <ExperimentCurvePreview :key="item.series_set_id" :curve="item" :names="names" />
-                  </template>
                 </PaperRecordParameters>
               </article>
               <template v-if="collection === 'synthesis_routes'">
@@ -159,9 +156,12 @@
           <button v-for="source in selection.sources" :key="source.evidence_id" type="button"
             :aria-pressed="source.evidence_id === activeSource?.evidence_id" @click="chooseSource(source.evidence_id)">{{ experimentSourceImage(source) ? '原图 · ' : '' }}{{ sourceLabel(source) }}</button>
         </div>
-        <section v-if="activeSource">
+        <section v-if="activeSource" @click="openSourceImage">
           <p v-if="activeSource.page || activeSource.printed_page" class="muted">{{ activeSource.page ? 'PDF 第 ' + activeSource.page + ' 页' : '' }}<template v-if="activeSource.printed_page"> · 印刷第 {{ activeSource.printed_page }} 页</template></p>
-          <h3>{{ sourceLabel(activeSource) }}</h3>
+          <div class="source-heading">
+            <h3>{{ sourceLabel(activeSource) }}</h3>
+            <button v-if="sourceHasImage" type="button" class="text-link" @click.stop="imageExpanded = true"><ZoomIn :size="16" /> 放大</button>
+          </div>
           <MarkdownPreview :content="activeSource.preview.content" :highlight-text="activeSource.preview.highlight"
             compact @rendered="revealHighlight" />
         </section>
@@ -169,6 +169,11 @@
       </aside>
     </div>
 
+    <a-modal v-if="imageExpanded && activeSource" :open="true"
+      :title="'原文摘录' + (selection.label ? ' · ' + selection.label : '')" width="900px" :footer="null"
+      @cancel="imageExpanded = false">
+      <MarkdownPreview :content="activeSource.preview.content" />
+    </a-modal>
     <a-modal :open="editorOpen" title="编辑实验记录" :width="1000" :footer="null" :mask-closable="false"
       :closable="!reviewEditor?.saving" :keyboard="!reviewEditor?.saving" destroy-on-close @cancel="closeEditor">
       <ExperimentReviewWorkspace v-if="editorOpen" ref="reviewEditor" :snapshot="snapshot" :can-manage="canManage"
@@ -178,15 +183,16 @@
 </template>
 
 <script setup>
-import { computed, nextTick, reactive, ref } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { ZoomIn } from '@lucide/vue'
 import { message } from 'ant-design-vue'
+import { isKnowledgeImageProxyPath } from '@/utils/knowledge_images.js'
 import MarkdownPreview from '@/components/common/MarkdownPreview.vue'
 import {
   experimentBibliographyPreview, experimentEvidencePreview, experimentFieldEvidenceTargets, experimentLabel,
   experimentPreviewMatches, experimentSourceImage, experimentValue
 } from '@/utils/experimentPresentation'
 import ExperimentCorrectionQueue from './ExperimentCorrectionQueue.vue'
-import ExperimentCurvePreview from './ExperimentCurvePreview.vue'
 import ExperimentReviewWorkspace from './ExperimentReviewWorkspace.vue'
 import ExperimentStructureFields from './ExperimentStructureFields.vue'
 import PaperRecordParameters from './PaperRecordParameters.vue'
@@ -300,6 +306,18 @@ const reviewEvidence = computed(() => new Map((props.snapshot.evidence || []).ma
 const noFieldLinks = Object.freeze({})
 const tableSource = source => /^\s*(?:<table\b|\|)/i.test(source.quote)
 const activeSource = computed(() => selection.value.sources.find(source => source.evidence_id === selection.value.sourceId))
+const imageExpanded = ref(false)
+const sourceHasImage = computed(() => {
+  const content = activeSource.value?.preview?.content || ''
+  return [...content.matchAll(/!\[[^\]\n]*\]\(([^)\s]+)\)/g)].some(match => isKnowledgeImageProxyPath(match[1]))
+})
+// 弹窗只对应当前出处；切换出处或换行后内容失配，直接关闭保持两侧一致。
+watch(activeSource, () => { imageExpanded.value = false })
+
+/** 点击摘录里的图片直接打开大图，其余点击不响应。 */
+function openSourceImage(event) {
+  if (event.target instanceof Element && event.target.closest('img') && sourceHasImage.value) imageExpanded.value = true
+}
 const sourcePlaceholder = computed(() => {
   if (selection.value.curveId) return '这条曲线暂无可定位的图文出处。'
   if (selection.value.note) return '暂无可核对该物质的原文摘录。'
@@ -703,6 +721,9 @@ h2 { margin: 0 0 12px; font-size: 17px; }
 h3 { margin: 0; font-size: 14px; }
 .paper-source h2 { padding-bottom: 8px; border-bottom: 1px solid var(--gray-150); font-size: 14px; }
 .paper-source h3 { margin-bottom: 6px; }
+.source-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.source-heading h3 { margin-bottom: 0; }
+.source-heading .text-link { display: inline-flex; flex: none; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
 .paper-source :deep(table) { font-size: 12px; }
 .paper-source :deep(.markdown-text-highlight) { color: inherit; background: var(--color-warning-100); border-radius: 2px; }
 .paper-source :deep(.markdown-preview) { overflow-x: auto; }

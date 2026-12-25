@@ -40,6 +40,18 @@ def is_structure_failure_message(message: str | None) -> bool:
     return bool(message) and str(message).startswith(STRUCTURE_FAILURE_MESSAGE_PREFIXES)
 
 
+def _index_pending_structure(record) -> bool:
+    """入库已完成、结构化尚未收敛的 indexing 文件：终态由结构化任务成功或失败写入。
+
+    processing 身份仍被入库任务持有时不算（入库还在跑），避免入库期间旧结构化任务终态抢写文件状态。
+    """
+    return (
+        record.status == "indexing"
+        and record.processing_task_id is None
+        and record.processing_owner is None
+    )
+
+
 class KnowledgeStructureRepository:
     """只在调用者拥有的事务内读写实验记录。"""
 
@@ -144,9 +156,12 @@ class KnowledgeStructureRepository:
             session, kb_id=revision.kb_id, file_id=revision.file_id, uid=uid,
             permission=ResourcePermission.MANAGE, lock=lock,
         )
-        # 结构化失败落库的 error_indexing（错误带前缀）说明分块与向量完好，允许只重跑抽取。
-        status_ok = record.status in {"indexed", "done"} or (
-            record.status == "error_indexing" and is_structure_failure_message(record.error_message)
+        # 入库完成后的结构化期间文件停在 indexing；结构化失败落库的 error_indexing（错误带前缀）
+        # 说明分块与向量完好，允许只重跑抽取。
+        status_ok = (
+            record.status in {"indexed", "done"}
+            or _index_pending_structure(record)
+            or (record.status == "error_indexing" and is_structure_failure_message(record.error_message))
         )
         if not status_ok or record.markdown_file != revision.markdown_file:
             raise StructureConflictError("正文已变化，本次实验抽取已失效")
@@ -227,8 +242,11 @@ class KnowledgeStructureRepository:
         }
         revision.status = "draft"
         revision.updated_at = utc_now()
-        # require_input 已持文件行锁；仅结构化失败落库的 error_indexing 需要恢复，其余状态不动。
-        if file.status == "error_indexing" and is_structure_failure_message(file.error_message):
+        # require_input 已持文件行锁：入库后结构化期间的 indexing 由成功置为已入库，结构化失败
+        # 落库的 error_indexing 恢复为已入库；入库仍在跑或已是终态（手动重跑）的文件不动。
+        if _index_pending_structure(file) or (
+            file.status == "error_indexing" and is_structure_failure_message(file.error_message)
+        ):
             file.status = "indexed"
             file.error_message = None
             file.updated_by = revision.operator_id
@@ -252,9 +270,11 @@ class KnowledgeStructureRepository:
         )
         if record is None or record.markdown_file != revision.markdown_file:
             return
-        # indexed/done 的失败照常落状态；结构化失败续跑的再次失败也允许刷新错误信息。
-        status_updatable = record.status in {"indexed", "done"} or (
-            record.status == "error_indexing" and is_structure_failure_message(record.error_message)
+        # indexed/done 的失败照常落状态；入库后结构化期间的 indexing 与结构化失败续跑的再次失败也允许刷新错误信息。
+        status_updatable = (
+            record.status in {"indexed", "done"}
+            or _index_pending_structure(record)
+            or (record.status == "error_indexing" and is_structure_failure_message(record.error_message))
         )
         if not status_updatable:
             return

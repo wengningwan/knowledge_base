@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 import re
 from collections import Counter
 from html import escape
@@ -121,18 +122,30 @@ async def enrich_document(result, file_path: str, params: dict, control=None, *,
                 if caption := native.get("main_caption"):
                     by_figure[block["id"]].update(caption_block_id=caption["id"], caption=caption["content"])
             elif is_model_mode and kind in {"picture", "chemical_structure"}:
-                block["content"] = f"【插图见原 PDF 第 {block['page']} 页】"
                 reason = native.get("reason", "缺少可独立定位的内嵌图像或可靠的绘图范围")
                 owner = native_figures.get(native["retry_with"], {}) if native.get("retry_with") else native
                 if failure := owner.get("location_failure"):
                     reason += f"。二次定位未通过（{failure}）"
+                data, widened, fallback_note = await _render_declared_region(file_path, block, result.blocks)
+                reason += fallback_note
+                if data is None:
+                    block["content"] = f"【插图见原 PDF 第 {block['page']} 页】"
+                    result.diagnostics.append({
+                        "kind": "figure_source_unresolved",
+                        "page": block["page"],
+                        "block_id": block["id"],
+                        "reason": reason,
+                    })
+                    continue
+                block["bbox"] = widened
+                block["image_source"] = "declared_region_fallback"
                 result.diagnostics.append({
-                    "kind": "figure_source_unresolved",
+                    "kind": "figure_region_fallback",
                     "page": block["page"],
                     "block_id": block["id"],
+                    "bbox": widened,
                     "reason": reason,
                 })
-                continue
             else:
                 data = await render_pdf_region_async(file_path, block["page"], block["bbox"])
             result.assets[asset_id] = {"data": data, "mime": "image/png", "page": block["page"], "bbox": block["bbox"], "role": kind}
@@ -173,6 +186,102 @@ def _is_full_page_region(item: dict) -> bool:
     """宽高均占页九成以上的绘制实例视为扫描页或背景图，不作为插图分析。"""
     box = item.get("bbox") or [0, 0, 0, 0]
     return box[2] - box[0] >= 0.9 and box[3] - box[1] >= 0.9
+
+
+_FALLBACK_EXPAND = 0.03
+_FALLBACK_GAP = 0.005
+_FALLBACK_OBSTACLE_TYPES = {"text", "title", "table", "formula", "page_header", "page_footer"}
+
+
+def _finite_area_bbox(bbox) -> bool:
+    """声明框必须为四个有限数值且具正面积，才允许据此兜底裁剪。"""
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return False
+    if not all(
+        isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        for value in bbox
+    ):
+        return False
+    return bbox[2] > bbox[0] and bbox[3] > bbox[1]
+
+
+def _bands_overlap(a, b) -> bool:
+    """两框纵向投影存在实质重叠（超过千分之三页高）。"""
+    return min(a[3], b[3]) - max(a[1], b[1]) > 0.003
+
+
+def _widened_declared_region(seed: list[float], seed_id, page_blocks: list[dict]) -> list[float]:
+    """声明框并紧邻图注横向，再有限外扩，正文障碍截停，底边可及图注上缘。
+
+    模型声明框横向常偏紧且不稳定（裁掉图例或轴标签），图注与插图
+    左右对齐是期刊排版惯例，可作横向补全依据；外扩与纵向扩展都被
+    最近的正文障碍截停，保证不裁进邻栏正文。
+    """
+    matched, obstacles = [], []
+    for candidate in page_blocks:
+        box = candidate.get("bbox")
+        if candidate.get("id") == seed_id or not _finite_area_bbox(box):
+            continue
+        box = [float(value) for value in box]
+        if candidate.get("type") == "caption":
+            if _bands_overlap(box, seed):
+                continue
+            overlap = min(seed[2], box[2]) - max(seed[0], box[0])
+            width = seed[2] - seed[0]
+            gap = box[1] - seed[3] if box[1] >= seed[3] else seed[1] - box[3]
+            if width > 0 and overlap / width >= 0.3 and -0.015 <= gap <= 0.12:
+                matched.append(box)
+        elif candidate.get("type") in _FALLBACK_OBSTACLE_TYPES and _bands_overlap(box, seed):
+            obstacles.append(box)
+    x0, y0, x1, y1 = seed
+    for cap in matched:
+        x0, x1 = min(x0, cap[0]), max(x1, cap[2])
+    left_target, right_target = x0 - _FALLBACK_EXPAND, x1 + _FALLBACK_EXPAND
+    bottom_target = y1 + 0.005
+    cap_below = None
+    for cap in matched:
+        if cap[1] >= y1 and (cap_below is None or cap[1] < cap_below):
+            cap_below = cap[1]
+    if cap_below is not None:
+        bottom_target = max(bottom_target, min(cap_below - 0.002, y1 + 0.015))
+    for box in obstacles:
+        if box[2] <= x0:
+            left_target = max(left_target, box[2])
+        if box[0] >= x1:
+            right_target = min(right_target, box[0])
+        if box[1] >= y1:
+            bottom_target = min(bottom_target, box[1] - _FALLBACK_GAP)
+    return [
+        round(max(0.0, min(x0, left_target)), 6),
+        round(max(0.0, y0 - 0.005), 6),
+        round(min(1.0, max(x1, right_target)), 6),
+        round(min(1.0, max(y1, bottom_target)), 6),
+    ]
+
+
+async def _render_declared_region(
+    file_path: str, block: dict, result_blocks: list[dict]
+) -> tuple[bytes | None, list[float] | None, str]:
+    """原生提取失败时按修正声明框裁剪原PDF区域，返回图片、实际范围和原因补充。
+
+    模型识别对复合矢量插图常无原生证据可取，按修正后的声明框区域裁剪
+    是与 OCR 模式同源的兜底；声明框无效、修正后接近整页或渲染失败时
+    不产出图片，由调用方保持占位文字。取消异常不被捕获，照常向解析
+    任务传播。
+    """
+    from yuxi.knowledge.parser.pdf_native import render_pdf_region_async
+
+    bbox = block.get("bbox")
+    if not _finite_area_bbox(bbox):
+        return None, None, "。声明范围无效，未按声明区域兜底"
+    same_page = [candidate for candidate in result_blocks if candidate.get("page") == block["page"]]
+    widened = _widened_declared_region([float(value) for value in bbox], block.get("id"), same_page)
+    if _is_full_page_region({"bbox": widened}):
+        return None, None, "。声明范围接近整页，混入正文风险高，未按声明区域兜底"
+    try:
+        return await render_pdf_region_async(file_path, block["page"], widened), widened, ""
+    except Exception as exc:  # noqa: BLE001
+        return None, None, f"。按声明区域兜底裁剪失败（{type(exc).__name__}）"
 
 
 async def schedule_figure_analysis(result, params: dict, control=None) -> None:

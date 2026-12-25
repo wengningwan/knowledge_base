@@ -162,9 +162,9 @@ const statusLabel = computed(() => {
       : '实验卡片生成失败，请在文件列表重试入库'
   }
   return ({
-    not_generated: '尚未生成实验卡片', pending: '原文已入库，等待生成实验卡片',
-    running: '原文已入库，正在生成实验卡片',
-    failed: '原文已入库，实验卡片生成失败', cancelled: '实验卡片生成已取消', stale: '实验草稿对应旧正文'
+    not_generated: '尚未生成实验卡片', pending: '等待生成实验卡片，入库完成后文件状态变更为已入库',
+    running: '正在生成实验卡片，入库完成后文件状态变更为已入库',
+    failed: '实验卡片生成失败，文件将标记为入库失败', cancelled: '实验卡片生成已取消', stale: '实验草稿对应旧正文'
   }[snapshot.value?.status] || '实验卡片状态未知')
 })
 const noticeType = computed(() => ['failed', 'cancelled', 'stale'].includes(snapshot.value?.status) ? 'warning' : 'info')

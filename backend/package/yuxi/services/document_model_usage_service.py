@@ -334,8 +334,8 @@ async def read_document_model_usage(kb_id: str, file_id: str) -> dict:
     embedding_record = None if raw is None else coerce_stage_record(raw)
     if broken or (raw is not None and embedding_record is None):
         embedding_status = "unreadable"
-    elif status == FileStatus.INDEXING:
-        # 文件状态优先于记录：入库进行中时记录可能停在认领时的空值。
+    elif status == FileStatus.INDEXING and (embedding_record is None or embedding_record["status"] in ACTIVE_STATUSES):
+        # 文件状态优先于记录：入库进行中时记录可能停在认领时的空值；记录已有终态（结构化阶段的入库中）按记录展示。
         embedding_status = "running"
     elif embedding_record is None:
         embedding_status = "not_run" if never_indexed else "not_recorded"

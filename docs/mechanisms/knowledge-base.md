@@ -51,18 +51,21 @@ stateDiagram-v2
     indexed --> indexing: 重新索引
     parsing --> parsed: Markdown 已保存
     parsing --> error_parsing: 解析失败或取消
-    indexing --> indexed: chunk 和向量完成
+    indexing --> indexed: chunk 和向量完成（无结构化环节）
     indexing --> error_indexing: 索引失败或取消
     indexing --> uploaded: 缺少 Markdown 产物
-    indexed --> error_indexing: 实验卡片结构化失败或取消
+    indexing --> indexed: 实验卡片结构化成功（paper）
+    indexing --> error_indexing: 实验卡片结构化失败或取消（paper）
     error_indexing --> indexed: 结构化续跑成功
 ```
+
+paper 策略文件的 `indexed` 由结构化收敛写入：入库向量化完成后文件保持 `indexing`（列表显示「入库中」）直到实验卡片抽取成功或失败，状态不会从 `indexed` 倒退回 `error_indexing`。
 
 历史 `failed`、`done` 状态只作为兼容输入。`parsing` 和 `indexing` 表示当前动作已经抢到执行权；没有抢到允许状态的并发请求会失败，同一文件不会由两个动作同时推进。
 
 - `uploaded`：原文件和文件记录存在，尚未完成解析；
 - `parsed`：解析后的 Markdown 路径已写入文件记录；
-- `indexed`：本次分块、向量写入和统计更新已完成，且尚未发生实验卡片结构化失败；
+- `indexed`：本次分块、向量写入和统计更新已完成；paper 策略文件的实验卡片结构化已成功，其余文件无结构化环节；
 - `error_parsing`：解析阶段失败或取消，并保存错误信息；
 - `error_indexing`：分块、嵌入、存储失败，或入库成功后的实验卡片结构化失败或取消；错误信息前缀「结构化失败」「结构化已取消」区分两类来源。
 
@@ -146,7 +149,7 @@ PDF模型执行模块对同端点/模型使用Redis原子计数和持有者续�
 
 ## 实验卡片机器草稿
 
-PDF 使用 `paper` 策略完成分块和向量入库时，[结构化用例](../../backend/package/yuxi/services/knowledge_structure_service.py)在同一 PostgreSQL 事务发布文件 `indexed` 状态和 `knowledge_structure` Task 意图，提交后投递；pending publisher 负责补发。自动入库和单独入库共用这个接续点。原文索引与卡片生成是两个阶段：结构化失败或取消会把文件改标为 `error_indexing`（错误信息带「结构化失败」「结构化已取消」前缀），此时原文检索仍可用，重试入库后的意图创建会继承上一版兼容的已保存批次。
+PDF 使用 `paper` 策略完成分块和向量入库时，[结构化用例](../../backend/package/yuxi/services/knowledge_structure_service.py)在同一 PostgreSQL 事务发布入库完成与 `knowledge_structure` Task 意图，提交后投递；pending publisher 负责补发。自动入库和单独入库共用这个接续点。原文索引与卡片生成是两个阶段：入库完成后文件保持 `indexing`，结构化成功置 `indexed`，失败或取消落 `error_indexing`（错误信息带「结构化失败」「结构化已取消」前缀）；结构化期间原文检索仍可用，重试入库后的意图创建会继承上一版兼容的已保存批次。
 
 [抽取模块](../../backend/package/yuxi/knowledge/structure.py)从冻结 Markdown、同版 Paper 分块位置及同次解析的附属数据生成机器 JSON。不同主题共用论文、样品、制备、实验、曲线和结果栏目，技术名、实验名、指标名和单位取自原文。实验保留实际报告的仪器、方法、公共条件、计算设置和拟合参数。有定义而缺数值的参数保留定义和缺失原因。题录未报告的 DOI、期刊或日期省略，没有物理样品或制备时使用空集合与空关联。
 

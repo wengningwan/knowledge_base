@@ -157,22 +157,27 @@ def printed_page_map(document: dict, pages: list[str], parse_assets: dict | None
 
 
 def link_bibliography_evidence(document: dict, hints: list[dict], sources: dict) -> tuple[dict, dict, set[str]]:
-    """从与题录值吻合的字面原文生成字段引用和摘录。"""
+    """从与题录值吻合的字面原文生成字段引用和摘录，题名可跨紧邻正文条目拼接定位。"""
     links, excerpts, identities = {}, {}, {}
     confirmed = defaultdict(set)
     for field in ("title", "doi"):
         if document.get(field):
-            fallback = next((ref for ref, source in sources.items()
-                             if _bibliography_contains(field, source["quote"], document[field])), None)
+            fallback = _bibliography_fallback(field, document[field], sources)
             if fallback and not any(
                 hint["field"] == field and hint["quote"].strip() in sources[hint["evidence_ids"][0]]["quote"]
                 and _bibliography_contains(field, hint["quote"], document[field]) for hint in hints
             ):
-                hints.append({"field": field, "evidence_ids": [fallback], "quote": sources[fallback]["quote"]})
+                refs, quote = fallback
+                hints.append({"field": field, "evidence_ids": refs, "quote": quote})
     for hint in hints:
-        field, ref, quote = hint["field"], hint["evidence_ids"][0], hint["quote"].strip()
+        field, quote = hint["field"], hint["quote"].strip()
+        hint_refs = hint["evidence_ids"]
         value = document.get(field)
-        source = sources[ref]
+        source = sources[hint_refs[0]]
+        if len(hint_refs) > 1:
+            last = sources[hint_refs[-1]]
+            source = {**source, "quote": quote, "end_char": last["end_char"], "line_end": last["line_end"],
+                      "location": f"Markdown lines {source['line_start']}-{last['line_end']}"}
         offset = source["quote"].find(quote)
         if field == "year" and quote and offset >= 0 and not _bibliography_contains(field, quote, value):
             quote = next((
@@ -185,7 +190,7 @@ def link_bibliography_evidence(document: dict, hints: list[dict], sources: dict)
         if not quote or offset < 0 or not matched:
             continue
         confirmed[field].update(matched)
-        key = (ref, quote)
+        key = (tuple(hint_refs), quote)
         if key not in identities:
             identity = f"ev:bibliography-{len(identities) + 1}"
             identities[key] = identity
@@ -217,6 +222,35 @@ def link_bibliography_evidence(document: dict, hints: list[dict], sources: dict)
             unlinked.add(field)
             document.pop(field)
     return links, excerpts, unlinked
+
+
+def _bibliography_fallback(field: str, value: str, sources: dict) -> tuple[list[str], str] | None:
+    """单条原文优先定位题录值，其次拼接紧邻正文条目，供题名跨块场景兜底。"""
+    for ref, source in sources.items():
+        if _bibliography_contains(field, source["quote"], value):
+            return [ref], source["quote"]
+    for refs in _contiguous_text_runs(sources):
+        joined = "\n".join(sources[ref]["quote"] for ref in refs)
+        if _bibliography_contains(field, joined, value):
+            return refs, joined
+    return None
+
+
+def _contiguous_text_runs(sources: dict, limit: int = 3) -> Iterable[list[str]]:
+    """按原文位置产出紧邻正文条目的拼接窗口，中间隔其他段落或图表即断开。"""
+    ordered = sorted(
+        (item for item in sources.items() if item[1].get("origin") == "text"),
+        key=lambda item: (item[1]["start_char"], item[1]["end_char"]),
+    )
+    run: list[str] = []
+    end = None
+    for ref, source in ordered:
+        if end is not None and source["start_char"] - end > 2:
+            run = []
+        run.append(ref)
+        end = source["end_char"]
+        for size in range(2, min(len(run), limit) + 1):
+            yield run[-size:]
 
 
 def _bibliography_contains(field: str, quote: str, value: str | int | None) -> bool:

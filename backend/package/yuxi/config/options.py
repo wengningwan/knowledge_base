@@ -165,6 +165,12 @@ system_options = Option(
                 "type": "model",
                 "default": "",
             },
+            {
+                "key": "default_pdf_parse_mode",
+                "label": "默认 PDF 识别方式",
+                "type": "pdf_parse_mode",
+                "default": "model",
+            },
         ],
     },
 )
@@ -547,6 +553,9 @@ def normalize_option_value(field: dict[str, Any], value: Any) -> Any:
 
         if normalized not in {"disable", *get_ocr_engine_ids()}:
             raise ValueError(f"不支持的默认 OCR 引擎: {normalized}")
+    if field.get("type") == "pdf_parse_mode" and normalized:
+        if normalized not in {"ocr", "model"}:
+            raise ValueError(f"不支持的默认识别方式: {normalized}")
     return normalized
 
 

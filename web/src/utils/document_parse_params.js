@@ -1,9 +1,11 @@
-/** 首次继承系统默认值，保留用户显式清空的模型。 */
+/** 首次继承系统默认值，保留用户显式清空的模型；识别方式按显式值 > 管理员默认 > 模型识别收敛。 */
 export function resolveDocumentParseParams(saved = {}, defaults = {}, fallbackEngine = 'disable') {
   const modelValue = (key) =>
     String(Object.hasOwn(saved, key) ? saved[key] || '' : defaults[`default_${key}`] || '')
   return {
-    pdf_parse_mode: saved.pdf_parse_mode === 'model' ? 'model' : 'ocr',
+    pdf_parse_mode: saved.pdf_parse_mode === 'ocr' || saved.pdf_parse_mode === 'model'
+      ? saved.pdf_parse_mode
+      : defaults.default_pdf_parse_mode === 'ocr' ? 'ocr' : 'model',
     document_recognition_model: modelValue('document_recognition_model'),
     ocr_engine: saved.ocr_engine || defaults.default_ocr_engine || fallbackEngine,
     image_analysis_model: modelValue('image_analysis_model'),

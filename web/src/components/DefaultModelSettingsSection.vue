@@ -178,6 +178,18 @@
       </div>
 
       <div class="doc-section">
+        <div class="setting-label">{{ itemLabel('default_pdf_parse_mode', '默认 PDF 识别方式') }}</div>
+        <a-radio-group
+          :value="configStore.config?.default_pdf_parse_mode === 'ocr' ? 'ocr' : 'model'"
+          @change="configStore.setConfigValue('default_pdf_parse_mode', $event.target.value)"
+        >
+          <a-radio-button value="ocr">OCR识别</a-radio-button>
+          <a-radio-button value="model">模型识别</a-radio-button>
+        </a-radio-group>
+        <p class="field-desc">添加文件与解析弹窗未指定识别方式时的默认值；选模型识别时请同时配置下方默认文档识别模型。</p>
+      </div>
+
+      <div class="doc-section">
         <div class="setting-label">{{ itemLabel('default_document_recognition_model', '默认文档识别模型') }}</div>
         <ModelSelectorComponent
           :model_spec="configStore.config?.default_document_recognition_model"

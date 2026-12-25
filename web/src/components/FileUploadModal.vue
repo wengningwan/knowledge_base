@@ -67,7 +67,11 @@
           <div class="col-item" v-if="uploadMode !== 'url'">
             <div class="setting-label">识别方式</div>
             <div class="setting-content">
-              <a-radio-group v-model:value="processingParams.pdf_parse_mode" :disabled="chunkLoading">
+              <a-radio-group
+                :value="processingParams.pdf_parse_mode"
+                :disabled="chunkLoading"
+                @change="onParseModeChange"
+              >
                 <a-radio-button value="ocr">OCR识别</a-radio-button>
                 <a-radio-button value="model">模型识别</a-radio-button>
               </a-radio-group>
@@ -437,8 +441,8 @@ watch(
   () => props.visible,
   (newVal) => {
     if (newVal) {
-      ocrEngineTouched.value = false
-      applyDefaultOcrEngine()
+      if (!ocrEngineTouched.value) applyDefaultOcrEngine()
+      applyDefaultParseMode()
       applyDefaultParseModels()
       selectedFolderId.value = props.currentFolderId
       isFolderUpload.value = props.isFolderMode
@@ -802,6 +806,8 @@ const selectedWorkspacePaths = ref([])
 const isWorkspaceFileSelectable = (entry) => isSupportedExtension(entry.name || entry.path)
 
 const ocrEngineTouched = ref(false)
+// 识别方式与 OCR 引擎、模型字段同规则：弹窗里手动动过才保留，否则每次打开跟随管理员默认；刷新页面全部回默认。
+const parseModeTouched = ref(false)
 
 // 只在首次使用时继承默认模型；用户清空后保留显式空值。
 const modelSelectionTouched = new Set()
@@ -816,6 +822,14 @@ const applyDefaultParseModels = () => {
       processingParams.value[key] = String(configStore.config?.[`default_${key}`] || '')
     }
   }
+}
+const applyDefaultParseMode = () => {
+  if (parseModeTouched.value) return
+  processingParams.value.pdf_parse_mode = configStore.config?.default_pdf_parse_mode === 'ocr' ? 'ocr' : 'model'
+}
+const onParseModeChange = (e) => {
+  parseModeTouched.value = true
+  processingParams.value.pdf_parse_mode = e.target.value
 }
 const isModelRecognition = computed(() => processingParams.value.pdf_parse_mode === 'model')
 const isOxrEnabled = computed(() => !isModelRecognition.value && processingParams.value.ocr_engine === 'oxr_ocr')
@@ -907,6 +921,13 @@ watch(
   () => configStore.config?.default_ocr_engine,
   () => {
     if (props.visible && !ocrEngineTouched.value) applyDefaultOcrEngine()
+  }
+)
+
+watch(
+  () => configStore.config?.default_pdf_parse_mode,
+  () => {
+    if (props.visible && !parseModeTouched.value) applyDefaultParseMode()
   }
 )
 
