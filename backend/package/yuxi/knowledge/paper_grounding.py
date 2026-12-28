@@ -497,5 +497,10 @@ def _compact(text: str) -> str:
 
 def mentions_reported_subject(text: str, name: str) -> bool:
     """按原文对象名边界匹配，避免编号前缀混淆。"""
+    return bool(reported_subject_pattern(name).search(_number_text(text).casefold()))
+
+
+def reported_subject_pattern(name: str) -> re.Pattern:
+    """在规范化原文中定位完整对象名，保留字间空白与编号边界。"""
     name = r"\s*".join(re.escape(part) for part in _number_text(name).casefold().split())
-    return bool(name and re.search(rf"(?<![a-z0-9_-]){name}(?![a-z0-9_-])", _number_text(text).casefold()))
+    return re.compile(rf"(?<![a-z0-9_-]){name}(?![a-z0-9_-])" if name else r"(?!)")

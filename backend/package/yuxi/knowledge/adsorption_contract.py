@@ -15,7 +15,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v30"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v32"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -215,6 +215,16 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "anchor": record_id_ref, "status": {"enum": ["assigned", "non_curve", "unassigned"]},
                 "run_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
                 "reason": {**nonempty_text, "pattern": "\\S"}, "evidence_ids": evidence_ids_ref,
+                "panels": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["locator", "evidence_id", "quote", "run_ids"],
+                    "properties": {
+                        "locator": {**nonempty_text, "maxLength": 48},
+                        "condition": {**nonempty_text, "maxLength": 80},
+                        "evidence_id": record_id_ref, "quote": nonempty_text,
+                        "run_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
+                    },
+                }},
             },
         },
         "figure_results": {
@@ -224,6 +234,15 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "anchor": record_id_ref, "run_id": record_id_ref,
                 "series_set_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
                 "reason": {**nonempty_text, "pattern": "\\S"},
+                "panel_results": {"type": "array", "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["panel_id", "series_set_ids"],
+                    "properties": {
+                        "panel_id": {"anyOf": [record_id_ref, {"type": "null"}]},
+                        "series_set_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
+                        "reason": {**nonempty_text, "pattern": "\\S"},
+                    },
+                }},
             },
         },
         "run_details": {

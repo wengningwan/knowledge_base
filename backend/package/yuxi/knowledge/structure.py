@@ -30,8 +30,8 @@ from yuxi.knowledge.adsorption_contract import (
 from yuxi.knowledge.adsorption_review import project_experiment_cards
 from yuxi.knowledge.paper_field_evidence import bind_paper_field_evidence
 from yuxi.knowledge.paper_figure_reading import read_embedded_figures
-from yuxi.knowledge.paper_figure_results import check_figure_results, prepare_figure_results
-from yuxi.knowledge.paper_figures import build_figure_groups, figure_group_refs
+from yuxi.knowledge.paper_figure_results import check_figure_results, prepare_figure_results, validate_figure_rows
+from yuxi.knowledge.paper_figures import build_figure_groups, figure_group_refs, verified_panels
 from yuxi.knowledge.paper_grounding import (
     quoted_position,
     mentions_reported_subject,
@@ -178,6 +178,12 @@ _INVENTORY_PROMPT = (
     "有数据系列用 assigned，列出所属的全部实验子项 run_ids。无数据系列用 non_curve，说明用途和原文依据，"
     "可列所属实验。证据不足用 unassigned，run_ids 为空并说明原因。不可改动图组或仅凭图号、分图标记确定归属。"
     "figure_analysis 和 figure_text 是识别线索；无读图结果时可依图注和正文判断，不能猜测图内标注。"
+    "同图至少两个独立绘图区可定位时，在该项 panels 按原编号或明确版面顺序逐格登记，一张图片可含多格。"
+    "evidence_id 引本组图片说明、图注、分图标记或对应正文，quote 连续照录含位置和对应条件的短句。"
+    "locator 优先抄原标记如 (a)，condition 抄紧随的样品名或含单位条件。无标记时须抄明确位置词如左上图、"
+    "左列从上到下依次为（同列各项重复该定位词及原句），每格 condition 必填对应原词。"
+    "各格 run_ids 只列有依据适用的实验，范围不明用空数组。单幅或位置不明省略 panels。"
+    "图片数、样品清单、图例、温度个数、标题均不构成分图依据。"
 )
 _SCOPE_PROMPT = (
     "审核本批尚未分配的原文，区分共用资料、实验条件和结果。"
@@ -294,12 +300,19 @@ _RESULT_RULES = (
     + _FIGURE_SERIES_RULE +
     "实验级曲线成员的 sample_state_id 填 null。每组可识别的数据系列均登记 series_sets，只有图片时不估读坐标。"
     "对 catalog.experiments 每个子实验的 figure_groups 逐组返回一条 figure_results，原样填写 anchor 和 run_id。"
+    "同一图组分给多个实验时每个实验单独申报。没有图组时可省略 figure_results。"
     "标有 optional 的图组仅在确认无系列时可省略。若有系列，仍须明确提交该组与系列的关联。"
     "series_set_ids 列出本批该实验该图全部曲线，每条曲线 evidence_ids 须直接引用这组图的图片、图注或对应正文，"
     "每项至少填一个 series_members。每条曲线只属于一组图。纯表格曲线不列入 figure_results。"
+    "同子实验同一绘图区内含义和坐标相同的图例合为一个 series_set，各图例保留为成员。"
+    "不同绘图区、不同坐标定义、实测和拟合分别提交，逐格核对成员、样品、温度、量程及单位，不能按气体跨格归并。"
+    "当图组列有 panels 且已提取系列时，处置加 panel_results，每个适用 panel_id 一项，"
+    "沿用本组编号，series_set_ids 填本格系列，合计恰好覆盖本处置编号且不重复。"
+    "分图 run_ids 明列本实验的格须报，漏提的格填空数组和具体 reason；未指定实验的格按实报。"
+    "已归图却不能定位的系列集中列入 panel_id=null 项并说明 reason。整图未提取只填总原因。"
     "曲线、成员、坐标及 curve_bindings 的原表和关联依据均限本子实验的结果 evidence_ids 及其原文片段。"
     "轴出处写在轴内 evidence_ids 或曲线 field_sources，路径须指向实填字段，如 /x/range，引文保留量名、原值和单位。"
-    "未提取时返回空数组并在 reason 说明原因。部分提取也要在 reason 说明缺口，完整时省略 reason。"
+    "未提取时仍须返回该组处置，series_set_ids 填空数组并在 reason 说明具体原因。部分提取也要在 reason 说明缺口，完整时省略 reason。"
     "data_points 只填同一正文语句明确配对的两个原报数值，纯图填 null，原表坐标只用 curve_bindings。"
     "通过 evidence_attributions 按实际原文区分本文研究、引用研究、混合或无法判定的出处。"
     + _GROUNDED_RESULT_RULES + _EXTRACTION_TABLE_RULES
@@ -464,6 +477,11 @@ async def extract_paper_record(
             batch_index = index if group_index is None else group_index
             batch = f"{kind}-{batch_index + 1}"
             shape, instruction = shapes[kind], _SCOPED_STAGES[kind][1]
+            if kind in {"results", "joint"} and any(
+                not group.get("optional") for run in context["experiments"] for group in run["figure_groups"]
+            ):
+                shape = {**shape, "required": [*shape["required"], "figure_results"]}
+                instruction += "本批必须提交 figure_results，覆盖所有未标 optional 的 (anchor, run_id) 组合。"
             if kind == "audit":
                 audit_usage[batch] = {
                     "target_refs": context["target_refs"], "attempts": 0, "known_tokens": 0, "unknown_usage_requests": 0,
@@ -550,7 +568,7 @@ async def extract_paper_record(
                 sources[ref]["quote"] = ""
     figure_catalog = [
         {"anchor": group["anchor"], "caption_ids": group["caption_ids"], "marker_ids": group["marker_ids"],
-         "evidence_ids": figure_group_refs(group)}
+         "text_ids": group["text_ids"], "location": group["location"], "evidence_ids": figure_group_refs(group)}
         for group in figure_groups
     ]
     await control.set_progress(10, "从 Markdown 识别主实验")
@@ -561,6 +579,7 @@ async def extract_paper_record(
     assignments = plan.pop("figure_assignments")
     for group in figure_groups:
         group["assignment"] = assignments[group["anchor"]]
+        group["panels"] = group["assignment"].pop("panels", [])
     groups = plan["experiment_inventory"]
     shared_sources = plan["shared_sources"]["evidence_ids"]
     link_planned_table_grids(groups, table_grids, sources, shared_sources)
@@ -2092,6 +2111,8 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
         value, schema, stage, source_ids, scoped_refs=scoped_refs, submission_batch=submission_batch,
         submissions=submissions,
     )
+    if stage.startswith(("results-", "joint-")):
+        figure_rows = validate_figure_rows(catalog["experiments"], value, result["figure_results"])
     if any(kind == "invalid_collection" for kind, *_ in notices):
         raise ValueError("阶段响应缺少规定的结果集合")
     if stage == "inventory" or stage.startswith("scope-"):
@@ -2112,7 +2133,7 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
         else:
             notices.clear()
             result["figure_assignments"] = reconcile_figure_assignments(
-                catalog["figure_groups"], value.get("figure_assignments", []), result, sources, source_ids, notices,
+                catalog["figure_groups"], value.get("figure_assignments", []), result, sources, payload["sources"], notices,
             )
     elif stage == "shared":
         paper = result["document"]
@@ -2157,7 +2178,7 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
         if joint or stage.startswith("results-"):
             # 须先排除越界曲线，防止表格绑定中的原编号碰巧命中重编后的另一条曲线。
             curve_scopes = prepare_figure_results(
-                catalog["experiments"], value, result, sources, notices, source_ids=source_ids, joint=joint,
+                catalog, figure_rows, value, result, sources, notices, source_ids=source_ids, joint=joint,
             )
         scoped_series = {item["series_set_id"] for item in result.get("series_sets", catalog.get("series", ()))
                          if item["run_id"] in planned_ids and evidence_references(item) <= scoped_refs[item["run_id"]]}
@@ -2224,9 +2245,11 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
     return result, notices
 
 
-def reconcile_figure_assignments(groups, submitted, plan, sources, source_ids, notices):
+def reconcile_figure_assignments(groups, submitted, plan, sources, inputs, notices):
     """按已核实的实验归属分发图组，保留结果批确认数据系列的机会。"""
     runs = {run["run_id"]: run for main in plan["experiment_inventory"] for run in main["runs"]}
+    inputs = {source["evidence_id"]: source for source in inputs}
+    source_ids = inputs.keys()
     anchors = {group["anchor"] for group in groups}
     counts = Counter()
     for item in submitted:
@@ -2265,8 +2288,13 @@ def reconcile_figure_assignments(groups, submitted, plan, sources, source_ids, n
         ):
             reason = "图组用途缺少可核实的图注、正文或图内说明。"
         else:
-            assignments[anchor] = {key: value for key, value in item.items() if key != "anchor"}
-            target = {"anchor": anchor, "evidence_ids": refs}
+            assignments[anchor] = {key: value for key, value in item.items() if key not in {"anchor", "panels"}}
+            target = {key: group[key] for key in ("anchor", "evidence_ids", "caption_ids", "text_ids", "location")}
+            if panels := verified_panels(group, item, inputs):
+                assignments[anchor]["panels"] = target["panels"] = panels
+            elif item.get("panels"):
+                notices.append(("invalid_figure_assignment", "分图位置或条件缺少本图明确依据，保留整图。",
+                                {"record": {"evidence_ids": [anchor]}}))
             if item["status"] == "non_curve":
                 if excluded.intersection(refs):
                     continue

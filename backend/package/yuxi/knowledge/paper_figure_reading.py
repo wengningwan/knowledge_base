@@ -81,6 +81,8 @@ async def read_embedded_figures(executor, control, sources, groups, reuse_batche
             "只含 x_axis、y_axis、legend、labels 四个字符串。每项最多 160 字，"
             "逐字照录轴名、单位、倍率、图例，labels 只录直接标出的对象及其带符号数值与单位，各项用分号分开。"
             "有分图编号时各项保留原编号如 (a)，labels 同时照录该分图明示的压力、温度和指标符号。"
+            "一张图含多个独立绘图区时，labels 逐格写原编号或版面位置及对应样品、条件，轴按同样顺序注明各格量程。"
+            "同一绘图区的多条图例不要拆成分图。"
             "禁止估读曲线坐标，不可辨认填空字符串。"
         )
         mime = formats.pop()

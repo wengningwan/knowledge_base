@@ -154,6 +154,8 @@ def paper_validation_issues(
             continue
         if "comparison" in finding:
             review_context[issue_id] = {"comparison": finding["comparison"]}
+        if "figure_panel" in finding:
+            review_context[issue_id] = {"figure_panel": finding["figure_panel"]}
         field = finding["field"]
         run = runs.get(run_id, {})
         target = field["target"]
@@ -418,6 +420,8 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "配方与实验参数的原值"},
             })
         elif kind == "unresolved_figure_result" and refs:
+            if "figure_panel" in details[0]:
+                finding["figure_panel"] = details[0]["figure_panel"]
             facts.setdefault((kind, run_id, candidate_id, tuple(refs), message), {
                 **finding, "kind": "gap", "field": {"target": "series_sets", "name": "图组与曲线的对应关系"},
             })

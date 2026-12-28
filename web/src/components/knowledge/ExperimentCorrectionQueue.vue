@@ -36,10 +36,12 @@
               <span>{{ activeIndex + 1 }} / {{ queue.length }}</span>
             </header>
             <h3 class="question-title">{{ activeTask.question.title }}</h3>
-            <div class="review-context" v-if="activeTask.contextLabel">
+            <div class="review-context" v-if="activeTask.contextLabel || reviewCurveIds.length">
               <span>{{ activeTask.contextLabel }}</span>
               <a-button v-if="activeTask.run" type="link" size="small" :disabled="saving"
                 @click="emit('locate', { runId: activeTask.run.run_id })">查看实验</a-button>
+              <a-button v-for="id in reviewCurveIds" :key="id" type="link" size="small" :disabled="saving"
+                @click="emit('locate', { curveId: id })">查看系列 {{ id }}</a-button>
             </div>
             <dl v-if="comparison" class="comparison">
               <dt>当前登记</dt><dd>{{ experimentValue(currentValue) }}</dd>
@@ -170,7 +172,12 @@
         <article v-for="source in sourcePreviews" v-show="activeTask" :key="source.evidence_id" class="correction-quote">
           <strong v-if="source.page || !source.figure">{{ source.page ? 'PDF 第 ' + source.page + ' 页' : '正文出处' }}</strong>
           <a-button v-if="source.figure" type="link" size="small" :disabled="saving"
-            @click="emit('locate', { anchor: source.figure.anchor })">{{ source.figure.label }} ›</a-button>
+            @click="emit('locate', {
+              anchor: source.figure.anchor, panel: activeTask.figure_panel,
+              curveId: reviewCurveIds.length === 1 ? reviewCurveIds[0] : undefined
+            })">
+            {{ source.figure.label }} ›
+          </a-button>
           <a-button v-if="canManage && selectedSources.length > 1 && !tableValues.length && !showGapReceipt" type="link"
             size="small" :disabled="saving" @click="fields.evidence_ids = [source.evidence_id]">只选这条出处</a-button>
           <MarkdownPreview v-if="source.preview.content" :content="source.preview.content" :highlight-text="source.highlight" compact />
@@ -262,6 +269,10 @@ const queue = computed(() => {
     .sort((a, b) => levels.indexOf(a.question.level) - levels.indexOf(b.question.level))
 })
 const activeTask = computed(() => queue.value.find(task => task.task_id === topicView.value.selectedId) || queue.value[0])
+const reviewCurveIds = computed(() => {
+  const issue = props.paper.validation_issues?.find(item => item.issue_id === activeTask.value?.task_id)
+  return (issue?.record_ids || []).filter(id => props.paper.series_sets?.some(item => item.series_set_id === id))
+})
 const activeIndex = computed(() => queue.value.indexOf(activeTask.value))
 const isDataGap = computed(() => activeTask.value?.kind === 'missing')
 const showGapReceipt = computed(() => isDataGap.value && Boolean(activeTask.value.resolution) && !editingGap.value)
