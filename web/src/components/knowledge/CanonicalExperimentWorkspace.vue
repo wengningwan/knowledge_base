@@ -101,10 +101,7 @@
               @click="chooseFigure(null)">其他曲线</button>
           </div>
           <template v-if="view === 'curves' && activeFigure">
-            <p v-if="activeFigure.assignment" :class="{ 'figure-warning': activeFigure.assignment.status === 'unassigned' }">
-              <strong>{{ figureAssignmentLabel }}</strong> · {{ activeFigure.assignment.reason }}
-            </p>
-            <p v-if="activeFigure.reading" class="muted">{{ activeFigure.reading.reason }}</p>
+            <p v-if="activeFigure.assignment?.status === 'unassigned'">{{ activeFigure.assignment.reason }}</p>
             <div v-if="figureRuns.length > 1" class="options" aria-label="选择图中实验">
               <button v-for="(id, index) in figureRuns" :key="id" type="button"
                 :aria-pressed="activeFigureRun === id" @click="chooseFigureRun(id)">
@@ -119,7 +116,8 @@
             <div v-if="visibleItems(collection).length > 1" class="options" aria-label="选择记录">
               <button v-for="(item, index) in visibleItems(collection)" :key="index" type="button"
                 :aria-pressed="index === chosenIndex(collection)" @click="chooseItem(collection, index)">
-                <template v-if="collection === 'series_sets'">{{ index + 1 }} · </template>{{ recordTitle(collection, item) }}
+                <template v-if="collection === 'series_sets'">{{ index + 1 }} · {{ curveLabels[index] }}</template>
+                <template v-else>{{ recordTitle(collection, item) }}</template>
               </button>
             </div>
             <template v-for="item in selectedItems(collection)" :key="chosenIndex(collection)">
@@ -197,7 +195,8 @@
           <p v-if="activeSource.page || activeSource.printed_page" class="muted">{{ activeSource.page ? 'PDF 第 ' + activeSource.page + ' 页' : '' }}<template v-if="activeSource.printed_page"> · 印刷第 {{ activeSource.printed_page }} 页</template></p>
           <h3>{{ sourceLabel(activeSource) }}</h3>
           <template v-if="activeSource.figureGroup">
-            <p v-if="activeSource.figureGroup.warning" class="figure-warning">{{ activeSource.figureGroup.warning }}</p>
+            <p v-if="activeSource.figureGroup.warning && activeSource.figureGroup.caption_ids.length"
+              class="figure-warning">{{ activeSource.figureGroup.warning }}</p>
             <p v-if="!activeSource.figureGroup.image_ids.length" class="muted">未关联原图，请核对图注。</p>
             <figure v-for="(id, index) in activeSource.figureGroup.image_ids" :key="id">
               <figcaption v-if="activeSource.figureGroup.image_ids.length > 1" class="muted">
@@ -206,10 +205,6 @@
               <ChunkKnowledgeImage v-if="figureImages.get(id)" :src="figureImages.get(id)" preview
                 :alt="sourceLabel(activeSource) + (activeSource.figureGroup.image_ids.length > 1 ? ' · 分图 ' + (index + 1) : '')" />
               <p v-else class="muted">暂无可用原图，请按出处查阅原文。</p>
-              <details v-if="figureEvidence.get(id)?.figure_analysis">
-                <summary>插图解释</summary>
-                <p class="figure-description">{{ figureEvidence.get(id).figure_analysis }}</p>
-              </details>
             </figure>
             <p v-for="source in activeSource.descriptions" :key="source.evidence_id" class="figure-description">
               <span class="muted">{{ sourceLabel(source) }}</span>
@@ -350,14 +345,6 @@ const figureRuns = computed(() => activeFigure.value?.results?.map(result => res
 const activeFigureRun = computed(() => figureRuns.value.includes(selectedFigureRun.value)
   ? selectedFigureRun.value : figureRuns.value[0])
 const figureResult = computed(() => activeFigure.value?.results?.find(result => result.run_id === activeFigureRun.value))
-const figureAssignmentLabel = computed(() => {
-  const assignment = activeFigure.value?.assignment
-  if (!assignment || assignment.status === 'unassigned') return '未归属'
-  if (assignment.status === 'assigned' && figureRuns.value.length > 1) return '多项实验共用'
-  const labels = assignment.run_ids.map(id => names.value.get(id) || '待核实验')
-  if (assignment.status === 'non_curve') labels.unshift('非曲线图')
-  return labels.join(' · ')
-})
 const ungroupedCurves = computed(() => {
   const grouped = new Set(figureGroups.value.flatMap(group => group.series_set_ids || []))
   return collectionItems('series_sets').filter(item => !grouped.has(item.series_set_id))
@@ -365,6 +352,35 @@ const ungroupedCurves = computed(() => {
 const visibleCurves = computed(() => {
   if (!activeFigure.value) return ungroupedCurves.value
   return groupCurves.value.filter(item => item.run_id === activeFigureRun.value)
+})
+/** 仅对仍然重名的系列补充区分信息，保留已有的分图名。 */
+const curveLabels = computed(() => {
+  const curves = visibleCurves.value
+  const labels = curves.map(item => recordTitle('series_sets', item))
+  for (const describe of [
+    item => item.series_members.map(member => names.value.get(member.sample_state_id)),
+    item => [item.temperature != null ? experimentValue(item.temperature) : ''],
+    item => item.series_members.map(member => member.conditions && experimentValue(member.conditions)),
+    item => item.series_members.map(member => member.label),
+    item => [item.x.range && '横轴 ' + item.x.range.join('–') + (item.x.unit || '')],
+    item => [item.y.range && '纵轴 ' + item.y.range.join('–') + (item.y.unit || '')]
+  ]) {
+    const groups = new Map()
+    labels.forEach((title, index) => {
+      if (!groups.has(title)) groups.set(title, [])
+      groups.get(title).push(index)
+    })
+    if (groups.size === curves.length) break
+    for (const indices of groups.values()) {
+      if (indices.length < 2) continue
+      const details = indices.map(i => [...new Set(describe(curves[i]).filter(Boolean))].join('、'))
+      if (new Set(details).size === 1) continue
+      indices.forEach((i, j) => {
+        if (details[j]) labels[i] += ' · ' + details[j]
+      })
+    }
+  }
+  return labels
 })
 const navigation = computed(() => groups.map(group => ({
   ...group,
@@ -783,8 +799,7 @@ function openFieldSource(item, row) {
       return { ...source, preview: experimentEvidencePreview(source.quote, record, source.evidence_id, targets) }
     }).filter(source => !row.binding.table_cells?.[source.evidence_id] || source.preview?.matched)
     selection.value = {
-      ...emptySelection(), rowId: row.id, label: row.label, sources, sourceId: sources[0]?.evidence_id || '',
-      note: row.binding.source_type === 'figure_analysis' ? '本项来自这次解析的插图解释。' : ''
+      ...emptySelection(), rowId: row.id, label: row.label, sources, sourceId: sources[0]?.evidence_id || ''
     }
     positionSource(true)
     return

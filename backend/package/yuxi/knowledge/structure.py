@@ -152,6 +152,10 @@ _EXTRACTION_TABLE_RULES = _TABLE_RULES + (
     "横向条件用 value_axes 指明作用列和取值，"
     "首列是横向条件名及结果行指标名时填 metric_column。"
 )
+_FIGURE_SERIES_RULE = (
+    "按是否展示实验数据系列判断，折线、散点、分组或堆叠柱状图等都可有系列，不要求连线或可读取精确坐标。"
+    "无数据系列的照片、装置示意图等不登记系列。"
+)
 _INVENTORY_PROMPT = (
     "从整篇 Markdown 列出本文主实验。按作者的研究问题和实际操作归组，方法节与结果节中的同一实验归为一项。"
     "同一操作的多个指标、样品和时间点通常共用实验。独立操作、模型拟合、对既有数据的计算或推算作为相应主实验的子项。"
@@ -170,7 +174,8 @@ _INVENTORY_PROMPT = (
     "只提交实验目录、设计要素和出处范围，暂不填数值、表格列或图轴。参考文献和引用的他人实验不作为主实验。"
     "仅含背景、重复、他人研究或无关内容的出处可按原因合并到 excluded_sources。兼含本文信息时必须分配。"
     "对 catalog.figure_groups 逐组提交一条 figure_assignments，沿用 anchor，evidence_ids 仅引该组所列原文。"
-    "assigned 列出该图曲线所属的全部实验子项 run_ids。非曲线图用 non_curve，说明用途和原文依据，"
+    + _FIGURE_SERIES_RULE +
+    "有数据系列用 assigned，列出所属的全部实验子项 run_ids。无数据系列用 non_curve，说明用途和原文依据，"
     "可列所属实验。证据不足用 unassigned，run_ids 为空并说明原因。不可改动图组或仅凭图号、分图标记确定归属。"
     "figure_analysis 和 figure_text 是识别线索；无读图结果时可依图注和正文判断，不能猜测图内标注。"
 )
@@ -286,8 +291,10 @@ _RESULT_RULES = (
     "所有轴记录都填写 unit，原图没有报告单位时填 null。倍率保留在原轴表达式，按原图照录。"
     "figure_analysis 为图像识别线索。核对分图、图例、单位和正负号，不能从图注猜单位或把估读点当原值。"
     "正文报告图中端点时，关联确有同一图号出处且条件一致的曲线。"
-    "实验级曲线成员的 sample_state_id 填 null。每组可识别的曲线均登记 series_sets，只有图片时不估读坐标。"
+    + _FIGURE_SERIES_RULE +
+    "实验级曲线成员的 sample_state_id 填 null。每组可识别的数据系列均登记 series_sets，只有图片时不估读坐标。"
     "对 catalog.experiments 每个子实验的 figure_groups 逐组返回一条 figure_results，原样填写 anchor 和 run_id。"
+    "标有 optional 的图组仅在确认无系列时可省略。若有系列，仍须明确提交该组与系列的关联。"
     "series_set_ids 列出本批该实验该图全部曲线，每条曲线 evidence_ids 须直接引用这组图的图片、图注或对应正文，"
     "每项至少填一个 series_members。每条曲线只属于一组图。纯表格曲线不列入 figure_results。"
     "曲线、成员、坐标及 curve_bindings 的原表和关联依据均限本子实验的结果 evidence_ids 及其原文片段。"
@@ -2218,7 +2225,7 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
 
 
 def reconcile_figure_assignments(groups, submitted, plan, sources, source_ids, notices):
-    """逐一对照初始清单，只有明确的曲线归属才扩展实验结果的阅读范围。"""
+    """按已核实的实验归属分发图组，保留结果批确认数据系列的机会。"""
     runs = {run["run_id"]: run for main in plan["experiment_inventory"] for run in main["runs"]}
     anchors = {group["anchor"] for group in groups}
     counts = Counter()
@@ -2259,12 +2266,16 @@ def reconcile_figure_assignments(groups, submitted, plan, sources, source_ids, n
             reason = "图组用途缺少可核实的图注、正文或图内说明。"
         else:
             assignments[anchor] = {key: value for key, value in item.items() if key != "anchor"}
-            if item["status"] == "assigned":
-                for run_id in item["run_ids"]:
-                    run = runs[run_id]
-                    run.setdefault("figure_groups", []).append({"anchor": anchor, "evidence_ids": refs})
-                    scope = run["results"]["evidence_ids"]
-                    scope.extend(ref for ref in refs if ref not in scope)
+            target = {"anchor": anchor, "evidence_ids": refs}
+            if item["status"] == "non_curve":
+                if excluded.intersection(refs):
+                    continue
+                target["optional"] = True
+            for run_id in item["run_ids"]:
+                run = runs[run_id]
+                run.setdefault("figure_groups", []).append(target)
+                scope = run["results"]["evidence_ids"]
+                scope.extend(ref for ref in refs if ref not in scope)
             continue
         assignments[anchor] = {"status": "unassigned", "run_ids": [], "reason": reason, "evidence_ids": [anchor]}
         notices.append(("unassigned_figure", reason, {"record": {"evidence_ids": [anchor]}}))

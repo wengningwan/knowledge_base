@@ -62,6 +62,17 @@ def prepare_figure_results(experiments, submitted, result, sources, notices, *, 
         anchor, run_id = pair
         reasons, candidates = [], []
         row = valid.get(pair)
+        # 只用直接图证检查漏报，不能以相同图号或实验代替明确申报。
+        direct = {ref for ref in group["evidence_ids"] if sources[ref]["origin"] == "figure"}
+        for index, item in enumerate(submitted["series_sets"], 1):
+            if not isinstance(item, dict) or item.get("run_id") != run_id:
+                continue
+            refs = item.get("evidence_ids")
+            if (isinstance(refs, list) and any(isinstance(ref, str) and ref in direct for ref in refs)
+                    and (not row or item.get("series_set_id") not in row["series_set_ids"])):
+                reasons.append(f"本批第 {index} 条曲线引用了这组图，但未列入图组结果。")
+        if group.get("optional") and not reasons and (not replies[pair] or row and not row["series_set_ids"]):
+            continue
         if not replies[pair]:
             reasons.append("结果批未说明这组图的曲线提取情况。")
         elif replies[pair] > 1:
@@ -81,15 +92,6 @@ def prepare_figure_results(experiments, submitted, result, sources, notices, *, 
                 else:
                     candidates.append({"series_set_id": sid, "index": index,
                                        "members": len(original[sid][0]["series_members"])})
-            # 只据直接图证提示漏报，不用图号或同实验其他记录反推关联。
-            direct = {ref for ref in group["evidence_ids"] if sources[ref]["origin"] == "figure"}
-            for index, item in enumerate(submitted["series_sets"], 1):
-                if not isinstance(item, dict) or item.get("run_id") != run_id:
-                    continue
-                refs = item.get("evidence_ids")
-                if (isinstance(refs, list) and any(isinstance(ref, str) and ref in direct for ref in refs)
-                        and item.get("series_set_id") not in row["series_set_ids"]):
-                    reasons.append(f"本批第 {index} 条曲线引用了这组图，但未列入图组结果。")
         for reason in reasons:
             notices.append(("unresolved_figure_result", reason,
                             {"record": {"run_id": run_id, "evidence_ids": [anchor]}}))
@@ -110,11 +112,14 @@ def check_figure_results(groups, results, final, sources, notices):
     for group in groups:
         anchor = group["anchor"]
         group["series_set_ids"], group["results"] = [], []
-        if group["assignment"]["status"] != "assigned":
+        assignment = group["assignment"]
+        if assignment["status"] == "unassigned":
             continue
         refs = _with_segments(figure_group_refs(group), sources)
-        for run_id in group["assignment"]["run_ids"]:
+        for run_id in assignment["run_ids"]:
             row = by_pair.get((anchor, run_id))
+            if row is None and assignment["status"] == "non_curve":
+                continue
             reasons, ids = [], []
             if row is None:
                 reasons.append("没有收到本实验的图组结果。")
@@ -153,6 +158,11 @@ def check_figure_results(groups, results, final, sources, notices):
                 "run_id": run_id, "series_set_ids": ids, "reason": " ".join(reasons),
                 "status": "unresolved" if not ids else "partial" if reasons else "extracted",
             })
+        if assignment["status"] == "non_curve" and group["series_set_ids"]:
+            assignment.update(
+                status="assigned", reason="结果批已按本图直接出处核实数据系列。",
+                run_ids=[row["run_id"] for row in group["results"]],
+            )
 
     for sid, series in curves.items():
         has_figure = bool(figure_refs.intersection(series["evidence_ids"]))
