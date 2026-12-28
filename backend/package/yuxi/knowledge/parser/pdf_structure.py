@@ -622,7 +622,7 @@ def _cross_page_target(source: dict) -> tuple[int, int] | None:
 def _extract_images(block: dict, source: dict, result: ParsedDocument) -> None:
     """解码内嵌图片并保留外部 URL 位置，不获取任何远端资源。"""
     references = []
-    parser = _ImageSources()
+    parser = HtmlImageSources()
     parser.feed(block["content"])
     references.extend(parser.sources)
     references.extend(re.findall(r"!\[[^\]]*\]\(\s*(data:image/[^)]*|https?://[^\s)]+)\s*\)", block["content"], re.I))
@@ -797,7 +797,7 @@ def _reference_boundaries(content: str) -> list[int]:
     return boundaries
 
 
-class _ImageSources(HTMLParser):
+class HtmlImageSources(HTMLParser):
     """只读取 HTML 图片引用，保留原 HTML 的全部结构。"""
 
     def __init__(self):

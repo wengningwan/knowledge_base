@@ -417,12 +417,17 @@ def _review_findings(record, notices, sources, audit_facts, table_gaps, review_c
             facts.setdefault((kind, candidate_id, message), {
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "配方与实验参数的原值"},
             })
+        elif kind == "unresolved_figure_result" and refs:
+            facts.setdefault((kind, run_id, candidate_id, tuple(refs), message), {
+                **finding, "kind": "gap", "field": {"target": "series_sets", "name": "图组与曲线的对应关系"},
+            })
         elif kind == "unresolved_candidate_review" and refs:
             facts.setdefault((kind, run_id, tuple(refs), message), {
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "候选与原文的对应关系"},
             })
         elif kind in {"unassigned_source_positions", "unclassified_source_values", "unassigned_experimental_sources",
-                      "unresolved_experiment_results", "unread_figure_image", "incomplete_local_review"} and refs:
+                      "unresolved_experiment_results", "unread_figure_image", "unassigned_figure",
+                      "incomplete_local_review"} and refs:
             facts.setdefault((kind, run_id, tuple(refs)), {
                 **finding, "kind": "gap", "field": {"target": "evidence", "name": "原文归属与覆盖"},
             })

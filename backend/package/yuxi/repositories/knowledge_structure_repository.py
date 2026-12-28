@@ -216,6 +216,7 @@ class KnowledgeStructureRepository:
             raise StructureConflictError("实验草稿已结束")
         coverage = dict(revision.coverage or {})
         if resume_input is not None:
+            coverage.pop("stage_results", None)
             coverage["resume_input"] = resume_input
         if inventory is not None:
             coverage["experiment_inventory"] = inventory

@@ -65,8 +65,7 @@ export function parameterDraft(value, collection, names, metadata) {
       rows.push({
         key, path: childPath, name, initialName: name, original, parts, unitKey, input,
         unit: unitKey ? original[unitKey] ?? '' : '', initialInput: [...input],
-        reference: isParameterReference(field), selected: original, multiline: Array.isArray(original) || input[0].length > 80,
-        preview: metadata.original_values?.[key] ?? original
+        reference: isParameterReference(field), selected: original, multiline: Array.isArray(original) || input[0].length > 80
       })
     }
     const custom = (metadata.custom || []).flatMap((item, index) => {
@@ -133,7 +132,10 @@ export function parameterChanges(groups) {
 }
 
 /** 编辑过程中使用字段原来的取值和绑定定位原文。 */
-export function parameterSource(value, bindings, path, preview, names, label, id) {
+export function parameterSource(value, bindings, row, metadata, names, id) {
+  const { path, key, name: label } = row
+  const modified = Object.hasOwn(metadata.original_values || {}, key)
+  const preview = modified ? metadata.original_values[key] : row.original
   let object = value
   let localPath = []
   let evidenceIds = object.evidence_ids || []
@@ -147,13 +149,13 @@ export function parameterSource(value, bindings, path, preview, names, label, id
     object = object[part]
   }
   const field = path.at(-1)
-  const binding = bindings?.[parameterPointer(localPath)]
+  const binding = modified ? metadata.original_evidence?.[key] : bindings?.[parameterPointer(localPath)]
   const referenceIds = isParameterReference(field) ? [preview].flat() : []
   return {
     id, field, parentField: path.at(-2), label, metric: field === 'value' ? value.metric_id : field,
     value: referenceIds.length ? referenceIds.map(id => names.get(id)).filter(Boolean) : preview,
     evidenceIds: binding?.evidence_ids || object?.evidence_ids || evidenceIds,
-    referenceIds, binding
+    referenceIds, binding, modified
   }
 }
 

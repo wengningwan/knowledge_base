@@ -29,7 +29,9 @@ from yuxi.knowledge.adsorption_contract import (
 )
 from yuxi.knowledge.adsorption_review import project_experiment_cards
 from yuxi.knowledge.paper_field_evidence import bind_paper_field_evidence
-from yuxi.knowledge.paper_figure_reading import link_figure_panels, read_embedded_figures
+from yuxi.knowledge.paper_figure_reading import read_embedded_figures
+from yuxi.knowledge.paper_figure_results import check_figure_results, prepare_figure_results
+from yuxi.knowledge.paper_figures import build_figure_groups, figure_group_refs
 from yuxi.knowledge.paper_grounding import (
     quoted_position,
     mentions_reported_subject,
@@ -93,7 +95,7 @@ _SHARED_FIELDS = (
 )
 _METHOD_FIELDS = ("experiment_runs", "table_mappings", "evidence_attributions", "reported_conflicts")
 _RESULT_FIELDS = (
-    "run_details", "series_sets", "table_mappings", "observations", "mechanism_claims",
+    "run_details", "series_sets", "figure_results", "table_mappings", "observations", "mechanism_claims",
     "missing_information", "evidence_attributions", "reported_conflicts", "non_result_values",
 )
 _AUDIT_FIELDS = (
@@ -167,6 +169,10 @@ _INVENTORY_PROMPT = (
     "带 sample_axis 的表要区分样品配方、处理状态和测试条件，涉及样品定义时也列入 shared_sources。"
     "只提交实验目录、设计要素和出处范围，暂不填数值、表格列或图轴。参考文献和引用的他人实验不作为主实验。"
     "仅含背景、重复、他人研究或无关内容的出处可按原因合并到 excluded_sources。兼含本文信息时必须分配。"
+    "对 catalog.figure_groups 逐组提交一条 figure_assignments，沿用 anchor，evidence_ids 仅引该组所列原文。"
+    "assigned 列出该图曲线所属的全部实验子项 run_ids。非曲线图用 non_curve，说明用途和原文依据，"
+    "可列所属实验。证据不足用 unassigned，run_ids 为空并说明原因。不可改动图组或仅凭图号、分图标记确定归属。"
+    "figure_analysis 和 figure_text 是识别线索；无读图结果时可依图注和正文判断，不能猜测图内标注。"
 )
 _SCOPE_PROMPT = (
     "审核本批尚未分配的原文，区分共用资料、实验条件和结果。"
@@ -281,6 +287,11 @@ _RESULT_RULES = (
     "figure_analysis 为图像识别线索。核对分图、图例、单位和正负号，不能从图注猜单位或把估读点当原值。"
     "正文报告图中端点时，关联确有同一图号出处且条件一致的曲线。"
     "实验级曲线成员的 sample_state_id 填 null。每组可识别的曲线均登记 series_sets，只有图片时不估读坐标。"
+    "对 catalog.experiments 每个子实验的 figure_groups 逐组返回一条 figure_results，原样填写 anchor 和 run_id。"
+    "series_set_ids 列出本批该实验该图全部曲线，每条曲线 evidence_ids 须直接引用这组图的图片、图注或对应正文，"
+    "每项至少填一个 series_members。其他出处限本实验的结果范围。每条曲线只属于一组图。纯表格曲线不列入 figure_results。"
+    "未提取时返回空数组并在 reason 说明原因。部分提取也要在 reason 说明缺口，完整时省略 reason。"
+    "data_points 只填同一正文语句明确配对的两个原报数值，纯图填 null，原表坐标只用 curve_bindings。"
     "通过 evidence_attributions 按实际原文区分本文研究、引用研究、混合或无法判定的出处。"
     + _GROUNDED_RESULT_RULES + _EXTRACTION_TABLE_RULES
 )
@@ -328,7 +339,7 @@ class InvalidPaperStageAnswer(ValueError):
 
 
 async def extract_paper_record(
-    markdown: str, *, file_id: str, source_hash: str, executor: PdfModelExecutor, parse_assets: dict | None, chunks: list[dict],
+    markdown: str, *, file_id: str, executor: PdfModelExecutor, parse_assets: dict | None, chunks: list[dict],
     reuse_batches: bool, control,
 ) -> dict:
     """建立原文索引和共用目录，按实验读卡，再按差额复核。"""
@@ -339,10 +350,12 @@ async def extract_paper_record(
         read_markdown_paper_sources, markdown, parse_assets, chunks,
     )
     document_id = f"doc:{file_id}"
+    figure_groups = build_figure_groups(markdown, sources)
     primary_refs = primary_source_refs(sources)
     quantities, sample_axes, table_grids, source_check, source_index = await asyncio.to_thread(
         scan_paper_sources, primary_refs, sources,
     )
+    source_check["figure_groups"] = figure_groups
     audit_usage, audit_slots = {}, asyncio.Condition()
     submissions = PaperSubmissions()
 
@@ -395,7 +408,7 @@ async def extract_paper_record(
         try:
             return await _request_stage(
                 executor, control, batch, shape, instruction, payload,
-                sources=sources, source_hash=source_hash, reuse_batches=reuse_batches,
+                sources=sources, reuse_batches=reuse_batches,
                 audit_usage=audit_usage, audit_slots=audit_slots, submissions=submissions,
             )
         except InvalidPaperStageAnswer:
@@ -516,14 +529,35 @@ async def extract_paper_record(
                     control.task_id, phase, len(jobs), monotonic() - started_phase)
         return [results[index] for index in range(len(jobs))]
 
+    await control.set_progress(8, "核对插图中的图例、轴和直接标注")
+    source_check["figure_readings"] = await read_embedded_figures(
+        executor, control, sources, figure_groups, reuse_batches,
+    )
+    # 读图后只保留冻结正文坐标，避免把图片字节或带凭据的地址复制到模型输入、修订及下载。
+    for group in figure_groups:
+        for ref in group["image_ids"]:
+            if _embedded_image(sources[ref]["quote"]):
+                sources[ref]["quote"] = ""
+    figure_catalog = [
+        {"anchor": group["anchor"], "caption_ids": group["caption_ids"], "marker_ids": group["marker_ids"],
+         "evidence_ids": figure_group_refs(group)}
+        for group in figure_groups
+    ]
     await control.set_progress(10, "从 Markdown 识别主实验")
     plan, notices = await request(
-        "识别主实验", "inventory", stage_schema(_INVENTORY_FIELDS), _INVENTORY_PROMPT, primary_refs, {},
+        "识别主实验", "inventory", stage_schema((*_INVENTORY_FIELDS, "figure_assignments")), _INVENTORY_PROMPT,
+        primary_refs, {"figure_groups": figure_catalog},
     )
+    assignments = plan.pop("figure_assignments")
+    for group in figure_groups:
+        group["assignment"] = assignments[group["anchor"]]
     groups = plan["experiment_inventory"]
     shared_sources = plan["shared_sources"]["evidence_ids"]
     link_planned_table_grids(groups, table_grids, sources, shared_sources)
-    gaps = list(unplanned_sources(plan, primary_refs, sources))
+    # 图组缺口逐组保留，不能通过未分配正文的补读阶段重新配图。
+    visual_refs = {ref for group in figure_groups for key in ("image_ids", "caption_ids", "marker_ids")
+                   for ref in group[key]}
+    gaps = [ref for ref in unplanned_sources(plan, primary_refs, sources) if ref not in visual_refs]
     excluded_refs = {ref: item["reason"] for item in plan.pop("excluded_sources") for ref in item["evidence_ids"]}
     directory = [{"name": group["name"], "runs": [
         {"name": run["name"], "run_id": run["run_id"]} for run in group["runs"]
@@ -542,7 +576,6 @@ async def extract_paper_record(
     missing_grids = link_planned_table_grids(groups, table_grids, sources, shared_sources)
     runs = [run for group in groups for run in group["runs"]]
     source_check["runs_without_design"] = [run["run_id"] for run in runs if not run.get("design")]
-    link_figure_panels(runs, sources)
     recovered = evidence_references(plan)
     result_refs = evidence_references([run["results"] for group in groups for run in group["runs"]])
     excluded_refs = {ref: reason for ref, reason in excluded_refs.items() if ref not in recovered}
@@ -576,11 +609,6 @@ async def extract_paper_record(
         for group in groups
     ]
     await control.publish_inventory(inventory_preview)
-    await control.set_progress(20, "核对结果图中的图例、轴和直接标注")
-    figure_readings = await read_embedded_figures(
-        executor, control, sources, result_refs, source_hash, reuse_batches,
-    )
-    source_check["figure_readings"] = figure_readings
     title_sources = {
         ref: item for ref, item in sources.items()
         if item["origin"] == "text" and (item["page"] in (1, 2) or item["start_char"] < 12_000)
@@ -714,7 +742,7 @@ async def extract_paper_record(
             item["provenance_scope"] = "mixed"
         elif values:
             item["provenance_scope"] = next(iter(values))
-    run_details, non_results = [], {}
+    run_details, non_results, figure_results = [], {}, []
     for (kind, _, _, group_index), (answer, _) in zip(jobs, answers, strict=True):
         if kind in {"results", "joint"}:
             series = answer.pop("series_sets")
@@ -722,6 +750,7 @@ async def extract_paper_record(
             series_ids = {item["series_set_id"]: f"series:experiment:{group_index + 1}:{index}"
                           for index, item in enumerate(series, 1)}
             remap_record_ids([series, answer, result_mappings], {"series_set_id": series_ids})
+            figure_results.extend(answer.pop("figure_results"))
             mappings.extend(result_mappings)
             for item in series:
                 item["observation_ids"] = []
@@ -858,29 +887,19 @@ async def extract_paper_record(
             non_results[item["evidence_id"], item["value_span_id"]] = "rejected"
     publish_result_coverage(inventory_preview, groups, comparisons, incomplete_counts)
     await control.publish_inventory(inventory_preview)
+    check_figure_results(figure_groups, figure_results, final, sources, final_notices)
     field_notices = bind_paper_field_evidence(final, sources, measurements)
     final_notices = [
         notice for notice in final_notices
         if len(notice) < 3 or not (path := notice[2].get("baseline_path"))
         or path not in notice[2]["record"].get("field_evidence", {})
     ]
-    unread_figures = defaultdict(list)
-    for ref in result_refs:
-        if (status := figure_readings.get(ref)) and status not in {"read", "cached", "existing"}:
-            unread_figures[status].append(ref)
-    for status, refs in sorted(unread_figures.items()):
-        reason = {
-            "image_input_unavailable": "当前模型未声明支持图片输入",
-            "missing_image": "图注没有可核对的同版插图或识别结果",
-            "ambiguous_or_oversized": "图注归属不明确或图片超过读取上限",
-            "unsupported_image": "内嵌图片格式不支持或内容损坏",
-            "mixed_image_formats": "同组图片格式不一致",
-            "unreadable_labels": "图内标注无法完整辨认",
-        }.get(status, "模型读取图片失败")
-        field_notices.append((
-            "unread_figure_image", f"{reason}，{len(refs)} 处原图标注尚未核实。",
-            {"record": {"evidence_ids": sorted(refs)}},
-        ))
+    for group in figure_groups:
+        reading = group["reading"]
+        if reading["status"] not in {"read", "cached", "existing"}:
+            field_notices.append((
+                "unread_figure_image", reading["reason"], {"record": {"evidence_ids": [group["anchor"]]}},
+            ))
     source_check["value_hints_before_audit"] = sum(map(len, unclassified.values()))
     residual = unchecked_result_values(groups, quantities, comparisons, final, sources, restatements)
     # 原始量值仍保留在位置索引，分类沿用模型针对该位置的最终判断。
@@ -1038,7 +1057,15 @@ async def extract_paper_record(
     source_check["issue_counts"] = dict(Counter(issue["issue_type"] for issue in final["validation_issues"]))
     keep = evidence_references(final)
     keep.update(ref for item in final["validation_issues"] for ref in item["record_ids"] if ref in sources)
+    figure_refs = {ref for group in figure_groups for ref in figure_group_refs(group)}
+    keep.update(figure_refs)
     final["evidence"] = [item for item in final["evidence"] if item["evidence_id"] in keep]
+    if figure_refs - {item["evidence_id"] for item in final["evidence"] if item["document_id"] == document_id}:
+        raise ValueError("图组引用了无法定位的原文证据")
+    for item in final["evidence"]:
+        if item["evidence_id"] in figure_refs and not item["quote_raw"]:
+            source = sources[item["evidence_id"]]
+            item["location"] += f" · Markdown chars {source['start_char']}-{source['end_char']}"
     partial = partial_source or bool(
         incomplete_counts or final["validation_issues"] or correction_tasks or final_notices
         or writer.failures or source_check["confirmed_not_published"]
@@ -1161,6 +1188,8 @@ def experiment_jobs(groups, primary_refs, record, sources):
                     continue
                 targets.append({"run_id": run["run_id"], "name": run["name"], "evidence_ids": refs,
                                 "design": [term for term in run.get("design", ()) if term["evidence_ids"][0] in refs]})
+                if kind == "results":
+                    targets[-1]["figure_groups"] = run.get("figure_groups", [])
                 wanted.update(refs)
             if targets:
                 fragments = {key for ref in wanted for key in sources[ref].get("attribution_refs", [])}
@@ -1220,11 +1249,11 @@ def source_input(ref, source, *, rows, include_spans, focus_rows=()):
         "location": source["location"], "origin": source["origin"],
     }
     quote = source["quote"]
-    if not _embedded_image(quote):
+    if quote and not _embedded_image(quote):
         result["text"] = quote
     if "figure_text" in source:
         result["figure_text"] = source["figure_text"]
-    if rows and "figure_analysis" in source:
+    if "figure_analysis" in source:
         result["figure_analysis"] = source["figure_analysis"][:4_500]
     if "chunk_index" in source:
         result["chunk_index"] = source["chunk_index"]
@@ -1267,8 +1296,6 @@ def primary_source_refs(sources):
     ordered = sorted(sources, key=lambda ref: (sources[ref]["start_char"], -sources[ref]["end_char"]))
     for ref in ordered:
         source = sources[ref]
-        if _embedded_image(source["quote"]) and not (source.get("figure_text") or source.get("figure_analysis")):
-            continue
         origin = source["origin"]
         if source["end_char"] <= ends.get(origin, -1):
             continue
@@ -1915,7 +1942,7 @@ def deferred_audit(catalog, reason):
 
 
 async def _request_stage(
-    executor, control, stage, schema, instruction, payload, *, sources, source_hash, reuse_batches,
+    executor, control, stage, schema, instruction, payload, *, sources, reuse_batches,
     audit_usage, audit_slots, submissions,
 ):
     """在模型边界检查格式和允许引用的原文。"""
@@ -1935,14 +1962,6 @@ async def _request_stage(
     cache_key = content_digest([control.input_digest, stage, system, payload])
     await control.check_cancelled()
     saved = control.saved_batch(cache_key, stage) if reuse_batches else None
-    if reuse_batches and not saved and control.has_legacy_batches:
-        legacy_key = executor.cache_key(
-            {"kb_id": control.kb_id, "file_id": control.file_id, "source_hash": source_hash,
-             "prompt_version": STRUCTURE_PROMPT_VERSION, "stage": stage},
-            {"system": system, "request": payload},
-        )
-        if legacy_key in control.stage_results:
-            saved = f"{stage}:cache", control.stage_results[legacy_key]
     if saved is not None:
         batch, cached = saved
         try:
@@ -2072,7 +2091,9 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
     if stage == "inventory" or stage.startswith("scope-"):
         run_ids = [run["run_id"] for group in result["experiment_inventory"] for run in group["runs"]]
         reserved = source_ids | {payload["record_id"], payload["document_id"]}
-        if (notices or len(set(run_ids)) != len(run_ids) or reserved.intersection(run_ids)
+        # 单组归属不合格时隔离该组，实验清单自身的错误仍由原有阶段重试。
+        if (any(len(item) < 3 or item[2].get("collection") != "figure_assignments" for item in notices)
+                or len(set(run_ids)) != len(run_ids) or reserved.intersection(run_ids)
                 or evidence_references(result) - source_ids):
             raise ValueError("实验清单出现重复编号或无效出处")
         assigned = evidence_references([result["experiment_inventory"], result["shared_sources"]])
@@ -2082,6 +2103,11 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
             known = {run["run_id"] for group in catalog["groups"] for run in group["runs"]}
             if any(key not in known and not key.startswith(catalog["prefix"]) for key in run_ids):
                 raise ValueError("补读只能沿用已有实验编号或使用本组前缀")
+        else:
+            notices.clear()
+            result["figure_assignments"] = reconcile_figure_assignments(
+                catalog["figure_groups"], value.get("figure_assignments", []), result, sources, source_ids, notices,
+            )
     elif stage == "shared":
         paper = result["document"]
         title_refs = set(catalog["title_evidence_ids"])
@@ -2178,12 +2204,67 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
                 else:
                     kept.append(item)
             result[collection] = kept
-        if (joint or stage.startswith("results-")) and not any(
-            rows for field, rows in result.items() if field not in {"experiment_runs", "evidence_attributions"}
-        ):
-            notices.append(("empty_experiment_results", f"{catalog['main_experiment']} 尚未提取到结果。",
-                            {"evidence_id": payload["sources"][0]["evidence_id"]}))
+        if joint or stage.startswith("results-"):
+            prepare_figure_results(catalog["experiments"], value, result, sources, notices)
+            if not any(rows for field, rows in result.items()
+                       if field not in {"experiment_runs", "evidence_attributions", "figure_results"}):
+                notices.append(("empty_experiment_results", f"{catalog['main_experiment']} 尚未提取到结果。",
+                                {"evidence_id": payload["sources"][0]["evidence_id"]}))
     return result, notices
+
+
+def reconcile_figure_assignments(groups, submitted, plan, sources, source_ids, notices):
+    """逐一对照初始清单，只有明确的曲线归属才扩展实验结果的阅读范围。"""
+    runs = {run["run_id"]: run for main in plan["experiment_inventory"] for run in main["runs"]}
+    anchors = {group["anchor"] for group in groups}
+    counts = Counter()
+    for item in submitted:
+        anchor = item.get("anchor") if isinstance(item, dict) else None
+        if isinstance(anchor, str) and anchor in anchors:
+            counts[anchor] += 1
+        else:
+            refs = item.get("evidence_ids") if isinstance(item, dict) else None
+            valid = [ref for ref in refs if isinstance(ref, str) and ref in source_ids] if isinstance(refs, list) else []
+            notices.append(("invalid_figure_assignment", "实验计划引用了清单以外的图组。",
+                            {"record": {"evidence_ids": valid}}))
+
+    accepted = {item["anchor"]: item for item in plan["figure_assignments"]}
+    excluded = evidence_references(plan["excluded_sources"])
+    assignments = {}
+    for group in groups:
+        anchor, refs = group["anchor"], group["evidence_ids"]
+        item = accepted.get(anchor)
+        if not counts[anchor]:
+            reason = "实验计划未说明这组图的归属。"
+        elif counts[anchor] > 1:
+            reason = "实验计划重复提交了这组图的归属，无法确认唯一结论。"
+        elif (not item or set(item["run_ids"]) - runs.keys() or set(item["evidence_ids"]) - set(refs)
+              or set(refs) - source_ids):
+            reason = "图组归属格式有误，或引用了范围外的实验和原文。"
+        elif item["status"] == "unassigned":
+            reason = "未归属的图组同时指定了实验。" if item["run_ids"] else item["reason"]
+        elif item["status"] == "assigned" and not item["run_ids"]:
+            reason = "图组未指明所属实验。"
+        elif item["status"] == "assigned" and excluded.intersection([anchor, *item["evidence_ids"]]):
+            reason = "图组已分配给实验，但计划又排除了对应出处。"
+        elif not any(
+            sources[ref].get("figure_text") or sources[ref].get("figure_analysis")
+            or ref in group["caption_ids"] or sources[ref]["origin"] == "text"
+            for ref in item["evidence_ids"] if ref not in group["marker_ids"]
+        ):
+            reason = "图组用途缺少可核实的图注、正文或图内说明。"
+        else:
+            assignments[anchor] = {key: value for key, value in item.items() if key != "anchor"}
+            if item["status"] == "assigned":
+                for run_id in item["run_ids"]:
+                    run = runs[run_id]
+                    run.setdefault("figure_groups", []).append({"anchor": anchor, "evidence_ids": refs})
+                    scope = run["results"]["evidence_ids"]
+                    scope.extend(ref for ref in refs if ref not in scope)
+            continue
+        assignments[anchor] = {"status": "unassigned", "run_ids": [], "reason": reason, "evidence_ids": [anchor]}
+        notices.append(("unassigned_figure", reason, {"record": {"evidence_ids": [anchor]}}))
+    return assignments
 
 
 def isolate_reagent_references(shared, notices):

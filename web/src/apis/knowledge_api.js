@@ -117,8 +117,8 @@ export const databaseApi = {
 // =============================================================================
 
 export const documentApi = {
-  /** 只通过知识库同源鉴权代理读取导出图片。 */
-  getImageBlob: async (source) => {
+  /** 只通过知识库同源鉴权代理读取图片。 */
+  getImageBlob: async (source, signal) => {
     const url = new URL(source, 'https://yuxi.invalid')
     if (
       !/^\/api\/knowledge\/databases\/[^/?#]+\/images\/[^?#]+$/.test(source) ||
@@ -127,7 +127,7 @@ export const documentApi = {
     ) {
       throw new Error('不支持的知识库图片地址')
     }
-    const response = await apiRequest(source, { method: 'GET' }, true, 'blob')
+    const response = await apiRequest(source, { method: 'GET', redirect: 'error', cache: 'no-store', signal }, true, 'blob')
     return response.blob()
   },
 

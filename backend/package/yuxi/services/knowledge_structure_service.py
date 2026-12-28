@@ -7,6 +7,7 @@ import hashlib
 import json
 import time
 import uuid
+from collections import Counter
 
 from yuxi.knowledge.adsorption_contract import (
     READABLE_STRUCTURE_VERSIONS,
@@ -14,6 +15,7 @@ from yuxi.knowledge.adsorption_contract import (
     STRUCTURE_VERSION,
     REGISTRIES,
     UNRESOLVED_TABLE_METRIC,
+    evidence_references,
     output_schema,
     validate_references,
     validate_shape,
@@ -125,7 +127,10 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                 "task_id": revision.task_id, "source_sha256": revision.source_sha256,
                 "model_spec": (coverage.get("resume_input") or {}).get("model") or revision.model_spec,
                 "saved_batches": len(coverage.get("stage_results") or {}),
-                "resume_ready": bool(coverage.get("resume_input") and coverage.get("stage_results")),
+                "resume_ready": bool(
+                    coverage.get("resume_input") and coverage.get("stage_results")
+                    and revision.prompt_version == STRUCTURE_PROMPT_VERSION and revision.schema_version == STRUCTURE_VERSION
+                ),
                 "coverage": {
                     key: value for key, value in coverage.items()
                     if key not in {
@@ -140,6 +145,10 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                     file.status == "error_indexing" and is_structure_failure_message(file.error_message)
                 ),
             }
+            source_check = dict(coverage.get("source_check") or {})
+            if "figure_groups" in source_check:
+                source_check.pop("figure_groups")
+                result["coverage"]["source_check"] = source_check
             if file.markdown_file != revision.markdown_file:
                 result.update(status="stale", structure_only_resume=False, message="正文已变化，请重新入库生成当前版本实验草稿。")
                 return result
@@ -152,8 +161,12 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
             if revision.status == "draft":
                 result["cards"], result["evidence"] = await repo.read_result(session, revision)
                 result["canonical_available"] = (
-                    revision.schema_version in READABLE_STRUCTURE_VERSIONS and "canonical" in coverage
+                    revision.schema_version in READABLE_STRUCTURE_VERSIONS and isinstance(coverage.get("canonical"), dict)
                 )
+                if result["canonical_available"]:
+                    groups, sources = await _revision_figure_groups(revision, markdown, result["evidence"])
+                    source_check["figure_groups"] = _workspace_figure_groups(groups, sources, markdown, revision)
+                    result["coverage"]["source_check"] = source_check
                 result["review"] = {
                     "version": coverage.get("manual_review", {}).get("version", 0),
                     "records": list(experiment_review_records(result["cards"], coverage).values()),
@@ -161,6 +174,8 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
                 result["review"]["tasks"] = experiment_correction_tasks(
                     coverage, result["evidence"], {item["record_id"]: item for item in result["review"]["records"]},
                 )
+                if result["canonical_available"]:
+                    result["evidence"] = _workspace_evidence(result["evidence"], "quote")
                 if coverage.get("review_source") == "canonical":
                     result["review"]["table_observations"] = reviewed_table_observations(coverage)
                 if coverage.get("partial_result"):
@@ -189,42 +204,210 @@ async def read_experiment_cards(kb_id, file_id, *, uid):
             return result
 
 
+async def read_inline_figure(kb_id, file_id, *, uid, revision_id, start):
+    """只返回当前可读修订中、确属图组成员的内嵌原图。"""
+    from yuxi.knowledge.paper_figure_reading import inline_figure_image
+    from yuxi.knowledge.paper_sources import figure_image_source
+
+    repo = KnowledgeStructureRepository()
+    async with KnowledgeFileRepository().lock_file_operation(kb_id, file_id):
+        async with pg_manager.get_async_session_context() as session:
+            revision, markdown = await _current_paper(repo, session, kb_id, file_id, uid, revision_id)
+            _, evidence = await repo.read_result(session, revision)
+            groups, sources = await _revision_figure_groups(revision, markdown, evidence)
+            for group in groups:
+                for ref in group["image_ids"]:
+                    source = sources.get(ref, {})
+                    if source.get("start_char") != start:
+                        continue
+                    quote = _figure_quote(markdown, source)
+                    url = figure_image_source(quote) if quote else None
+                    if url and (image := await asyncio.to_thread(inline_figure_image, url)):
+                        return image
+    raise StructureNotFoundError("未找到可核对的同版内嵌插图")
+
+
+async def _revision_figure_groups(revision, markdown, evidence):
+    """仅在冻结正文和本版审核范围一致时，恢复图位与旧曲线的明确引用。"""
+    from yuxi.knowledge.paper_figures import build_figure_groups
+    from yuxi.knowledge.paper_sources import figure_label_matches, read_markdown_paper_sources
+    from yuxi.storage.minio import StorageError
+
+    check = revision.coverage.get("source_check") or {}
+    if "figure_groups" in check:
+        return check["figure_groups"], {
+            item["canonical_evidence_id"]: item for item in evidence if item.get("canonical_evidence_id")
+        }
+    if not evidence:
+        return [], {}
+    canonical = revision.coverage["canonical"]
+    try:
+        assets = await _read_structure_assets(revision, None)
+    except (StorageError, OSError, ValueError) as exc:
+        # 历史附属对象可能已经清理，不能用当前解析版本补图。
+        logger.warning("历史图组解析关系不可用 revision_id=%s error=%s", revision.revision_id, type(exc).__name__)
+        assets = None
+    try:
+        indexed, *_ = await asyncio.to_thread(read_markdown_paper_sources, markdown, assets, [])
+    except ValueError as exc:
+        logger.warning("历史图组原文无法定位 revision_id=%s error=%s", revision.revision_id, type(exc).__name__)
+        return [], {}
+
+    # 新旧索引分段可能不同，不能沿用重新编号的 ev:source-N。
+    fragments = {ref for source in indexed.values() for ref in source.get("attribution_refs", [])}
+    spans = {(item["start_char"], item["end_char"]): item for ref, item in indexed.items() if ref not in fragments}
+    counts = Counter(item.get("canonical_evidence_id") for item in evidence)
+    originals = {item["evidence_id"]: item for item in canonical.get("evidence", [])}
+    sources = {}
+    by_span = {}
+    aliases = {}
+    for item in sorted(evidence, key=lambda row: (not row.get("canonical_evidence_id"), row["evidence_id"])):
+        ref = item.get("canonical_evidence_id")
+        if ref and counts[ref] != 1:
+            continue
+        span = item.get("start_char"), item.get("end_char")
+        if not all(type(offset) is int for offset in span):
+            continue
+        source = spans.get(span)
+        if not source or source["quote"] != item.get("quote"):
+            continue
+        page = item.get("page")
+        if page and source["page"] and page != source["page"]:
+            continue
+        if ref in originals and originals[ref].get("quote_raw") != source["quote"]:
+            continue
+        primary = by_span.setdefault(span, ref or item["evidence_id"])
+        if ref:
+            aliases[ref] = primary
+        if primary in sources:
+            continue
+        source.pop("attribution_refs", None)
+        source["page"] = source["page"] or page
+        if item.get("bbox") and not source.get("bbox"):
+            source["bbox"] = item["bbox"]
+        sources[primary] = source
+
+    groups = build_figure_groups(markdown, sources)
+    owners = {}
+    for index, group in enumerate(groups):
+        group["series_set_ids"] = []
+        for ref in (*group["image_ids"], *group["caption_ids"], *group["marker_ids"]):
+            owners[ref] = index
+
+    # 旧版审核编号只用于展示。曲线必须显式引用同一组的规范图证，正文提及不参与匹配。
+    figures = {ref for ref, item in originals.items() if item.get("extraction_origin") == "figure"}
+    for series in canonical.get("series_sets", []):
+        refs = evidence_references(series)
+        matches = {owners[aliases[ref]] for ref in refs if aliases.get(ref) in owners}
+        if len(matches) == 1 and all(aliases.get(ref) in owners for ref in refs & figures):
+            group = groups[matches.pop()]
+            if figure_label_matches(series.get("source", {}).get("figure"), group["location"]):
+                group["series_set_ids"].append(series["series_set_id"])
+    return groups, sources
+
+
+def _workspace_figure_groups(groups, sources, markdown, revision):
+    """从已核验的同版原文范围投影图片代理地址，不改写修订或导出。"""
+    from yuxi.knowledge.paper_sources import PDF_FIGURE_PLACEHOLDER, figure_image_source
+    from yuxi.knowledge.utils.kb_utils import build_kb_image_proxy_url
+    from yuxi.services.knowledge_figure_analysis_service import figure_image_object
+
+    _, _, attempt_id = _markdown_object(revision.markdown_file, revision.kb_id, revision.file_id)
+    projected = []
+    for group in groups:
+        # 失效图位也保留空槽，后续分图仍按 image_ids 对齐字段出处。
+        images = [None] * len(group["image_ids"])
+        warnings = [group["warning"]] if group.get("warning") else []
+        for index, ref in enumerate(group["image_ids"]):
+            source = sources.get(ref, {})
+            quote = _figure_quote(markdown, source)
+            if not quote:
+                warnings.append("缺少可核对的同版原图出处。")
+                continue
+            if PDF_FIGURE_PLACEHOLDER.fullmatch(quote):
+                warnings.append("此处仅保留了原 PDF 的插图位置。")
+                continue
+            url = figure_image_source(quote)
+            if not url:
+                warnings.append("无法确定唯一的原图地址。")
+                continue
+            if url.startswith("data:image/"):
+                images[index] = (
+                    f"/api/knowledge/databases/{revision.kb_id}/images/paper/"
+                    f"{revision.file_id}/{revision.revision_id}/{source['start_char']}"
+                )
+                continue
+            try:
+                image = figure_image_object(
+                    url, kb_id=revision.kb_id, file_id=revision.file_id, attempt_id=attempt_id,
+                )
+            except ValueError:
+                warnings.append("无法核实原图属于本次解析，已停止加载。")
+                continue
+            images[index] = build_kb_image_proxy_url(image)
+        item = {**group, "images": images}
+        if warnings:
+            item["warning"] = " ".join(dict.fromkeys(warnings))
+        projected.append(item)
+    return projected
+
+
+def _figure_quote(markdown, source):
+    """按同版审核证据的半开区间读取单张原图标记。"""
+    start, end = source.get("start_char"), source.get("end_char")
+    if (source.get("origin") == "figure" and type(start) is int and type(end) is int
+            and 0 <= start < end <= len(markdown)):
+        return markdown[start:end]
+    return None
+
+
 async def read_experiment_json(kb_id, file_id, *, uid, revision_id, reviewed=True, workspace=False):
     """在当前正文版本内读取机器底稿或带审核回执的正式导出。"""
     repo = KnowledgeStructureRepository()
     async with KnowledgeFileRepository().lock_file_operation(kb_id, file_id):
         async with pg_manager.get_async_session_context() as session:
-            file, _kb = await repo.require_file(
-                session, kb_id=kb_id, file_id=file_id, uid=uid, permission=ResourcePermission.READ,
-            )
-            revision = await repo.latest(session, kb_id=kb_id, file_id=file_id)
-            if (
-                revision is None or revision.status != "draft"
-                or revision.schema_version not in READABLE_STRUCTURE_VERSIONS
-            ):
-                raise StructureNotFoundError("当前文档还没有可下载的规范 JSON")
-            if revision.revision_id != revision_id or file.markdown_file != revision.markdown_file:
-                raise StructureConflictError("实验草稿或正文已更新，请刷新后下载")
-            markdown = await _read_structure_markdown(revision.markdown_file, kb_id=kb_id, file_id=file_id)
-            if source_sha256(markdown) != revision.source_sha256:
-                raise StructureConflictError("正文内容已变化，请重新入库")
-            coverage = revision.coverage or {}
-            canonical = coverage.get("canonical")
-            if not isinstance(canonical, dict):
-                raise StructureNotFoundError("当前文档还没有可下载的规范 JSON")
-            if workspace and coverage.get("review_source") != "canonical":
-                return {"paper": canonical, "records": {}, "version": 0, "editable": False}
+            revision, _ = await _current_paper(repo, session, kb_id, file_id, uid, revision_id)
+            coverage = revision.coverage
+            canonical = coverage["canonical"]
             if not reviewed and not workspace:
                 return canonical
-            if coverage.get("manual_review"):
+            editable = coverage.get("review_source") == "canonical"
+            if coverage.get("manual_review") and (not workspace or editable):
                 cards, evidence = await repo.read_result(session, revision)
                 canonical = reviewed_paper(coverage, cards, evidence)
-            if coverage.get("review_source") == "canonical":
-                edits = coverage.get("parameter_edits", {})
-                if workspace:
-                    return {**project_parameters(canonical, edits), "editable": True}
-                canonical = _parameter_export(canonical, edits)
-            return canonical
+            edits = coverage.get("parameter_edits", {})
+            if workspace:
+                canonical = {**canonical, "evidence": _workspace_evidence(canonical["evidence"], "quote_raw")}
+                if not editable:
+                    return {"paper": canonical, "records": {}, "version": 0, "editable": False}
+                return {**project_parameters(canonical, edits), "editable": True}
+            return _parameter_export(canonical, edits) if editable else canonical
+
+
+def _workspace_evidence(evidence, field):
+    """旧修订的图片标记只供服务端定位，工作台与校对界面均使用鉴权代理。"""
+    return [
+        {**item, field: ""} if item.get("origin", item.get("extraction_origin")) == "figure"
+        and item[field].lstrip()[:4].lower().startswith(("![", "<img")) else item
+        for item in evidence
+    ]
+
+
+async def _current_paper(repo, session, kb_id, file_id, uid, revision_id):
+    """按文件权限、修订和冻结正文指纹核对规范记录及原图的读取边界。"""
+    file, _ = await repo.require_file(
+        session, kb_id=kb_id, file_id=file_id, uid=uid, permission=ResourcePermission.READ,
+    )
+    revision = await repo.latest(session, kb_id=kb_id, file_id=file_id)
+    if (revision is None or revision.status != "draft" or revision.schema_version not in READABLE_STRUCTURE_VERSIONS
+            or not isinstance((revision.coverage or {}).get("canonical"), dict)):
+        raise StructureNotFoundError("当前文档还没有可下载的规范 JSON")
+    if revision.revision_id != revision_id or file.markdown_file != revision.markdown_file:
+        raise StructureConflictError("实验草稿或正文已更新，请刷新后下载")
+    markdown = await _read_structure_markdown(revision.markdown_file, kb_id=kb_id, file_id=file_id)
+    if source_sha256(markdown) != revision.source_sha256:
+        raise StructureConflictError("正文内容已变化，请重新入库")
+    return revision, markdown
 
 
 async def save_paper_parameters(kb_id, file_id, *, uid, change: PaperParameterRequest):
@@ -640,6 +823,7 @@ async def run_knowledge_structure(context):
             )
             if source_sha256(markdown) != revision.source_sha256:
                 raise ValueError("冻结正文指纹不匹配，停止实验抽取")
+            _, _, control.parse_attempt_id = _markdown_object(revision.markdown_file, revision.kb_id, revision.file_id)
             saved = revision.coverage or {}
             previous_input = saved.get("resume_input")
             figure_pointer = previous_input["figure_pointer"] if previous_input else file.parse_assets_file
@@ -656,7 +840,7 @@ async def run_knowledge_structure(context):
         executor = await PdfModelExecutor(model_spec, control=control, stage="paper_structure").initialize(max_tokens=12000)
         snapshot = {
             "contract": 1, "model": model_spec, "model_digest": executor.resume_digest,
-            "source": revision.source_sha256, "chunks": content_digest(chunks),
+            "source": revision.source_sha256, "parse_attempt": control.parse_attempt_id, "chunks": content_digest(chunks),
             "assets": content_digest(parse_assets), "figure_pointer": figure_pointer,
             "schema": STRUCTURE_VERSION, "prompt": STRUCTURE_PROMPT_VERSION,
         }
@@ -665,18 +849,15 @@ async def run_knowledge_structure(context):
                 raise StructureConflictError("模型、正文证据或抽取规则已变化，请重新结构化")
             # 继承路径的批次无法复用（分块配置或附属数据漂移）：清空转全新重跑，不再把重试入库打回失败。
             logger.warning(f"[knowledge_structure] task_id={context.task_id} resume_input_mismatch fresh_restart")
-            previous_input, saved = None, {}
-            control.stage_results = {}
+            previous_input = None
         if not previous_input:
             await control.publish_inventory(resume_input=snapshot)
         control.input_digest = content_digest([revision.kb_id, revision.file_id, snapshot])
-        if context.payload.get("reuse_batches"):
+        if previous_input and context.payload.get("reuse_batches"):
             control.stage_results = saved.get("stage_results", {})
-            control.has_legacy_batches = any(key.startswith("pdf:validated:") for key in control.stage_results)
         result = await extract_paper_record(
-            markdown, file_id=revision.file_id, source_hash=revision.source_sha256, executor=executor,
-            parse_assets=parse_assets, chunks=chunks, reuse_batches=context.payload.get("reuse_batches", False),
-            control=control,
+            markdown, file_id=revision.file_id, executor=executor, parse_assets=parse_assets, chunks=chunks,
+            reuse_batches=bool(control.stage_results), control=control,
         )
         result["coverage"]["source_check"]["initial_export"] = await asyncio.to_thread(
             _check_initial_export, result["canonical"],
@@ -762,12 +943,12 @@ class StructureTaskControl:
         self.context = context
         self.task_id = context.task_id
         self.attempt_id = context.task_id
+        self.parse_attempt_id: str | None = None
         self.kb_id = context.payload["kb_id"]
         self.file_id = context.payload["file_id"]
         self.executors: list = []
         self.stage_results: dict = {}
         self.input_digest = ""
-        self.has_legacy_batches = False
 
     def register_executor(self, executor) -> None:
         """由模型执行器在创建时调用，成功、失败与取消路径都据此取得用量快照。"""
@@ -776,6 +957,28 @@ class StructureTaskControl:
     def usage_stats(self) -> dict:
         """返回第一个已登记执行器的统计；模型尚未创建时返回空字典。"""
         return self.executors[0].stats() if self.executors else {}
+
+    async def read_figure_image(self, url: str) -> bytes | None:
+        """只读取冻结正文指向的同次解析图片，撤权或取消时停止。"""
+        from yuxi.services.knowledge_figure_analysis_service import figure_image_object
+        from yuxi.storage.minio import get_minio_client
+
+        if not self.parse_attempt_id:
+            raise ValueError("尚未确认本次论文解析版本")
+        try:
+            name = figure_image_object(
+                url, kb_id=self.kb_id, file_id=self.file_id, attempt_id=self.parse_attempt_id,
+            )
+        except ValueError:
+            return None
+        await self.check_cancelled()
+        client = get_minio_client()
+        try:
+            return await client.adownload_file(client.KB_BUCKETS["images"], name)
+        except Exception as error:
+            logger.warning("[knowledge_structure] task_id={} figure_download_failed error={}",
+                           self.task_id, type(error).__name__)
+            return None
 
     async def check_cancelled(self):
         """撤权、正文变化或 Task 失权后停止抽取。"""
@@ -799,7 +1002,7 @@ class StructureTaskControl:
         if not isinstance(entry, dict):
             return None
         batch, answer = entry.get("batch"), entry.get("answer")
-        if batch not in (f"{stage}:1", f"{stage}:2", f"{stage}:cache"):
+        if batch not in (f"{stage}:1", f"{stage}:2"):
             return None
         if entry.get("digest") != content_digest([key, batch, answer]):
             return None
@@ -842,28 +1045,18 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
         and previous.source_sha256 == source_hash and previous.model_spec == model_spec
     ):
         return None
-    # 先判定继承资格再写 payload：仅兼容的失败版本可复用批次；首次入库或规则版本变化时全新抽取。
-    # 模型兼容语义：库未配入库模型时沿用 resume_input 固定的实际模型续跑（revision.model_spec 为空、
-    # worker 回落系统默认，与传入值比较会恒不等）；库显式配置了不同的模型则视为换模型，放弃批次、
-    # 按库模型全新抽取。legacy 版本（无固定模型）仍要求 model_spec 与 parse_assets_file 一致。
+    # 未固定完整输入的旧批次无法核对解析版本。库未指定模型时沿用上次实际执行的模型。
     saved = (previous.coverage or {}) if previous is not None else {}
     pinned = (saved.get("resume_input") or {}).get("model")
-    model_compatible = pinned is None or not model_spec or pinned == model_spec
     inherit = bool(
         reuse_batches and previous is not None and previous.status in {"failed", "cancelled"}
         and previous.source_sha256 == source_hash and previous.markdown_file == file.markdown_file
         and previous.prompt_version == STRUCTURE_PROMPT_VERSION and previous.schema_version == STRUCTURE_VERSION
-        and model_compatible and (
-            pinned is not None or (
-                previous.model_spec == model_spec and previous.parse_assets_file == file.parse_assets_file
-            )
-        )
+        and pinned and (not model_spec or pinned == model_spec)
     )
-    if inherit and pinned:
-        # 续跑沿用已固定的实际模型；仅当库显式配置了不同模型时才不会走到这里。
-        model_spec = pinned
     payload = {"kb_id": file.kb_id, "file_id": file.file_id, "operator_id": operator_id, "reuse_batches": inherit}
     if inherit:
+        model_spec = pinned
         payload["resume_from_revision_id"] = previous.revision_id
     task = await tasker.create_in_session(
         session, name=f"实验卡片：{file.filename}", task_type=TASK_TYPE, payload=payload,
@@ -873,12 +1066,9 @@ async def _create_structure_intent(session, *, file, model_spec, source_hash, op
         source_sha256=source_hash, operator_id=operator_id,
     )
     if inherit:
-        if pinned:
-            # 新修订必须在投递前已拥有全部恢复输入，即使刚排队就被取消也能继续。
-            revision.parse_assets_file = previous.parse_assets_file
-            revision.coverage = {k: v for k, v in saved.items() if k in {"resume_input", "stage_results"}}
-        else:
-            revision.coverage = {"stage_results": saved.get("stage_results", {})}
+        # 新修订必须在投递前已拥有全部恢复输入，即使刚排队就被取消也能继续。
+        revision.parse_assets_file = previous.parse_assets_file
+        revision.coverage = {k: v for k, v in saved.items() if k in {"resume_input", "stage_results"}}
         await repo.flush_extraction(session)
     return task
 
@@ -910,20 +1100,28 @@ async def _publish_structure_task(task):
 
 async def _read_structure_markdown(pointer, *, kb_id, file_id):
     """仅读取当前文档解析目录的 MinIO 正文，不访问任意外部 URL。"""
+    from yuxi.storage.minio import get_minio_client
+
+    bucket, name, _ = _markdown_object(pointer, kb_id, file_id)
+    return (await get_minio_client().adownload_file(bucket, name)).decode("utf-8")
+
+
+def _markdown_object(pointer, kb_id, file_id):
+    """校验冻结正文对象并取得唯一的解析批次。"""
     from yuxi.knowledge.utils.kb_utils import parse_minio_url
     from yuxi.storage.minio import get_minio_client
 
     client = get_minio_client()
     bucket, name = parse_minio_url(pointer)
     prefix = f"{kb_id}/parsed/{file_id}/"
-    suffix = name.removeprefix(prefix)
+    parts = name.removeprefix(prefix).split("/")
     if (
         bucket != client.KB_BUCKETS["parsed"] or not name.startswith(prefix)
-        or len(suffix.split("/")) != 2 or any(part in {"", ".", ".."} for part in suffix.split("/"))
+        or len(parts) != 2 or any(part in {"", ".", ".."} for part in parts)
         or "\\" in name or not name.endswith(".md")
     ):
         raise ValueError("正文对象不属于当前文档解析目录，请重新解析")
-    return (await client.adownload_file(bucket, name)).decode("utf-8")
+    return bucket, name, parts[0]
 
 
 async def _read_structure_assets(revision, current_assets_file):
@@ -936,8 +1134,9 @@ async def _read_structure_assets(revision, current_assets_file):
     if not revision.parse_assets_file:
         return None
     client = get_minio_client()
-    markdown_bucket, markdown_name = parse_minio_url(revision.markdown_file)
-    attempt_id = markdown_name.rsplit("/", 2)[-2]
+    markdown_bucket, markdown_name, attempt_id = _markdown_object(
+        revision.markdown_file, revision.kb_id, revision.file_id,
+    )
 
     async def read(pointer):
         """只读取当前解析版本目录中的附属对象。"""

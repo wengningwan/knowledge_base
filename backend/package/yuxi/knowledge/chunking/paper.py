@@ -14,6 +14,7 @@ CAPTION = re.compile(
     r"^(?:#{1,6}\s+)?(?:\*\*)?(table|figure|fig[.．]?|scheme|表|图)\s*(S?\d+(?:[.-]\d+)*)[.:：、．]?\s*",
     re.I,
 )
+PANEL_LABEL = re.compile(r"[（(]([a-z])[)）][^\n]*")
 DEFINITION = re.compile(
     r"^(?:式中|其中|这里|where\b|in which\b|here[,\s]|in\s+(?:eq\.?|equation)\s*\(?\d+\)?\s*[,，:：])",
     re.I,
@@ -311,10 +312,14 @@ def _heading(line: str) -> tuple[int, str, int] | None:
     return None
 
 
+def prepare_visual_units(text: str, units: list[Evidence]) -> list[Evidence]:
+    """在图注配对前按原文范围组织连续分图和双语说明。"""
+    return _merge_bilingual_captions(text, _group_subfigures(text, units))
+
+
 def _group_evidence(text: str, units: list[Evidence]) -> list[Evidence]:
     """先组织图表及表注，再续接正文和绑定公式定义。"""
-    units = _group_subfigures(text, units)
-    units = _bind_captions(text, units)
+    units = bind_captions(text, prepare_visual_units(text, units))
     flow: list[Evidence] = []
     for unit in units:
         previous = flow[-1] if flow else None
@@ -407,7 +412,7 @@ def _group_subfigures(text: str, units: list[Evidence]) -> list[Evidence]:
                 or picture.headings != first.headings or label.headings != first.headings
             ):
                 break
-            marker = re.fullmatch(r"[（(]([a-z])[)）][^\n]*", _body(text, label))
+            marker = PANEL_LABEL.fullmatch(_body(text, label))
             if not marker or marker[1] != chr(ord("a") + len(panels) // 2):
                 break
             if not _adjacent_in_source(text, picture, label):
@@ -432,9 +437,8 @@ def _group_subfigures(text: str, units: list[Evidence]) -> list[Evidence]:
     return grouped
 
 
-def _bind_captions(text: str, units: list[Evidence]) -> list[Evidence]:
+def bind_captions(text: str, units: list[Evidence]) -> list[Evidence]:
     """仅绑定唯一图注归属，再组织已确认单图前的独立标记。"""
-    units = _merge_bilingual_captions(text, units)
     neighbors: dict[int, list[int]] = {}
     captions = [index for index, unit in enumerate(units) if unit.kind in {"figure_caption", "table_caption"}]
     for index in captions:
@@ -600,7 +604,7 @@ def _line_kind(line: str) -> str:
         if re.match(
             r"(?:shows?|provides?|lists?|compares?|presents?|indicates?|illustrates?|depicts?|"
             r"delineates?|reveals?|displays?|demonstrates?|summari[sz]es|summaries|is|was)\b|"
-            r"显示|表明|给出|中|所示|为|示出|展示了|可以看出",
+            r"显示|表明|给出|中|所示|为|是|示出|展示了|可以看出",
             remainder,
             re.I,
         ):

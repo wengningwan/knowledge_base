@@ -84,7 +84,7 @@ function start() {
   for (const group of groups) {
     for (const row of group.rows) {
       if (row.custom) continue
-      row.source = parameterSource(props.value, props.bindings, row.path, row.preview, props.names, row.name, rowId(row))
+      row.source = parameterSource(props.value, props.bindings, row, props.metadata, props.names, rowId(row))
     }
   }
   props.drafts.set(key.value, { groups, error: '', nextRow: 0, reviewVersion: props.reviewVersion })

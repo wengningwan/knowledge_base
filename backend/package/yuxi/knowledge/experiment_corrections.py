@@ -10,16 +10,16 @@ from yuxi.knowledge.experiment_review import ExperimentReviewValidationError
 
 def experiment_correction_tasks(coverage: dict, evidence: list[dict], records: dict[str, dict]) -> list[dict]:
     """读取同版本事实待办，并合并用户的处理回执。"""
+    refs = {item["canonical_evidence_id"]: item["evidence_id"] for item in evidence if item.get("canonical_evidence_id")}
     if coverage.get("review_source") == "canonical":
-        tasks = _canonical_tasks(coverage["canonical"], evidence)
+        tasks = _canonical_tasks(coverage["canonical"], refs)
     else:
         tasks = deepcopy(coverage.get("correction_tasks", []))
         if coverage.get("review_source") == "source_grounded":
-            refs = {item["canonical_evidence_id"]: item["evidence_id"] for item in evidence}
             for task in tasks:
-                task["fields"]["evidence_ids"] = [refs[ref] for ref in task["fields"]["evidence_ids"]]
+                task["fields"]["evidence_ids"] = [refs[ref] for ref in task["fields"]["evidence_ids"] if ref in refs]
         else:
-            _append_legacy_tasks(coverage, evidence, records, tasks)
+            _append_legacy_tasks(coverage, evidence, records, tasks, refs)
     _apply_resolutions(coverage, records, tasks)
     if coverage.get("review_source") == "canonical":
         review = coverage.get("manual_review", {})
@@ -85,9 +85,8 @@ def undo_review_action(review, task, items, resolutions, uid, updated_at):
     return history
 
 
-def _canonical_tasks(canonical, evidence):
+def _canonical_tasks(canonical, refs):
     """按问题编号投影编辑字段，缺失栏目引用同一问题时只显示一次。"""
-    refs = {item["canonical_evidence_id"]: item["evidence_id"] for item in evidence}
     tasks = []
     for issue in canonical["validation_issues"]:
         if not (kind := issue.get("review_kind")):
@@ -97,7 +96,7 @@ def _canonical_tasks(canonical, evidence):
         raw = candidate.get("raw_text", "")
         # 缺失指标时，候选名只标识原格，不能预填成可保存的实验指标。
         metric = "" if issue["issue_type"] == UNRESOLVED_TABLE_METRIC else candidate["name"]
-        source_ids = [refs[ref] for ref in issue["evidence_ids"]]
+        source_ids = [refs[ref] for ref in issue["evidence_ids"] if ref in refs]
         task = {
             "task_id": issue["issue_id"], "kind": kind, "reason": issue["message"], "detail": issue["issue_type"],
             "fields": {
@@ -108,22 +107,18 @@ def _canonical_tasks(canonical, evidence):
             },
             "candidate": candidate,
         }
-        if "row" in candidate:
-            task["table_cells"] = {source_ids[0]: [candidate["row"], candidate["column"]]}
+        if "row" in candidate and issue["evidence_ids"] and issue["evidence_ids"][0] in refs:
+            task["table_cells"] = {refs[issue["evidence_ids"][0]]: [candidate["row"], candidate["column"]]}
         tasks.append(task)
     return tasks
 
 
-def _append_legacy_tasks(coverage, evidence, records, tasks):
+def _append_legacy_tasks(coverage, evidence, records, tasks, refs):
     """按已发布修订的原契约重建历史待办。"""
     third_round = coverage.get("review_source") == "third_round"
     numeric_candidates = {task["candidate_id"]: task for task in tasks if "candidate_id" in task}
     resolutions = coverage.get("manual_review", {}).get("resolutions", {})
     canonical = coverage.get("canonical") or {}
-    refs = {
-        source["canonical_evidence_id"]: source["evidence_id"]
-        for source in evidence if "canonical_evidence_id" in source
-    }
     if not refs:
         refs = {
             item["evidence_id"]: source["evidence_id"]

@@ -6,10 +6,11 @@ import math
 import re
 import unicodedata
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from html import unescape
 
+from yuxi.knowledge.chunking.paper import PANEL_LABEL
 from yuxi.knowledge.chunking.source import SourceDocument
 
 _HEADING = re.compile(r"^(#{1,6})[^\S\r\n]+([^\n\r]+)")
@@ -20,18 +21,27 @@ _EXCLUDED_SECTIONS = {
 }
 _CAPTION = re.compile(
     r"^(?:\*\*|__)?(?P<kind>table|fig(?:ure)?\.?|图|表)\s*"
-    r"(?P<number>(?:[a-z]?\d+(?:[.-]\d+)*[a-z]?|[ivxlcdm]+)(?:\s*\([a-z]\))?)(?=[\s.(：:、。*_-]|$)", re.I,
+    r"(?P<number>(?:[a-z]?\d+(?:[.-]\d+)*[a-z]?|[ivxlcdm]+)(?:\s*\([a-z]\))?)"
+    r"(?=[\s.(：:、。*_\u4e00-\u9fff-]|$)", re.I,
 )
 _CAPTION_PROSE = re.compile(
     r"^(?:shows?|provides?|lists?|compares?|presents?|indicates?|illustrates?|depicts?|"
-    r"reveals?|displays?|demonstrates?|summari[sz]es|is|was)\b|^所示|^可见|^可以看出|^中的|^显示|^表明|^给出|^中|^为", re.I,
+    r"reveals?|displays?|demonstrates?|summari[sz]es|delineates?|is|was|and|or)\b|"
+    r"^(?:所示|可见|可以看出|显示|表明|给出|中|为|是|示出|展示了)", re.I,
 )
 _FIGURE_REFERENCE = re.compile(
-    r"(?:图|\bfig(?:ure)?\.?)\s*(\d+(?:[.-]\d+)*[a-z]?(?:\s*\([a-z]\))?)"
+    r"(?:图|\bfig(?:ure)?s?\.?)\s*((?:[a-z]?\d+(?:[.-]\d+)*[a-z]?|[ivxlcdm]+)(?:\s*\([a-z]\))?)"
     r"(?![a-z0-9]|[.-]\d|\s*\([a-z]\))", re.I | re.ASCII,
 )
-_FIGURE_LIST = re.compile(r"\s*(?:[,、，]|与|和|至|[-~～–—]|and\b|or\b|to\b)\s*\d", re.I)
+_FIGURE_LIST = re.compile(
+    r"\s*(?:[,、，;/&]|与|和|至|[-~～–—]|and\b|or\b|to\b)\s*(?:(?:图|fig(?:ure)?s?\.?)\s*)?"
+    r"(?:[a-z]?\d|[ivxlcdm]+(?![a-z]))", re.I,
+)
 _IMAGE = re.compile(r"^(?:!\[|<img\b)", re.I)
+PDF_FIGURE_PLACEHOLDER = re.compile(r"【插图见原 PDF 第 ([1-9]\d*) 页】")
+_INLINE_IMAGE = re.compile(
+    r"`[^`\n]*`|(?<!\\)(?:!\[[^\]\n]*+\]\([^()\n]*+(?:\([^()\n]*+\)[^()\n]*+)*+\)|<img\b[^>\n]*+>)", re.I,
+)
 _PIPE_DIVIDER = re.compile(r"\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*")
 _DISPLAY_ENV = re.compile(r"\\begin\{((?:equation|align|gather|displaymath)\*?)\}")
 
@@ -83,6 +93,11 @@ def read_markdown_paper_sources(
             mapped = {page for _, page in containing if page is not None}
             if len(mapped) == 1:
                 entry["page"] = mapped.pop()
+        if entry["origin"] == "figure" and (placeholder := PDF_FIGURE_PLACEHOLDER.fullmatch(entry["quote"])):
+            if entry["page"] is None and len(placeholder[1]) <= 9:
+                entry["page"] = int(placeholder[1])
+            if str(entry["page"]) != placeholder[1]:
+                entry["page_conflict"] = True
         if entry["page"] is not None:
             by_page[entry["page"]].append(entry["quote"])
         parent, *fragments = _attribution_fragments(document, entry)
@@ -111,12 +126,64 @@ def compact_source(text: str) -> str:
 
 
 def reported_figure_ids(text: str) -> set[str]:
-    """读取原文明确写出的图号及子图编号，跳过省略图号前缀的列表。"""
+    """读取原文明确写出的图号及子图编号，列举多图时不指派唯一图号。"""
     text = unicodedata.normalize("NFKC", text)
     matches = list(_FIGURE_REFERENCE.finditer(text))
     if any(_FIGURE_LIST.match(text, match.end()) for match in matches):
         return set()
     return {compact_source(match[1]) for match in matches}
+
+
+def figure_label_matches(label: str | None, location: str) -> bool:
+    """核对曲线声明的单一图号，允许总图下的分图，拒绝多号及分图互换。"""
+    if not label:
+        return True
+    label = unicodedata.normalize("NFKC", label)
+    if re.match(r"^\s*(?:[a-z]?\d|[ivxlcdm]+\b)", label, re.I):
+        label = "Figure " + label
+    if not _FIGURE_REFERENCE.search(label):
+        return True
+    numbers = reported_figure_ids(label)
+    if len(numbers) != 1:
+        return False
+    expected = reported_figure_ids(location)
+    if not expected:
+        return True
+    number = numbers.pop().replace("(", "").replace(")", "")
+    parent = re.sub(r"(?<=\d)[a-z]$", "", number)
+    return any(item.replace("(", "").replace(")", "") in {number, parent} for item in expected)
+
+
+def is_visual_caption(source: dict) -> bool:
+    """判断已定位的图表证据是题注还是本体。"""
+    if source.get("is_caption"):
+        return True
+    location = _caption_location(source["quote"], explicit=True)
+    return location == (source["origin"], source["location"])
+
+
+def figure_image_source(quote: str) -> str | None:
+    """从单个 HTML 或 Markdown 图片标记中读取唯一地址，交由读取方校验。"""
+    quote = quote.strip()
+    if quote[:4].lower() == "<img":
+        from yuxi.knowledge.parser.pdf_structure import HtmlImageSources
+
+        parser = HtmlImageSources()
+        parser.feed(quote)
+        return parser.sources[0] if len(parser.sources) == 1 else None
+    match = re.fullmatch(
+        r"""!\[[^\]]*]\(\s*(?:<([^<>]+)>|([^\s()]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)""", quote,
+    )
+    return (match[1] or match[2]) if match else None
+
+
+def same_visual_column(body: list[float] | None, caption: list[float] | None) -> bool:
+    """对有版面坐标的相邻块核对栏位和垂直距离。"""
+    if not body or not caption:
+        return True
+    overlap = min(body[2], caption[2]) - max(body[0], caption[0])
+    distance = max(body[1] - caption[3], caption[1] - body[3], 0)
+    return overlap > 0 and distance <= 0.12
 
 
 def reported_sample_names(state: dict) -> set[str]:
@@ -353,13 +420,15 @@ def _source_entry(
     span = document.span(start, end)
     kind = (block or {}).get("type", "")
     caption = _caption_location(quote, explicit=kind == "caption") if kind in {"caption", ""} else None
+    if kind == "text" and (label := _caption_location(quote)) and label[0] == "figure":
+        caption = label
     if kind == "table" or re.match(r"<table\b", quote, re.I) or any(
         _PIPE_DIVIDER.fullmatch(line) for line in quote.splitlines()[1:2]
     ):
         origin = "table"
     elif kind in {"formula", "chemical_equation"} or quote.startswith(("$$", r"\[")) or _DISPLAY_ENV.match(quote):
         origin = "formula"
-    elif kind in {"picture", "chemical_structure"} or _IMAGE.match(quote):
+    elif kind in {"picture", "chemical_structure"} or _IMAGE.match(quote) or PDF_FIGURE_PLACEHOLDER.fullmatch(quote):
         origin = "figure"
     else:
         origin = caption[0] if caption else "text"
@@ -369,6 +438,8 @@ def _source_entry(
         "location": caption[1] if caption else f"Markdown lines {span['line_start']}-{span['line_end']}",
     }
     if block:
+        if kind == "caption":
+            entry["is_caption"] = True
         if block_id := block.get("id") or block.get("block_id"):
             entry["block_id"] = block_id
         if bbox := _normalized_bbox(block.get("bbox")):
@@ -380,26 +451,45 @@ def _source_entry(
 
 def _link_visual_sources(markdown: str, entries: list[dict], figures: list[dict]) -> None:
     """用同次解析的唯一图表补充图号、图中文字和已完成解释。"""
-    figures_by_id = {figure["id"]: figure for figure in figures if figure.get("id")}
+    counts = Counter(figure.get("id") for figure in figures)
+    blocks = Counter(entry.get("block_id") for entry in entries)
+    markers = {
+        entry["block_id"] for entry in entries
+        if entry.get("block_id") and entry["origin"] == "text" and PANEL_LABEL.fullmatch(entry["quote"])
+    }
+    figures_by_id = {
+        figure["id"]: figure for figure in figures
+        if (key := figure.get("id")) and counts[key] == blocks[key] == 1
+    }
     figures_by_caption = defaultdict(list)
     figures_by_caption_id = defaultdict(list)
     for figure in figures_by_id.values():
-        if caption := figure.get("caption"):
+        if figure.get("type") == "table" and (caption := figure.get("caption")):
             figures_by_caption[(figure.get("page"), _comparison_key(caption))].append(figure)
         if caption_block_id := figure.get("caption_block_id"):
             figures_by_caption_id[caption_block_id].append(figure)
 
     for entry in entries:
+        if entry.get("block_id") in markers:
+            continue
+        if entry.get("is_caption") and entry["origin"] == "text" and any(
+            item.get("page") == entry["page"] and item.get("type") in {"picture", "chemical_structure"}
+            for item in figures_by_caption_id.get(entry.get("block_id"), ())
+        ):
+            entry["origin"] = "figure"
         if entry["origin"] not in {"table", "figure"}:
             continue
-        figure = figures_by_id.get(entry.get("block_id"))
+        figure = None if is_visual_caption(entry) else figures_by_id.get(entry.get("block_id"))
         if figure and figure.get("page") == entry["page"]:
             caption = _caption_location(figure.get("caption") or "", explicit=True)
-            if caption and caption[0] == entry["origin"]:
+            caption_id = figure.get("caption_block_id")
+            if entry["origin"] == "figure" and caption_id and caption_id not in markers:
+                entry["caption_block_id"] = caption_id
+            elif caption and caption[0] == entry["origin"] == "table":
                 entry["location"] = caption[1]
             if not entry.get("bbox") and (bbox := _normalized_bbox(figure.get("bbox"))):
                 entry["bbox"] = bbox
-        elif _is_visual_caption(entry):
+        elif entry["origin"] == "table" and is_visual_caption(entry):
             matching = figures_by_caption_id.get(entry.get("block_id")) or figures_by_caption.get(
                 (entry["page"], _comparison_key(entry["quote"])), [],
             )
@@ -416,7 +506,7 @@ def _link_visual_sources(markdown: str, entries: list[dict], figures: list[dict]
 
     nearby_bodies = defaultdict(list)
     for index, entry in enumerate(entries):
-        if entry["origin"] not in {"table", "figure"} or not entry["location"].startswith("Markdown lines "):
+        if entry["origin"] != "table" or not entry["location"].startswith("Markdown lines "):
             continue
         nearby = entries[max(index - 1, 0):index] + entries[index + 1:index + 2]
         captions = []
@@ -424,12 +514,12 @@ def _link_visual_sources(markdown: str, entries: list[dict], figures: list[dict]
             left = min(entry["end_char"], item["end_char"])
             right = max(entry["start_char"], item["start_char"])
             pages = {item["page"], entry["page"]} - {None}
-            caption = (item["origin"], item["location"]) if _is_visual_caption(item) else None
+            caption = (item["origin"], item["location"]) if is_visual_caption(item) else None
             if caption is None and item["origin"] == "text" and _HEADING.match(item["quote"]):
                 caption = _caption_location(item["quote"])
             if (
                 len(pages) <= 1 and caption and caption[0] == entry["origin"] and not markdown[left:right].strip()
-                and _same_visual_column(entry.get("bbox"), item.get("bbox"))
+                and same_visual_column(entry.get("bbox"), item.get("bbox"))
             ):
                 captions.append((item["start_char"], caption[1]))
         if len(captions) == 1:
@@ -439,15 +529,6 @@ def _link_visual_sources(markdown: str, entries: list[dict], figures: list[dict]
         if len(candidates) == 1:
             entry, location = candidates[0]
             entry["location"] = location
-
-
-def _same_visual_column(body: list[float] | None, caption: list[float] | None) -> bool:
-    """对有版面坐标的相邻块核对栏位和垂直距离。"""
-    if not body or not caption:
-        return True
-    overlap = min(body[2], caption[2]) - max(body[0], caption[0])
-    distance = max(body[1] - caption[3], caption[1] - body[3], 0)
-    return overlap > 0 and distance <= 0.12
 
 
 def _source_sections(markdown: str) -> tuple[list[tuple[int, int, str]], int]:
@@ -483,10 +564,18 @@ def _source_sections(markdown: str) -> tuple[list[tuple[int, int, str]], int]:
                 closing = rf"\end{{{environment[1]}}}"
             elif "|" in value and index + 1 < len(lines) and _PIPE_DIVIDER.fullmatch(lines[index + 1].strip()):
                 pipe_table = True
-            if fence or closing or pipe_table or _IMAGE.match(value) or caption:
+            placeholder = PDF_FIGURE_PLACEHOLDER.fullmatch(value)
+            if fence or closing or pipe_table or placeholder or caption or _CAPTION.match(value):
                 blocks.append((start, offset))
                 start = offset
-                closed_block = bool(_IMAGE.match(value))
+                closed_block = bool(placeholder)
+            if not (fence or closing or pipe_table):
+                for image in _INLINE_IMAGE.finditer(line):
+                    if image[0].startswith("`"):
+                        continue
+                    left, right = offset + image.start(), offset + image.end()
+                    blocks.extend(((start, left), (left, right)))
+                    start = right
         elif fence and value.startswith(fence) and not value.strip(fence[0]):
             fence, closed_block = "", True
         if closing == "$$" and (offset > start and "$$" in value or "$$" in value[2:]):
@@ -555,19 +644,17 @@ def _comparison_key(text: str) -> str:
     return compact_source(unescape(text))
 
 
-def _is_visual_caption(source: dict) -> bool:
-    """判断已定位的图表证据是题注还是本体。"""
-    location = _caption_location(source["quote"], explicit=True)
-    return location == (source["origin"], source["location"])
-
-
 def _caption_location(text: str, *, explicit: bool = False) -> tuple[str, str] | None:
     """保留题注编号，跳过以编号起句的常见正文表达。"""
     text = _HEADING.sub(r"\2", text)
     match = _CAPTION.match(text)
-    if not match or (not explicit and _CAPTION_PROSE.match(text[match.end():].lstrip(" *_(:："))):
+    if not match:
         return None
     kind = "table" if match["kind"].casefold() in {"table", "表"} else "figure"
+    if not explicit:
+        tail = text[match.end():].lstrip(" *_(:：")
+        if _CAPTION_PROSE.match(tail) or (kind == "figure" and _FIGURE_LIST.match(tail)):
+            return None
     number = re.sub(r"\s+", "", match["number"])
     return kind, f"{'Table' if kind == 'table' else 'Figure'} {number}"
 

@@ -14,7 +14,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v26"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v28"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -204,6 +204,24 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
             "type": "object", "required": ["name", "runs"], "additionalProperties": False,
             "properties": {
                 "name": nonempty_text, "runs": {"type": "array", "minItems": 1, "items": inventory_run},
+            },
+        },
+        "figure_assignments": {
+            "type": "object", "additionalProperties": False,
+            "required": ["anchor", "status", "run_ids", "reason", "evidence_ids"],
+            "properties": {
+                "anchor": record_id_ref, "status": {"enum": ["assigned", "non_curve", "unassigned"]},
+                "run_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
+                "reason": {**nonempty_text, "pattern": "\\S"}, "evidence_ids": evidence_ids_ref,
+            },
+        },
+        "figure_results": {
+            "type": "object", "additionalProperties": False,
+            "required": ["anchor", "run_id", "series_set_ids"],
+            "properties": {
+                "anchor": record_id_ref, "run_id": record_id_ref,
+                "series_set_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
+                "reason": {**nonempty_text, "pattern": "\\S"},
             },
         },
         "run_details": {
@@ -417,7 +435,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
 
     include(properties)
     optional_lists = {"sample_tables", "sample_matrices", "sample_aliases", "non_result_values", "excluded_sources"}
-    optional_lists.update(("candidate_reviews", "column_reviews", "sample_updates"))
+    optional_lists.update(("candidate_reviews", "column_reviews", "sample_updates", "figure_assignments", "figure_results"))
     if "observations" not in fields:
         optional_lists.add("reported_conflicts")
     if "sample_updates" in fields:

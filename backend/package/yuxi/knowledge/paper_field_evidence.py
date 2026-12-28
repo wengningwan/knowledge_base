@@ -303,27 +303,30 @@ def _field_quantity(name, value):
 
 def _check_figure_units(series, links, sources, notices):
     """核对模型申报的轴单位，不从图像分析补写字段。"""
-    figures = [ref for ref in series["evidence_ids"] if sources[ref]["origin"] == "figure"]
     for direction, title in (("x", "横轴"), ("y", "纵轴")):
         axis = series[direction]
         path = field_pointer(direction, "unit")
         reported = []
-        if len(figures) == 1 and axis.get("quantity"):
-            analysis = sources[figures[0]].get("figure_analysis", "")
-            panels = set(re.findall(r"^子图 (\d+) ", analysis, re.M))
-            for panel, text in re.findall(rf"^子图 (\d+) {title} (.+)$", analysis, re.M):
+        quantity = axis.get("quantity") or axis.get("symbol")
+        for ref in dict.fromkeys([*axis.get("evidence_ids", ()), *series["evidence_ids"]]):
+            source = sources[ref]
+            if not quantity or source["origin"] != "figure" or not (analysis := source.get("figure_analysis")):
+                continue
+            panels = set(re.findall(r"^(?:子图 (\d+) )?(?:横轴|纵轴|图例|直接标注) ", analysis, re.M))
+            units = []
+            for panel, text in re.findall(rf"^(?:子图 (\d+) )?{title} (.+)$", analysis, re.M):
                 unit = re.search(r"[（(]([^()（）]+)[）)]\s*$", text)
-                if (unit and is_reported_unit(unit[1].strip())
-                        and _contains(text, axis["quantity"], label=True)):
-                    reported.append((panel, unit[1].strip()))
-            if {panel for panel, _ in reported} != panels:
-                reported.clear()
+                if unit and is_reported_unit(unit[1].strip()) and _contains(text, quantity, label=True):
+                    units.append((panel, unit[1].strip()))
+            if units and {panel for panel, _ in units} == panels:
+                reported.extend((ref, unit) for _, unit in units)
         current = axis.get("unit_raw") or axis["unit"]
         if reported and all(same_reported_unit(unit, reported[0][1]) for _, unit in reported):
             if not current:
                 continue
             if same_reported_unit(current, reported[0][1]):
                 key = field_pointer(direction, "unit_raw") if axis.get("unit_raw") else path
+                figures = list(dict.fromkeys(ref for ref, _ in reported))
                 links.setdefault(key, {"evidence_ids": figures, "source_type": "figure_analysis"})
             else:
                 notices.append(("figure_unit_conflict", f"{title}单位与图像识别结果不一致，请核对原图。",
@@ -347,7 +350,7 @@ def _figure_field_support(source, parts, literals, series):
     if not label or parts[-1] not in {"quantity", "unit", "unit_raw", "symbol", "label"}:
         return False
     if parts[-1] in {"unit", "unit_raw"} and parts[0] != "series_members":
-        if parts[0] in {"x", "y"} and analysis.startswith("子图 ") and (
+        if parts[0] in {"x", "y"} and re.search(r"^(?:子图 \d+ )?(?:横轴|纵轴) ", analysis, re.M) and (
             series["source"]["data_availability"] == "figure_only_not_digitized"
         ):
             return False

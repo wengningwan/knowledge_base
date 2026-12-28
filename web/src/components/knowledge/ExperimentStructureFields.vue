@@ -75,9 +75,9 @@ const scopeIds = computed(() => object.value?.evidence_ids || props.evidenceIds)
 const fieldBindings = computed(() => object.value?.field_evidence || props.bindings)
 const fieldPath = computed(() => object.value?.field_evidence ? '' : props.path)
 const childPath = key => fieldPath.value + '/' + String(key).replaceAll('~', '~0').replaceAll('/', '~1')
-const bindingAt = key => fieldBindings.value?.[childPath(key)]
 const rowId = key => scope + ':' + key
 const recordPointer = key => parameterPointer([...props.recordPath, key])
+const bindingAt = key => props.parameters?.original_evidence?.[recordPointer(key)] || fieldBindings.value?.[childPath(key)]
 const hasCustomAt = key => props.parameters?.custom?.some(item => {
   const group = parameterPointer(item.group)
   const row = recordPointer(key)
@@ -105,6 +105,7 @@ const quantityContext = computed(() => Object.fromEntries(pairs.value.filter(([k
 
 /** 标量、带量值的对象和简单列表各自对应一行。 */
 function isLinkedRow(key, value) {
+  if (props.field === 'source' && key === 'figure') return true
   if (fieldBindings.value) return Boolean(bindingAt(key))
   if (Array.isArray(value)) return value.every(item => item == null || typeof item !== 'object')
   return typeof value !== 'object' || isQuantity(value)
@@ -113,7 +114,9 @@ function isLinkedRow(key, value) {
 /** 本行的证据优先于上层，关联编号按页面所显示的名称定位。 */
 function selectRow(field, value) {
   const key = typeof field === 'number' ? props.field : field
-  const original = props.parameters?.original_values?.[recordPointer(field)] ?? value
+  const originals = props.parameters?.original_values || {}
+  const modified = Object.hasOwn(originals, recordPointer(field))
+  const original = modified ? originals[recordPointer(field)] : value
   const referenceIds = isReference(key) ? [original].flat() : []
   const binding = bindingAt(field)
   emit('source', {
@@ -121,7 +124,7 @@ function selectRow(field, value) {
     metric: key === 'value' ? props.parameters?.original_values?.[recordPointer('metric_id')] ?? object.value?.metric_id : key,
     value: referenceIds.length ? referenceIds.map(id => props.names.get(id)).filter(Boolean) : original,
     evidenceIds: binding?.evidence_ids || value?.evidence_ids || scopeIds.value,
-    binding,
+    binding, modified,
     referenceIds
   })
 }

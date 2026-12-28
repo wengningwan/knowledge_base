@@ -168,10 +168,12 @@
         <p v-if="activeTask && !selectedSources.length" class="source-empty">这条事项暂无原文摘录。<template v-if="!isDataGap && canManage && (showRecordFields || activeTask.kind === 'source')">可以在表单中选择出处。</template></p>
         <p v-else-if="!activeTask" class="source-empty">选择校对事项查看出处。</p>
         <article v-for="source in sourcePreviews" v-show="activeTask" :key="source.evidence_id" class="correction-quote">
-          <strong>{{ source.page ? 'PDF 第 ' + source.page + ' 页' : '正文出处' }}</strong>
+          <strong v-if="source.page || !source.figure">{{ source.page ? 'PDF 第 ' + source.page + ' 页' : '正文出处' }}</strong>
+          <a-button v-if="source.figure" type="link" size="small" :disabled="saving"
+            @click="emit('locate', { anchor: source.figure.anchor })">{{ source.figure.label }} ›</a-button>
           <a-button v-if="canManage && selectedSources.length > 1 && !tableValues.length && !showGapReceipt" type="link"
             size="small" :disabled="saving" @click="fields.evidence_ids = [source.evidence_id]">只选这条出处</a-button>
-          <MarkdownPreview :content="source.preview.content" :highlight-text="source.highlight" compact />
+          <MarkdownPreview v-if="source.preview.content" :content="source.preview.content" :highlight-text="source.highlight" compact />
         </article>
         <a-button v-if="activeTask && selectedSources.length > 3" type="link" @click="expanded = !expanded">
           {{ expanded ? '收起其他出处' : '展开其余 ' + (selectedSources.length - 3) + ' 条出处' }}
@@ -191,6 +193,7 @@ import { readableReason, relatedResults, reviewQuestion } from '@/utils/experime
 
 const props = defineProps({
   snapshot: { type: Object, required: true },
+  figureTargets: { type: Map, required: true },
   paper: { type: Object, required: true },
   visible: { type: Boolean, default: false },
   canManage: { type: Boolean, default: false },
@@ -321,7 +324,8 @@ const sourcePreviews = computed(() => selectedSources.value.slice(0, expanded.va
   }, source.evidence_id)
   const highlight = preview.table ? '' : isDataGap.value ? gapHighlights(source.quote)
     : comparison.value?.name || preview.highlight
-  return { ...source, preview, highlight }
+  const figure = props.figureTargets.get(source.canonical_evidence_id || source.evidence_id)
+  return { ...source, preview, highlight, figure }
 }))
 const tooManySources = computed(() => !tableValues.value.length && fields.value.evidence_ids.length > 32)
 const readyToSave = computed(() => !tooManySources.value && fields.value.sample?.trim() && fields.value.metric?.trim() &&
@@ -332,7 +336,11 @@ const sampleOptions = computed(() => [...new Set([
 ])].map(value => ({ value })))
 const sourceOptions = computed(() => (props.snapshot.evidence || []).map(source => ({
   value: source.evidence_id,
-  label: (source.page ? 'PDF 第 ' + source.page + ' 页 · ' : '') + source.quote.replace(/<[^>]*>/g, ' ').slice(0, 110)
+  label: [
+    source.page ? 'PDF 第 ' + source.page + ' 页' : '',
+    props.figureTargets.get(source.canonical_evidence_id || source.evidence_id)?.label,
+    source.quote.replace(/<[^>]*>/g, ' ').slice(0, 110)
+  ].filter(Boolean).join(' · ')
 })))
 
 watch(activeTask, (task, previous) => {

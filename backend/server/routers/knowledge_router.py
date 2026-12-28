@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, model_validator
 from starlette.responses import StreamingResponse
 from yuxi.config.options import system_options
@@ -1450,6 +1450,30 @@ async def download_document(kb_id: str, doc_id: str, current_user: User = Depend
     except Exception as e:
         logger.error(f"下载文件失败: {e}, {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"下载失败: {e}")
+
+
+@knowledge.get("/databases/{kb_id}/images/paper/{doc_id}/{revision_id}/{start}")
+async def get_inline_paper_figure(
+    kb_id: str, doc_id: str, revision_id: str, start: int, current_user: User = Depends(require_knowledge_base_read),
+):
+    """按修订与原文位置读取已确认的内嵌插图。"""
+    from yuxi.repositories.knowledge_structure_repository import StructureConflictError, StructureNotFoundError
+    from yuxi.services.knowledge_structure_service import read_inline_figure
+
+    await _ensure_database_supports_documents(kb_id, "论文原图查看")
+    try:
+        mime, image = await read_inline_figure(
+            kb_id, doc_id, uid=str(current_user.uid), revision_id=revision_id, start=start,
+        )
+    except StructureNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StructureConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ResourcePermissionDenied as exc:
+        raise HTTPException(status_code=403, detail="无权读取该知识库的插图") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(image, media_type=mime, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @knowledge.get("/databases/{kb_id}/images/{object_path:path}")

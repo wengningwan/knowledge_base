@@ -78,6 +78,7 @@ def project_parameters(paper: dict, edits: dict, *, export: bool = False) -> dic
         target = _record(projected, collection, record_id)
         labels = {}
         original_values = {}
+        original_evidence = {}
         quantities = set()
         for pointer, field in entry["fields"].items():
             path = field["path"]
@@ -94,8 +95,9 @@ def project_parameters(paper: dict, edits: dict, *, export: bool = False) -> dic
             if field.get("remove") or "value" in field:
                 if "raw_text" in parent and path[-1] in _QUANTITY_FIELDS | {"operator"}:
                     quantities.add(tuple(path[:-1]))
-                if export:
-                    _unlink(target, path, document=collection == "document")
+                proof = _unlink(target, path, document=collection == "document")
+                if proof and pointer in original_values:
+                    original_evidence[pointer] = proof
         for path in quantities:
             _refresh_quantity(_at(target, path))
         custom = [
@@ -107,7 +109,10 @@ def project_parameters(paper: dict, edits: dict, *, export: bool = False) -> dic
             if custom:
                 target.setdefault("custom_parameters", []).extend(custom)
         else:
-            records[key] = {"labels": labels, "custom": custom, "original_values": original_values}
+            records[key] = {
+                "labels": labels, "custom": custom,
+                "original_values": original_values, "original_evidence": original_evidence,
+            }
     if any(key.startswith("sample_batches/") for key in entries):
         _project_factor_copies(paper, projected, records, export=export)
     return projected if export else {"paper": projected, "records": records, "version": edits["version"]}
@@ -242,11 +247,15 @@ def _project_factor_copies(paper, projected, records, *, export):
             parent.pop(path[-1], None)
         else:
             parent[path[-1]] = value
-        if export:
-            _unlink(operation, path, document=False)
-        elif value is not None:
-            metadata = records.setdefault(f"operations/{operation_id}", {"labels": {}, "custom": [], "original_values": {}})
-            metadata["original_values"][field_pointer(*path)] = original
+        proof = _unlink(operation, path, document=False)
+        if not export and value is not None:
+            metadata = records.setdefault(f"operations/{operation_id}", {
+                "labels": {}, "custom": [], "original_values": {}, "original_evidence": {},
+            })
+            pointer = field_pointer(*path)
+            metadata["original_values"][pointer] = original
+            if proof:
+                metadata["original_evidence"][pointer] = proof
 
 
 def _at(value, path):
@@ -314,13 +323,17 @@ def _check_value(previous, value):
 
 
 def _unlink(item, path, *, document):
-    """移除修改行对应的直接证据，保留相关记录的原文上下文。"""
+    """移除改值后失效的字段证明，仅供工作台定位修改前的值。"""
+    original = None
     for index in range(len(path)):
         owner = _at(item, path[:index])
         if not isinstance(owner, dict) or "field_evidence" not in owner:
             continue
         key = path[index] if document and index == 0 else field_pointer(*path[index:])
+        if key in owner["field_evidence"]:
+            original = owner["field_evidence"][key]
         owner["field_evidence"] = {
             pointer: proof for pointer, proof in owner["field_evidence"].items()
             if pointer != key and not pointer.startswith(key + "/") and not key.startswith(pointer + "/")
         }
+    return original

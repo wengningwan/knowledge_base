@@ -19,7 +19,7 @@
           <span v-if="snapshot.resume_ready">
             已保存 {{ snapshot.saved_batches }} 批 · {{ snapshot.model_spec }}
           </span>
-          <span v-else-if="snapshot.saved_batches">旧版本任务仅能复用可验证的批次</span>
+          <span v-else-if="snapshot.saved_batches">旧版本批次无法复用，请重新结构化</span>
           <a-button type="primary" :loading="retrying" @click="retry">
             {{ snapshot.resume_ready ? '继续结构化' : '重试失败任务' }}
           </a-button>
@@ -78,6 +78,7 @@
         <CanonicalExperimentWorkspace
           v-else
           :key="snapshot.revision_id"
+          :kb-id="kbId"
           :paper="paper"
           :snapshot="snapshot"
           :can-manage="canManage"
