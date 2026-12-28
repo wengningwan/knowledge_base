@@ -56,7 +56,7 @@ def read_markdown_paper_sources(
            for items in (blocks, figures)) or any(not isinstance(block.get("type"), str) for block in blocks):
         raise ValueError("冻结正文的解析块或图表附属数据格式无效")
     spans, excluded = _source_sections(markdown)
-    parsed = _parsed_spans(markdown, blocks, figures)
+    parsed = _align_split_captions(markdown, spans, _parsed_spans(markdown, blocks, figures))
     starts = [left for left, _, _ in parsed]
     document = SourceDocument(markdown)
     chunk_ranges = _chunk_ranges(chunks, len(markdown))
@@ -380,6 +380,35 @@ def _parsed_spans(markdown: str, blocks: list[dict], figures: list[dict]) -> lis
             (located.start(1), located.end(1), block) for located, block in zip(locations, matches, strict=True)
         )
     return sorted(positions, key=lambda item: (item[0], -item[1]))
+
+
+def _align_split_captions(
+    markdown: str, spans: list[tuple[int, int, str]], parsed: list[tuple[int, int, dict]],
+) -> list[tuple[int, int, dict]]:
+    """仅让完整覆盖同一解析图注的同节片段共享块信息。"""
+    starts = [left for left, _, _ in spans]
+    aligned = []
+    previous_end = 0
+    for index, (start, end, block) in enumerate(parsed):
+        # 解析范围按起点排序，嵌套或部分重叠时不能把子段交给任一外层块。
+        overlap = start < previous_end or (index + 1 < len(parsed) and parsed[index + 1][0] < end)
+        previous_end = max(previous_end, end)
+        if block["type"] != "caption" or overlap:
+            aligned.append((start, end, block))
+            continue
+
+        parts = spans[bisect_left(starts, start):bisect_left(starts, end)]
+        cursor = start
+        for left, right, section in parts:
+            label = _caption_location(markdown[left:right])
+            if section != parts[0][2] or markdown[cursor:left].strip() or not label or label[0] != "figure":
+                break
+            cursor = right
+        if len(parts) > 1 and cursor == end:
+            aligned.extend((left, right, block) for left, right, _ in parts)
+        else:
+            aligned.append((start, end, block))
+    return aligned
 
 
 def _chunk_ranges(chunks: list[dict], length: int) -> list[tuple[int, int, int, int | None]]:

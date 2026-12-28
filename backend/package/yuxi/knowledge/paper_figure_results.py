@@ -2,13 +2,14 @@
 
 from collections import Counter, defaultdict
 
-from yuxi.knowledge.adsorption_contract import evidence_references
+from yuxi.knowledge.adsorption_contract import evidence_references, field_pointer
+from yuxi.knowledge.paper_field_evidence import SERIES_AXES
 from yuxi.knowledge.paper_figures import figure_group_refs
 from yuxi.knowledge.paper_grounding import same_reported_unit, source_value_spans
 from yuxi.knowledge.paper_sources import figure_label_matches
 
 
-def prepare_figure_results(experiments, submitted, result, sources, notices):
+def prepare_figure_results(experiments, submitted, result, sources, notices, *, source_ids, joint):
     """先检查本批原始编号，避免无效引用碰巧命中重编后的正式编号。"""
     expected = {(group["anchor"], run["run_id"]): group for run in experiments for group in run["figure_groups"]}
     anchors = {anchor for anchor, _ in expected}
@@ -28,16 +29,35 @@ def prepare_figure_results(experiments, submitted, result, sources, notices):
     for item in submitted["series_sets"]:
         if isinstance(item, dict) and isinstance(item.get("series_set_id"), str):
             original[item["series_set_id"]].append(item)
-    series = {item["series_set_id"] for item in result["series_sets"]}
-    _check_reported_points(result["series_sets"], sources, notices)
-    valid = {(row["anchor"], row["run_id"]): row for row in result["figure_results"]}
-    claims = Counter(sid for pair, row in valid.items() if pair in expected for sid in row["series_set_ids"])
-    result["figure_results"] = []
-    scopes = {}
+    scopes, axis_scopes = {}, {}
     for run in experiments:
-        scope = set(run["evidence_ids"])
-        scope.update(child for ref in run["evidence_ids"] for child in sources[ref].get("attribution_refs", ()))
-        scopes[run["run_id"]] = scope
+        run_id = run["run_id"]
+        scopes[run_id] = _with_segments(run["evidence_ids"], sources) & source_ids
+        methods = _with_segments(run["method_evidence_ids"], sources) if joint else set()
+        axis_scopes[run_id] = scopes[run_id] | (methods & source_ids)
+    kept, readings = [], {}
+    for item in result["series_sets"]:
+        run_id = item["run_id"]
+        if run_id not in scopes:
+            notices.append(("invalid_experiment_scope", "曲线引用了本批以外的实验。",
+                            {"collection": "series_sets", "record": item}))
+            continue
+        _check_reported_points(item, scopes[run_id], readings, sources, notices)
+        if invalid := _invalid_series_refs(item, scopes[run_id], axis_scopes[run_id]):
+            notices.append(("invalid_experiment_scope", "曲线引用超出本子实验范围，做法出处仅可用于联合批的实际轴字段。",
+                            {"collection": "series_sets", "record": {**item, "evidence_ids": sorted(invalid)}}))
+            continue
+        kept.append(item)
+    result["series_sets"] = kept
+    series = {item["series_set_id"] for item in kept}
+    valid, claims = {}, Counter()
+    for row in result["figure_results"]:
+        pair = row["anchor"], row["run_id"]
+        if pair in expected:
+            claims.update(row["series_set_ids"])
+            if replies[pair] == 1:
+                valid[pair] = row
+    result["figure_results"] = []
     for pair, group in expected.items():
         anchor, run_id = pair
         reasons, candidates = [], []
@@ -74,8 +94,10 @@ def prepare_figure_results(experiments, submitted, result, sources, notices):
             notices.append(("unresolved_figure_result", reason,
                             {"record": {"run_id": run_id, "evidence_ids": [anchor]}}))
         result["figure_results"].append({
-            "anchor": anchor, "run_id": run_id, "candidates": candidates, "scope": scopes[run_id], "reasons": reasons,
+            "anchor": anchor, "run_id": run_id, "candidates": candidates, "reasons": reasons,
+            "scope": scopes[run_id], "axis_scope": axis_scopes[run_id],
         })
+    return scopes
 
 
 def check_figure_results(groups, results, final, sources, notices):
@@ -84,12 +106,13 @@ def check_figure_results(groups, results, final, sources, notices):
     runs = {run["run_id"]: run for run in final["experiment_runs"]}
     curves = {item["series_set_id"]: item for item in final["series_sets"]}
     linked = set()
+    figure_refs = _with_segments([ref for group in groups for ref in figure_group_refs(group)], sources)
     for group in groups:
         anchor = group["anchor"]
         group["series_set_ids"], group["results"] = [], []
         if group["assignment"]["status"] != "assigned":
             continue
-        refs = set(figure_group_refs(group))
+        refs = _with_segments(figure_group_refs(group), sources)
         for run_id in group["assignment"]["run_ids"]:
             row = by_pair.get((anchor, run_id))
             reasons, ids = [], []
@@ -109,15 +132,15 @@ def check_figure_results(groups, results, final, sources, notices):
                 if not series["series_members"]:
                     reasons.append(f"第 {index} 条曲线没有可核实的成员。")
                     continue
-                if evidence_references(series) - row["scope"] or not _matches_group(series, group, refs, sources):
+                if (_invalid_series_refs(series, row["scope"], row["axis_scope"])
+                        or evidence_references(series) & (figure_refs - refs)
+                        or not _matches_group(series, group, refs, sources)):
                     reasons.append(f"第 {index} 条曲线的图号或证据与该图组不符。")
                     continue
                 if len(series["series_members"]) < candidate["members"]:
                     reasons.append(f"第 {index} 条曲线有部分成员未通过校验。")
                 if anchor not in series["evidence_ids"]:
                     series["evidence_ids"].append(anchor)
-                if not any(member["data_points"] for member in series["series_members"]):
-                    series["source"]["data_availability"] = "figure_only_not_digitized"
                 ids.append(sid)
                 linked.add(sid)
 
@@ -132,11 +155,36 @@ def check_figure_results(groups, results, final, sources, notices):
             })
 
     for sid, series in curves.items():
-        if sid not in linked and (series["source"].get("figure") or any(
-            sources[ref]["origin"] == "figure" for ref in evidence_references(series)
-        )):
+        has_figure = bool(figure_refs.intersection(series["evidence_ids"]))
+        if any(member["data_points"] for member in series["series_members"]):
+            series["source"]["data_availability"] = "reported_points"
+        else:
+            series["source"]["data_availability"] = "figure_only_not_digitized" if has_figure else "not_reported"
+        if sid not in linked and (has_figure or series["source"].get("figure")):
             notices.append(("unresolved_figure_result", "这条曲线未能核实对应图组，保留曲线及已有出处。",
                             {"collection": "series_sets", "record": series}))
+
+
+def _with_segments(refs, sources):
+    """仅展开所列原文自己的归属片段。"""
+    return set(refs) | {child for ref in refs for child in sources[ref].get("attribution_refs", ())}
+
+
+def _invalid_series_refs(series, scope, axis_scope):
+    """分位置核对出处，同一编号用在轴外时仍须属于结果。"""
+    other = {key: value for key, value in series.items() if key not in SERIES_AXES and key != "field_sources"}
+    invalid = evidence_references(other) - scope
+    paths = set()
+    for key in SERIES_AXES:
+        if axis := series.get(key):
+            fields = [field_pointer(key, name) for name, value in axis.items()
+                      if name != "evidence_ids" and value is not None and str(value).strip()]
+            invalid.update(evidence_references(axis) - (axis_scope if fields else scope))
+            paths.update(fields)
+    for hint in series.get("field_sources", ()):
+        if hint["evidence_id"] not in (axis_scope if hint["path"] in paths else scope):
+            invalid.add(hint["evidence_id"])
+    return invalid
 
 
 def _matches_group(series, group, refs, sources):
@@ -150,27 +198,30 @@ def _matches_group(series, group, refs, sources):
     return figure_label_matches(series["source"].get("figure"), group["location"])
 
 
-def _check_reported_points(series_sets, sources, notices):
+def _check_reported_points(series, scope, readings, sources, notices):
     """模型直填的坐标只取原句明报的数值对，表中坐标由原格映射另行生成。"""
-    readings = {}
-    for series in series_sets:
-        for member in series["series_members"]:
-            if not (points := member.get("data_points")):
+    for member in series["series_members"]:
+        if not (points := member.get("data_points")):
+            continue
+        kept = []
+        for point in points:
+            refs = point["evidence_ids"]
+            if set(refs) - scope:
+                notices.append(("invalid_curve_point", "坐标引用了本子实验结果范围以外的出处，已移除该点。",
+                                {"collection": "series_sets", "record": {**series, "evidence_ids": refs}}))
                 continue
-            kept = []
-            for point in points:
-                for ref in point["evidence_ids"]:
-                    if sources[ref]["origin"] != "text":
-                        continue
-                    if ref not in readings:
-                        readings[ref] = source_value_spans(sources[ref], measured_only=True, include_units=True)
-                    if _reported_pair(readings[ref], point, series):
-                        kept.append({**point, "evidence_ids": [ref]})
-                        break
-            if len(kept) != len(points):
-                notices.append(("invalid_curve_point", "部分坐标无法按原报单位在同一句正文中唯一配对，已移除。表格坐标另按原格核对。",
-                                {"collection": "series_sets", "record": series}))
-            member["data_points"] = kept or None
+            for ref in refs:
+                if sources[ref]["origin"] != "text":
+                    continue
+                if ref not in readings:
+                    readings[ref] = source_value_spans(sources[ref], measured_only=True, include_units=True)
+                if _reported_pair(readings[ref], point, series):
+                    kept.append({**point, "evidence_ids": [ref]})
+                    break
+            else:
+                notices.append(("invalid_curve_point", "坐标无法按原报单位在同一句正文中唯一配对，已移除。表格坐标另按原格核对。",
+                                {"collection": "series_sets", "record": {**series, "evidence_ids": refs}}))
+        member["data_points"] = kept or None
 
 
 def _reported_pair(spans, point, series):

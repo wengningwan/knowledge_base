@@ -92,9 +92,10 @@
 | --- | --- |
 | `series_sets` | 保留正式曲线组。一幅图可对应多个实验和曲线组，非曲线图可单独保留证据。纯表格曲线无需绑定图组。 |
 | `series_sets[].series_set_id`、`run_id`、`series_kind`、`source`、`evidence_ids` | 保留曲线组编号、对应实验、曲线类别、来源和证据。与图组核实关联的曲线在 `evidence_ids` 中包含该组锚点。图号仅供核对，正式关联以同版图组登记的实验和曲线编号为准。 |
-| `series_sets[].x`、`y`、`analysis_method`、`temperature` | 保留横纵轴的量、符号、单位和适用的计算表达式、取值定义、分析方法及共同条件。各字段按自身证据定位，无法确认的轴留空。 |
+| `series_sets[].x`、`y`、`analysis_method`、`temperature` | 保留横纵轴的量、符号、单位和适用的计算表达式、取值定义、分析方法及共同条件。联合读取做法与结果时，轴字段可另引同一子实验的方法段。轴值缺少依据或单位冲突时单独待核，已核实的图组关联保留。 |
 | `series_sets[].field_evidence` | 字段依据来自插图解释时，`source_type` 为 `figure_analysis`。修改或删除参数值后，工作台和下载结果均移除该字段失效的证据关联。改图号保留原图组，点选已改的轴参数时，工作台按修改前的值和对应字段证据定位原文。 |
-| `series_sets[].series_members[]`、`series_sets[].source.data_availability` | 保留每条曲线的样品、物质、分支、明确的分组条件和 `data_points`。正文坐标须能按两轴的原报单位在同一句中唯一配对，表格坐标按原格核对。仅凭图片确认曲线时，`data_points` 为 `null`，数据可用性为 `figure_only_not_digitized`，不估读坐标。 |
+| `series_sets[].series_members[]` | 保留每条曲线的样品、物质、分支、明确的分组条件和 `data_points`。坐标只取本子实验的结果出处。正文坐标须能按两轴的原报单位在同一句中唯一配对，表格坐标按原格核对。没有可核实的点时填 `null`，不从图中估读。 |
+| `series_sets[].source.data_availability` | 程序在复核后按曲线组计算。任一成员保留原报点时为 `reported_points`。没有点时，曲线组直接引用图组证据为 `figure_only_not_digitized`，缺少这类证据为 `not_reported`。图号本身不能证明有图证。 |
 | `series_sets[].x_axis_reported_in_figure`、`x_axis_described_in_text_and_model`、`axis_consistency_status` | 保留。图轴与正文有冲突时分别记录原文定义，标为待核对。 |
 
 ## 观测与结果
@@ -121,6 +122,8 @@
 | `validation_issues` | 保留问题编号、严重级别、类别和具体说明。说明原文冲突的两处写法及位置。 |
 | `validation_issues[].record_id`、`record_ids` | 受影响记录统一使用 `record_ids`，单条记录也写作列表。 |
 | `validation_issues[].issue_type`、`evidence_ids`、`message` | 图组的读图缺口（`unread_figure_image`）、归属不明（`unassigned_figure`）和实验曲线缺口（`unresolved_figure_result`）分别记录原因。已定位图组的疑点通过 `evidence_ids` 引用锚点。曲线无法与图组核实时保留已有出处。 |
+
+曲线候选有格式错误时，按 `message` 中的批次、集合和序号回查响应。诊断给出首个格式错误的字段路径和失败规则。若首个错误是模型误填程序计算的 `source.data_availability`，路径指向该字段。未知属性只定位到所属对象。
 
 ## 整理情况
 

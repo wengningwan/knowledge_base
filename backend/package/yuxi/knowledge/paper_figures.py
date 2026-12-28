@@ -61,9 +61,14 @@ def _parsed_groups(
     captions = defaultdict(list)
     for unit in units:
         if unit.kind == "figure_caption":
-            for span in unit.ranges:
-                if block := sources[refs[span]].get("block_id"):
-                    captions[block].append(span)
+            # 同一双语单元可能来自一个或两个解析块，每个块只计一次。
+            blocks = {sources[refs[span]].get("block_id") for span in unit.ranges}
+            for block in blocks - {None}:
+                captions[block].append(unit)
+    for matches in captions.values():
+        if len(matches) > 1:
+            for match in matches:
+                match.warnings.append("ambiguous_caption")
 
     required = defaultdict(set)
     combined = []
@@ -78,9 +83,10 @@ def _parsed_groups(
                 if len(matches) != 1:
                     unit.warnings.append("ambiguous_caption")
                     continue
-                caption = matches[0]
-                required[span].add(caption)
-                required[caption].add(span)
+                caption = matches[0].ranges
+                required[span].update(caption)
+                for part in caption:
+                    required[part].add(span)
                 if len(unit.ranges) == 1:
                     target = caption
         if target and target == previous_target and not markdown[combined[-1].ranges[-1][1]:unit.ranges[0][0]].strip():

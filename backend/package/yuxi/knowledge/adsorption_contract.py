@@ -9,12 +9,13 @@ from copy import deepcopy
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from importlib.resources import files
+from itertools import pairwise
 
 from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v28"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v29"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -49,6 +50,7 @@ _REFERENCE_ALIASES = {
 }
 _TYPED_REFERENCES = set(REGISTRIES.values()) | {"document_id", "intermediate_id"}
 _INDEPENDENT_MEMBERS = {"observations": "results", "synthesis_routes": "operations", "series_sets": "series_members"}
+_SERIES_DEFINITIONS = ("paper_series", "paper_series_source")
 type Notice = tuple[str, str] | tuple[str, str, dict]
 type RecordPosition = tuple[str, int]
 
@@ -401,11 +403,13 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                         fields_to_add = {**fields_to_add, "field_sources": field_sources}
                     if omitted or fields_to_add:
                         optional = omitted | ({"source"} if name == "paper_series" else set())
+                        # 闭合曲线对象由额外属性规则拒绝派生字段，开放对象仍需逐项禁填。
+                        closed_series = name in _SERIES_DEFINITIONS and shape.get("additionalProperties") is False
                         shape = {
                             **shape,
                             "properties": {
                                 **{key: field for key, field in shape["properties"].items() if key not in omitted},
-                                **dict.fromkeys(omitted, False),
+                                **({} if closed_series else dict.fromkeys(omitted, False)),
                                 **fields_to_add,
                             },
                             "required": [key for key in shape.get("required", []) if key not in optional],
@@ -502,7 +506,8 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                     valid = [binding for binding in item["curve_bindings"]
                              if curve_validator.is_valid(binding) and not evidence_references(binding) - source_ids]
                     if len(valid) != len(item["curve_bindings"]):
-                        notices.append(("invalid_curve_binding", f"{location}的部分曲线绑定无效，继续核对原表。"))
+                        notices.append(("invalid_curve_binding", f"{location}的部分曲线绑定无效，继续核对原表。",
+                                        _curve_notice_context(item, source_ids)))
                         item = {**item, "curve_bindings": valid}
             if entity_fields is not None and isinstance(item, dict) and item.keys() - entity_fields.keys():
                 item = {key: field for key, field in item.items() if key in entity_fields}
@@ -517,20 +522,24 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                                 {"collection": name, "record": item}))
                 item = {key: field for key, field in item.items() if key != "author_interpretation"}
             if name == "series_sets" and isinstance(item, dict):
-                item = dict(item)
-                for key in ("x", "y", "x_axis_reported_in_figure", "x_axis_described_in_text_and_model"):
-                    axis = item.get(key)
-                    if isinstance(axis, dict) and "unit" not in axis:
-                        item[key] = {**axis, "unit": None}
-                for member in item["series_members"] if isinstance(item.get("series_members"), list) else ():
+                members = item.get("series_members")
+                for member_index, member in enumerate(members if isinstance(members, list) else (), 1):
                     if not isinstance(member, dict) or not isinstance(member.get("data_points"), list):
                         continue
                     points = member["data_points"]
-                    kept = [point for point in points if point_validator.is_valid(point)
-                            and not evidence_references(point) - source_ids]
+                    kept = []
+                    first_error = None
+                    for point_index, point in enumerate(points, 1):
+                        error = next(point_validator.iter_errors(point), None)
+                        if error is None and not evidence_references(point) - source_ids:
+                            kept.append(point)
+                        elif error is not None and first_error is None:
+                            first_error = f"第 {point_index} 点{_shape_problem(error, schema)}"
                     if len(kept) != len(points):
-                        notices.append(("invalid_curve_point", f"{location}的部分坐标格式或出处错误。"))
-                    member["data_points"] = kept or None
+                        position = f"{location}的 series_members 第 {member_index} 项 data_points"
+                        notices.append(("invalid_curve_point", f"{position} {first_error or '部分坐标出处错误'}。",
+                                        _curve_notice_context(item, source_ids)))
+                        member["data_points"] = kept or None
             if child_field and isinstance(item, dict) and isinstance(item.get(child_field), list):
                 if validator.is_valid({**item, child_field: []}):
                     kept = []
@@ -554,15 +563,16 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                                         qualifiers[key] = param["raw_text"]
                                 if qualifiers:
                                     member = {**member, "conditions": {**conditions, **qualifiers}}
-                        if validator.is_valid({**item, child_field: [member]}) and not (
-                            evidence_references(member) - source_ids
-                        ):
+                        entry = {**item, child_field: [member]}
+                        error = next(validator.iter_errors(entry), None)
+                        if error is None and not evidence_references(member) - source_ids:
                             kept.append(member)
                             member_positions.append(member_index - 1)
                         else:
+                            reason = _shape_problem(error, schema) if error is not None else "出处错误"
                             notices.append((
-                                "invalid_member", f"{location}的 {child_field} 第 {member_index} 项格式或出处错误。",
-                                {"collection": name, "record": {**item, child_field: [member]}},
+                                "invalid_member", f"{location}的 {child_field} 第 {member_index} 项{reason}。",
+                                {"collection": name, "record": entry},
                             ))
                     if name == "observations":
                         member_refs = {
@@ -584,8 +594,9 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                     item = _scoped_run_detail(item, allowed)
                     if not item:
                         continue
-            if not validator.is_valid(item):
-                notices.append(("invalid_record_shape", f"{location}缺少字段、含多余字段或类型错误。",
+            error = next(validator.iter_errors(item), None)
+            if error is not None:
+                notices.append(("invalid_record_shape", f"{location}{_shape_problem(error, schema)}。",
                                 {"collection": name, "record": item}))
             elif evidence_references(item) - source_ids:
                 notices.append(("invalid_evidence_reference", f"{location}引用了无法定位的原文块。",
@@ -618,6 +629,30 @@ def filter_stage_records(value: dict, schema: dict, stage: str, source_ids: set[
                 if submissions is not None and name != "observations":
                     submissions.links[submission_batch, name, index - 1] = item
     return result, notices
+
+
+def _curve_notice_context(item, source_ids):
+    """父记录尚未校验，疑点只关联原表或曲线在本批可见的直接出处。"""
+    refs = item.get("evidence_ids")
+    visible = [ref for ref in refs if isinstance(ref, str) and ref in source_ids] if isinstance(refs, list) else []
+    return {"record": {"evidence_ids": visible}}
+
+
+def _shape_problem(error, schema):
+    """只从契约取字段名，实例路径和异常文本可能含模型提交的任意键值。"""
+    fields = [key for step, key in pairwise(error.schema_path) if step == "properties"]
+    if error.validator == "required":
+        fields.append(next(key for key in error.validator_value if key not in error.instance))
+    elif error.validator == "additionalProperties":
+        for name in _SERIES_DEFINITIONS:
+            if error.schema != schema["$defs"].get(name):
+                continue
+            allowed = error.schema["properties"]
+            for key in output_schema()["$defs"][name]["properties"]:
+                if key not in allowed and key in error.instance:
+                    fields.append(key)
+                    break
+    return f"格式错误（{'.'.join(fields) or '$'}，{error.validator or '禁填'}）"
 
 
 def _scoped_run_detail(item, allowed):

@@ -289,15 +289,18 @@ _RESULT_RULES = (
     "实验级曲线成员的 sample_state_id 填 null。每组可识别的曲线均登记 series_sets，只有图片时不估读坐标。"
     "对 catalog.experiments 每个子实验的 figure_groups 逐组返回一条 figure_results，原样填写 anchor 和 run_id。"
     "series_set_ids 列出本批该实验该图全部曲线，每条曲线 evidence_ids 须直接引用这组图的图片、图注或对应正文，"
-    "每项至少填一个 series_members。其他出处限本实验的结果范围。每条曲线只属于一组图。纯表格曲线不列入 figure_results。"
+    "每项至少填一个 series_members。每条曲线只属于一组图。纯表格曲线不列入 figure_results。"
+    "曲线、成员、坐标及 curve_bindings 的原表和关联依据均限本子实验的结果 evidence_ids 及其原文片段。"
+    "轴出处写在轴内 evidence_ids 或曲线 field_sources，路径须指向实填字段，如 /x/range，引文保留量名、原值和单位。"
     "未提取时返回空数组并在 reason 说明原因。部分提取也要在 reason 说明缺口，完整时省略 reason。"
     "data_points 只填同一正文语句明确配对的两个原报数值，纯图填 null，原表坐标只用 curve_bindings。"
     "通过 evidence_attributions 按实际原文区分本文研究、引用研究、混合或无法判定的出处。"
     + _GROUNDED_RESULT_RULES + _EXTRACTION_TABLE_RULES
 )
-_RESULT_PROMPT = "数表按本实验的实际列用途提交映射。" + _RESULT_RULES
+_RESULT_PROMPT = "数表按本实验的实际列用途提交映射。轴也只引用本子实验结果出处。" + _RESULT_RULES
 _JOINT_PROMPT = (
     "本次同时读取做法和结果。experiment_runs 只用 method_evidence_ids，数表可引用本子项做法或结果出处。"
+    "曲线中只有轴字段可另引本子实验 method_evidence_ids 及其原文片段。做法不能证明归图或坐标。"
     "观测及其他结果字段仅引用 evidence_ids。共用条件与各组条件分别记录，单个测点的条件不得扩展到全组。"
     + _METHOD_RULES + _RESULT_RULES
 )
@@ -742,9 +745,10 @@ async def extract_paper_record(
             item["provenance_scope"] = "mixed"
         elif values:
             item["provenance_scope"] = next(iter(values))
-    run_details, non_results, figure_results = [], {}, []
+    run_details, non_results, figure_results, curve_scopes = [], {}, [], {}
     for (kind, _, _, group_index), (answer, _) in zip(jobs, answers, strict=True):
         if kind in {"results", "joint"}:
+            curve_scopes.update(answer.pop("curve_scopes"))
             series = answer.pop("series_sets")
             result_mappings = answer.pop("table_mappings")
             series_ids = {item["series_set_id"]: f"series:experiment:{group_index + 1}:{index}"
@@ -793,7 +797,7 @@ async def extract_paper_record(
         end = source["end_char"]
         source["_next_text"] = whitespace.match(markdown, end).end()
     writer, final_notices, covered_tables, table_gaps = materialize_paper(
-        record, sources, mappings, run_details, submissions,
+        record, sources, mappings, run_details, submissions, curve_scopes,
     )
     final, measurements, restatements = writer.final, writer.measurements, writer.restatements
     first_cells = writer.inventory
@@ -1900,13 +1904,12 @@ def review_changes(context, answer, decisions, sources, adjudicated):
     return changes, columns
 
 
-def materialize_paper(raw, sources, mappings, run_details, submissions):
+def materialize_paper(raw, sources, mappings, run_details, submissions, curve_scopes):
     """首轮和复核共用写入器，原始提交仍按成员位置保留。"""
     record, notices = deepcopy(raw), []
     runs = {run["run_id"]: run for run in record["experiment_runs"]}
     for series in record["series_sets"]:
-        source = series.setdefault("source", {})
-        source["data_availability"] = "figure_only_not_digitized" if source.get("figure") else "not_reported"
+        series.setdefault("source", {})
         run = runs.get(series["run_id"])
         for member in series["series_members"]:
             if run:
@@ -1915,17 +1918,13 @@ def materialize_paper(raw, sources, mappings, run_details, submissions):
                     uid = member.get(field)
                     if uid and uid not in run[name] and any(row[REGISTRIES[target]] == uid for row in record[target]):
                         run[name].append(uid)
-            if member.get("data_points"):
-                series["source"]["data_availability"] = "reported_points"
-            else:
-                member["data_points"] = None
     for obs in record["observations"]:
         for index, member in enumerate(obs.get("results", ())):
             member["_member_index"] = index
     bind_sample_baselines(record, sources, notices)
     observations = record["observations"]
     record["observations"] = []
-    writer = ReviewWriter(record, {}, {}, sources, notices, submissions)
+    writer = ReviewWriter(record, {}, {}, sources, notices, submissions, curve_scopes)
     covered, gaps = set(), []
     writer.extract(observations, mappings, run_details, covered, gaps)
     filter_record_references(record, notices)
@@ -2079,7 +2078,7 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
     catalog = payload["catalog"]
     scoped_refs = {}
     if stage.startswith(("methods-", "results-", "joint-", "audit-")):
-        # 清单只用于调度，模型可将同批实见出处明确关联多个子实验。
+        # 普通记录可共享同批实见出处，曲线另按子实验和引用位置核对。
         scoped_refs = {run["run_id"]: source_ids for run in catalog["experiments"]}
         bind_declared_runs(value, scoped_refs)
     result, notices = filter_stage_records(
@@ -2148,6 +2147,11 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
             item["observation_id"] for item in result.get("observations", ())
             if item.get("run_id") in planned_ids and evidence_references(item) <= scoped_refs[item["run_id"]]
         )
+        if joint or stage.startswith("results-"):
+            # 须先排除越界曲线，防止表格绑定中的原编号碰巧命中重编后的另一条曲线。
+            curve_scopes = prepare_figure_results(
+                catalog["experiments"], value, result, sources, notices, source_ids=source_ids, joint=joint,
+            )
         scoped_series = {item["series_set_id"] for item in result.get("series_sets", catalog.get("series", ()))
                          if item["run_id"] in planned_ids and evidence_references(item) <= scoped_refs[item["run_id"]]}
         scoped_records = scoped_observations + Counter(planned_ids) + Counter(scoped_series)
@@ -2205,11 +2209,11 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
                     kept.append(item)
             result[collection] = kept
         if joint or stage.startswith("results-"):
-            prepare_figure_results(catalog["experiments"], value, result, sources, notices)
             if not any(rows for field, rows in result.items()
                        if field not in {"experiment_runs", "evidence_attributions", "figure_results"}):
                 notices.append(("empty_experiment_results", f"{catalog['main_experiment']} 尚未提取到结果。",
                                 {"evidence_id": payload["sources"][0]["evidence_id"]}))
+            result["curve_scopes"] = curve_scopes
     return result, notices
 
 

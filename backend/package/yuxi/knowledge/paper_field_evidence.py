@@ -9,10 +9,17 @@ from html import unescape
 
 from yuxi.knowledge.adsorption_contract import REGISTRIES, Notice, field_pointer
 from yuxi.knowledge.adsorption_review import Measurement
-from yuxi.knowledge.paper_grounding import is_reported_unit, reported_field_quantity_matches, same_reported_unit
+from yuxi.knowledge.paper_grounding import (
+    is_reported_unit,
+    reported_field_quantity_matches,
+    same_reported_unit,
+    source_value_spans,
+)
 from yuxi.knowledge.paper_observation_merge import grounded_observation_members
 from yuxi.knowledge.structure_tables import table_grid
 from yuxi.knowledge.table_observations import read_reported_quantity
+
+SERIES_AXES = ("x", "y", "x_axis_reported_in_figure", "x_axis_described_in_text_and_model")
 
 _INTERNAL = {
     "evidence_ids", "field_evidence", "field_sources", "source_cell", "source_text", "source_aliases",
@@ -132,6 +139,7 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                 links[path] = derived[id(value)]
                 continue
             name = parts[-1]
+            axis = item[parts[0]] if collection == "series_sets" and parts[0] in SERIES_AXES else None
             specialized = len(parts) == 1 and collection == "observations" and name in _OBSERVATION_LABELS
             quantity = _field_quantity(name, value)
             literals = _literals(name, quantity, names)
@@ -149,7 +157,8 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
             located = []
             for hint in hints[path]:
                 ref = hint["evidence_id"]
-                if ref not in scoped_refs:
+                # 曲线的字段路径及引用范围已按子实验核过，轴提示可单独给出做法引文。
+                if not axis and ref not in scoped_refs:
                     continue
                 text, quote = sources[ref]["quote"], hint["quote"].strip()
                 if "row" in hint:
@@ -160,39 +169,47 @@ def bind_paper_field_evidence(record: dict, sources: dict, measurements: dict[st
                     if not grid or not 0 <= pos[0] < len(grid.rows) or not 0 <= pos[1] < len(grid.rows[pos[0]]):
                         continue
                     cell = text[slice(*grid.rows[pos[0]][pos[1]])]
-                    if quote and _contains(cell, quote):
+                    if quote and _contains(cell, quote) and (not axis or
+                            _axis_support(cell, axis, name) and _axis_support(quote, axis, name)):
                         located.append((ref, pos))
                 elif quote and text.count(quote) == 1:
                     start = text.index(quote)
-                    if table_grid(text, 0, len(text)) is None:
+                    if table_grid(text, 0, len(text)) is not None:
+                        continue
+                    if axis:
+                        span = _statement_span(text, literals, (), axis=axis, field=name, quote=quote)
+                        if span:
+                            located.append((excerpt(ref, *span), None))
+                    else:
                         located.append((excerpt(ref, start, start + len(quote)), None))
-            if not located:
+            if not located and not (axis and hints[path]):
                 for ref in scoped_refs:
                     text = sources[ref]["quote"]
                     if sources[ref]["origin"] == "table":
                         if ref not in tables:
                             tables[ref] = table_grid(text, 0, len(text))
                         if grid := tables[ref]:
-                            matching = _table_matches(text, grid, quantity, literals, labels, exact_rows[ref])
+                            matching = _table_matches(text, grid, quantity, literals, labels, exact_rows[ref],
+                                                      axis=axis, field=name)
                             if len(matching) == 1:
                                 located.append((ref, matching[0]))
                             continue
-                    if span := _statement_span(text, literals, labels, quantity):
+                    if span := _statement_span(text, literals, labels, quantity, axis=axis, field=name):
                         located.append((excerpt(ref, *span), None))
             if located:
                 cells = {ref: list(pos) for ref, pos in located if pos is not None}
                 links[path] = {"evidence_ids": list(dict.fromkeys(ref for ref, _ in located))}
                 if cells:
                     links[path]["table_cells"] = cells
-            elif collection == "series_sets":
+            elif collection == "series_sets" and not (axis and hints[path]):
                 figure_refs = [
                     ref for ref in scoped_refs if _figure_field_support(sources[ref], parts, literals, item)
                 ]
                 if figure_refs:
                     links[path] = {"evidence_ids": figure_refs, "source_type": "figure_analysis"}
 
-        if collection == "series_sets" and item["source"]["data_availability"] == "figure_only_not_digitized":
-            _check_figure_units(item, links, sources, notices)
+        if collection == "series_sets":
+            _check_figure_units(item, links, sources, notices, hints)
         if links:
             item["field_evidence"] = links
         if collection in {"sample_batches", "sample_states", "experiment_runs"}:
@@ -301,11 +318,10 @@ def _field_quantity(name, value):
     return value
 
 
-def _check_figure_units(series, links, sources, notices):
-    """核对模型申报的轴单位，不从图像分析补写字段。"""
+def _check_figure_units(series, links, sources, notices, hints):
+    """核对轴单位与读图线索，未能定位的字段单独待核。"""
     for direction, title in (("x", "横轴"), ("y", "纵轴")):
         axis = series[direction]
-        path = field_pointer(direction, "unit")
         reported = []
         quantity = axis.get("quantity") or axis.get("symbol")
         for ref in dict.fromkeys([*axis.get("evidence_ids", ()), *series["evidence_ids"]]):
@@ -316,7 +332,7 @@ def _check_figure_units(series, links, sources, notices):
             units = []
             for panel, text in re.findall(rf"^(?:子图 (\d+) )?{title} (.+)$", analysis, re.M):
                 unit = re.search(r"[（(]([^()（）]+)[）)]\s*$", text)
-                if unit and is_reported_unit(unit[1].strip()) and _contains(text, quantity, label=True):
+                if unit and is_reported_unit(unit[1].strip()) and _axis_label(text[:unit.start()], quantity):
                     units.append((panel, unit[1].strip()))
             if units and {panel for panel, _ in units} == panels:
                 reported.extend((ref, unit) for _, unit in units)
@@ -325,15 +341,25 @@ def _check_figure_units(series, links, sources, notices):
             if not current:
                 continue
             if same_reported_unit(current, reported[0][1]):
-                key = field_pointer(direction, "unit_raw") if axis.get("unit_raw") else path
-                figures = list(dict.fromkeys(ref for ref, _ in reported))
-                links.setdefault(key, {"evidence_ids": figures, "source_type": "figure_analysis"})
+                allowed = axis.get("evidence_ids", series["evidence_ids"])
+                figures = list(dict.fromkeys(ref for ref, _ in reported if ref in allowed))
+                for field in ("unit", "unit_raw"):
+                    key = field_pointer(direction, field)
+                    if figures and not hints[key] and axis.get(field) and same_reported_unit(axis[field], current):
+                        links.setdefault(key, {"evidence_ids": figures, "source_type": "figure_analysis"})
             else:
                 notices.append(("figure_unit_conflict", f"{title}单位与图像识别结果不一致，请核对原图。",
                                 {"collection": "series_sets", "record": series}))
-        if current and path not in links and field_pointer(direction, "unit_raw") not in links:
-            notices.append(("unverified_figure_unit", f"{title}单位暂未逐项定位，保留原报单位待核。",
-                            {"collection": "series_sets", "record": series}))
+    for direction in SERIES_AXES:
+        axis = series.get(direction, {})
+        for field, value in axis.items():
+            path = field_pointer(direction, field)
+            if field == "evidence_ids" or value is None or path in links:
+                continue
+            refs = [hint["evidence_id"] for hint in hints[path]] or axis.get("evidence_ids", series["evidence_ids"])
+            kind = "unverified_figure_unit" if field in {"unit", "unit_raw"} else "unverified_axis_field"
+            notices.append((kind, f"轴字段 {path} 未能按原文字面、物理量和单位核实，请核对出处。",
+                            {"collection": "series_sets", "record": {**series, "evidence_ids": refs}}))
 
 
 def _figure_field_support(source, parts, literals, series):
@@ -350,36 +376,37 @@ def _figure_field_support(source, parts, literals, series):
     if not label or parts[-1] not in {"quantity", "unit", "unit_raw", "symbol", "label"}:
         return False
     if parts[-1] in {"unit", "unit_raw"} and parts[0] != "series_members":
-        if parts[0] in {"x", "y"} and re.search(r"^(?:子图 \d+ )?(?:横轴|纵轴) ", analysis, re.M) and (
-            series["source"]["data_availability"] == "figure_only_not_digitized"
-        ):
+        if parts[0] in {"x", "y"} and re.search(r"^(?:子图 \d+ )?(?:横轴|纵轴) ", analysis, re.M):
             return False
-        axis = series[parts[0]]
-        if not (quantity := axis.get("quantity") or axis.get("symbol")):
-            return False
-        literals = [quantity, *literals]
+        return any(re.search(label, line, re.I) and _axis_support(line, series[parts[0]], parts[-1])
+                   for line in analysis.splitlines())
     return any(re.search(label, line, re.I) and all(_contains(line, literal, label=True) for literal in literals)
                for line in analysis.splitlines())
 
 
-def _statement_span(text, literals, names, value=None):
+def _statement_span(text, literals, names, value=None, *, axis=None, field=None, quote=""):
     """只在同一原文分句中匹配指标和字面值，同值歧义留待核对。"""
     start, spans = 0, []
     boundaries = [*re.finditer(r"[。！？；;\n]+|(?<=[.!?])\s+(?=[A-Z])", text), re.search(r"$", text)]
     for boundary in boundaries:
         end = boundary.start()
         statement = text[start:end]
-        if ((not names or any(_contains(statement, name, label=True) for name in names))
-            and all(_contains(statement, val) for val in literals)
-            and (not isinstance(value, dict) or reported_field_quantity_matches(value, statement))):
+        if axis:
+            if _axis_support(statement, axis, field) and (
+                not quote or quote.rstrip("。！？；;") in statement and _axis_support(quote, axis, field)
+            ):
+                spans.append((start, end))
+        elif ((not names or any(_contains(statement, name, label=True) for name in names))
+              and all(_contains(statement, val) for val in literals)
+              and (not isinstance(value, dict) or reported_field_quantity_matches(value, statement))):
             spans.append((start, end))
         start = boundary.end()
     return spans[0] if len(spans) == 1 else None
 
 
-def _table_matches(text, grid, value, literals, names, rows):
+def _table_matches(text, grid, value, literals, names, rows, *, axis=None, field=None):
     """仅接受同行限制内、名称和原值共同指向的单个逻辑格。"""
-    if grid is None or not grid.rows or not names:
+    if grid is None or not grid.rows or not (names or axis):
         return []
     matches = []
     for row in rows or range(grid.header_rows, len(grid.rows)):
@@ -389,6 +416,10 @@ def _table_matches(text, grid, value, literals, names, rows):
                 header_positions.append(grid.rows[row][0])
             headers = [text[left:right] for left, right in header_positions]
             cell = text[start:end]
+            if axis:
+                if grid.origins[row][col] == (row, col) and _axis_support(cell, axis, field):
+                    matches.append((row, col))
+                continue
             labels = [name for name in names if any(_contains(header, name, label=True) for header in headers)]
             if (grid.origins[row][col] != (row, col) or not all(_contains(cell, literal) for literal in literals)
                 or not labels or isinstance(value, dict) and not any(
@@ -397,6 +428,59 @@ def _table_matches(text, grid, value, literals, names, rows):
                 continue
             matches.append((row, col))
     return matches
+
+
+def _axis_support(text, axis, field):
+    """在同一分句核对物理量、原报范围或上限及其单位。"""
+    value = axis[field]
+    if field in {"quantity", "symbol", "loading_definition"}:
+        return _contains(text, value, label=True)
+    quantity = axis.get("quantity") or axis.get("symbol")
+    unit = axis.get("unit_raw") or axis["unit"]
+    if not quantity or (field == "unit" and not same_reported_unit(value, unit)):
+        return False
+    for clause in re.split(r"[，,]", text):
+        if not _contains(clause, quantity, label=True):
+            continue
+        if field in {"unit", "unit_raw"}:
+            for token in re.finditer(r"[（(]([^()（）]+)[）)]", clause):
+                if same_reported_unit(unit, token[1]) and _axis_label(clause[:token.start()], quantity):
+                    return True
+        previous = 0
+        for span in source_value_spans({"origin": "text", "quote": clause}, include_units=True):
+            reading = span["quantity"]
+            context = clause[previous:span["start"]]
+            previous = span["end"]
+            label = _axis_label(context, quantity)
+            if not label or not same_reported_unit(reading["unit_raw"], unit):
+                continue
+            if field == "range":
+                if (reading["kind"] == "range" and not reading.get("operator")
+                        and [reading["minimum"], reading["maximum"]] == value):
+                    return True
+            elif field == "maximum":
+                operator = reading.get("operator")
+                if reading.get("maximum") == value and not operator:
+                    return True
+                if (reading.get("value") == value and "uncertainty" not in reading
+                        and (operator in {"<", "≤"} or not operator and (label[1] or label[2]))):
+                    return True
+            elif field == "expression":
+                if _contains(span["raw_text"], value):
+                    return True
+            else:
+                return True
+    return False
+
+
+def _axis_label(prefix, quantity):
+    """仅接受紧邻原值或括注单位的量名，保留明示上限的修饰词。"""
+    name = re.escape(quantity.replace("_", " ").strip())
+    return re.search(
+        rf"(?<![A-Za-z0-9_])(最大|maximum\s+)?{name}(?![A-Za-z0-9_])\s*"
+        r"(上限|最大值|maximum)?\s*(?:范围|range)?\s*(?:为|是|从|is|of|from|[:：=])?\s*$",
+        prefix, re.I,
+    )
 
 
 def _contains(text, term, *, label=False):

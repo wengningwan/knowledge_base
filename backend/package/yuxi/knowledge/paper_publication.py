@@ -20,7 +20,7 @@ from yuxi.knowledge.table_observations import read_reported_quantity, table_colu
 class ReviewWriter:
     """所有阶段共用原格展开、正文定位、引用检查和字段回读。"""
 
-    def __init__(self, final, measurements, restatements, sources, notices, submissions):
+    def __init__(self, final, measurements, restatements, sources, notices, submissions, curve_scopes):
         """建立正式目录和本轮写入凭据。"""
         self.final, self.measurements = final, measurements
         self.restatements, self.sources, self.notices = restatements, sources, notices
@@ -31,6 +31,7 @@ class ReviewWriter:
         self.pending_mappings = defaultdict(dict)
         self.resolved_cells = set()
         self.curves = {}
+        self.curve_scopes = curve_scopes
         self.failures = {}
         self.expected = defaultdict(list)
         self.verdicts = {}
@@ -968,6 +969,19 @@ class ReviewWriter:
     def _table(self, key, mapping, mappings, covered, gaps):
         """按模型指定行列读取原格，只替换本次成功写入的坐标。"""
         ref, run_id = mapping["evidence_ids"][0], mapping["run_id"]
+        # 复核可能重新提交或继承绑定，仍以曲线原结果批的出处为限。
+        if bindings := mapping.get("curve_bindings"):
+            curve_scope = self.curve_scopes.get(run_id, set())
+            kept = []
+            for binding in bindings:
+                refs = [ref, *binding.get("evidence_ids", ())]
+                if set(refs) - curve_scope:
+                    self.notices.append(("unverified_curve_binding", "曲线原表或关联依据超出本子实验结果范围，保留原格。",
+                                         {"record": {"run_id": run_id, "evidence_ids": refs}}))
+                else:
+                    kept.append(binding)
+            mapping["curve_bindings"] = kept
+
         rows, headers = self._grid(ref)
         run = self.runs.get(run_id)
         selected = mapping.get("result_rows", list(rows))
@@ -1219,7 +1233,6 @@ class ReviewWriter:
         if point not in points:
             points.append(point)
         member["data_points"] = points
-        series["source"]["data_availability"] = "reported_points"
         series["evidence_ids"] = list(dict.fromkeys([*series["evidence_ids"], ref, *binding.get("evidence_ids", ())]))
         self._expect(key, obs, {"series_set_id": series["series_set_id"]}, row=row, column=binding["y_column"])
         self._expect(key, member, {"data_points": [point]}, row=row, column=binding["y_column"])
