@@ -6,8 +6,20 @@ from collections import Counter, defaultdict
 from yuxi.knowledge.adsorption_contract import evidence_references, field_pointer
 from yuxi.knowledge.paper_field_evidence import SERIES_AXES
 from yuxi.knowledge.paper_figures import PANEL_MARKER, figure_group_refs
-from yuxi.knowledge.paper_grounding import mentions_reported_subject, same_reported_unit, source_value_spans
-from yuxi.knowledge.paper_sources import compact_source, figure_label_matches, reported_sample_names
+from yuxi.knowledge.paper_grounding import (
+    mentions_reported_subject,
+    reviewed_readings,
+    same_observation_reading,
+    same_reported_unit,
+    source_value_spans,
+)
+from yuxi.knowledge.paper_sources import (
+    compact_source,
+    figure_label_matches,
+    normalize_figure_label,
+    reported_figure_ids,
+    reported_sample_names,
+)
 
 
 def validate_figure_rows(experiments, submitted, rows):
@@ -262,35 +274,90 @@ def _sample_names(materials):
 
 
 def _panel_conflict(series, panel, panels, names):
-    """用可核对的原编号、样品和条件排除矛盾，不据此自动认领系列。"""
-    possible = {panel["panel_id"]} if panel else set(panels)
-    figure = compact_source(series.get("source", {}).get("figure", ""))
-    figure = re.sub(r"(?<=\d)([a-z])$", r"(\1)", figure)
-    markers = set(PANEL_MARKER.findall(figure))
-    labels = [member.get("label", "") for member in series["series_members"]]
-    subjects = [names.get(member["sample_state_id"], set()) for member in series["series_members"]]
-    conditions = [value for member in series["series_members"] for value in member.get("conditions", {}).values()]
-    if "temperature" in series:
-        conditions.append(series["temperature"])
-    readings = [value["raw_text"] for value in conditions]
-    by_condition = defaultdict(set)
-    matched = set()
+    """整图核对原编号，仅在本实验适用的同类分图间判断条件冲突。"""
+    applicable = {key for key, item in panels.items() if not item["run_ids"] or series["run_id"] in item["run_ids"]}
+    possible = applicable.copy()
+    if panel:
+        possible.intersection_update([panel["panel_id"]])
+    figure = normalize_figure_label(series.get("source", {}).get("figure", ""))
+    markers = set(PANEL_MARKER.findall(compact_source(figure)))
+    for number in reported_figure_ids(figure):
+        if suffix := re.search(r"(?<=\d)([a-z])$", number):
+            markers.add(f"({suffix[1]})")
+    # 只登记了其他实验的分图时，未定位系列仍可留在整图，除非原标记明确指向其他实验。
+    if not applicable:
+        return panel is not None or any(compact_source(item["locator"]) in markers for item in panels.values())
     for key, item in panels.items():
         locator = compact_source(item["locator"])
-        if markers and locator.startswith("("):
+        if markers and PANEL_MARKER.fullmatch(locator):
             if locator in markers:
                 possible.intersection_update([key])
             elif panel:
                 possible.discard(key)
-        if condition := item.get("condition"):
-            normalized = compact_source(condition)
-            by_condition[normalized].add(key)
-            if (any(normalized in subject for subject in subjects)
-                    or any(mentions_reported_subject(text, condition) for text in (*labels, *readings))):
-                matched.add(normalized)
-    for condition in matched:
-        possible.intersection_update(by_condition[condition])
-    return not possible
+    if not possible:
+        return True
+
+    samples, descriptions, quantities = _panel_conditions(panels, applicable, names)
+    members = series["series_members"]
+    labels = [member.get("label", "") for member in members]
+    values = [v["raw_text"] for member in members for v in member.get("conditions", {}).values()]
+    if "temperature" in series:
+        values.append(series["temperature"]["raw_text"])
+    # 样品、阶段和不同量纲可同时成立。只有同类条件能排除候选格。
+    for choices in (samples, descriptions):
+        candidates = possible.intersection(choices)
+        if not candidates or len(choices) < 2:
+            continue
+        if choices is samples:
+            for member in members:
+                aliases = names.get(member["sample_state_id"], set())
+                hits = {key for key, value in samples.items() if compact_source(value) in aliases}
+                if hits:
+                    candidates.intersection_update(hits)
+        for label in labels:
+            hits = {key for key, value in choices.items() if mentions_reported_subject(label, value)}
+            if hits:
+                candidates.intersection_update(hits)
+        # 全过程说明可同时提及多个阶段，只有完整条件值才指向具体阶段。
+        for raw in values:
+            hits = {key for key, value in choices.items() if compact_source(raw) == compact_source(value)}
+            if hits:
+                candidates.intersection_update(hits)
+        if not candidates:
+            return True
+    for choices in quantities:
+        candidates = possible.intersection(choices)
+        if not candidates or len(choices) < 2:
+            continue
+        for text in [*values, *labels]:
+            for reading in reviewed_readings(text):
+                hits = {key for key, value in choices.items() if same_observation_reading(reading, value)}
+                if hits:
+                    candidates.intersection_update(hits)
+        if not candidates:
+            return True
+    return False
+
+
+def _panel_conditions(panels, applicable, names):
+    """按登记样品、文字条件和报告单位划分可比较的分图。"""
+    samples, descriptions = {}, {}
+    quantities = defaultdict(dict)
+    for key in applicable:
+        if not (condition := panels[key].get("condition")):
+            continue
+        normalized = compact_source(condition)
+        if any(normalized in aliases for aliases in names.values()):
+            samples[key] = condition
+            continue
+        readings = reviewed_readings(condition)
+        if (len(readings) == 1 and (unit := readings[0]["unit_raw"])
+                and compact_source(readings[0]["raw_text"]) == normalized):
+            group = next((u for u in quantities if same_reported_unit(u, unit)), unit)
+            quantities[group][key] = readings[0]
+        else:
+            descriptions[key] = condition
+    return samples, descriptions, quantities.values()
 
 
 def _with_segments(refs, sources):

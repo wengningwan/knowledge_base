@@ -134,13 +134,19 @@ def reported_figure_ids(text: str) -> set[str]:
     return {compact_source(match[1]) for match in matches}
 
 
+def normalize_figure_label(label: str) -> str:
+    """将曲线来源中的裸图号转为与正文图号相同的写法。"""
+    label = unicodedata.normalize("NFKC", label)
+    if re.match(r"^\s*(?:[a-z]?\d|[ivxlcdm]+\b)", label, re.I):
+        return "Figure " + label
+    return label
+
+
 def figure_label_matches(label: str | None, location: str) -> bool:
     """核对曲线声明的单一图号，允许总图下的分图，拒绝多号及分图互换。"""
     if not label:
         return True
-    label = unicodedata.normalize("NFKC", label)
-    if re.match(r"^\s*(?:[a-z]?\d|[ivxlcdm]+\b)", label, re.I):
-        label = "Figure " + label
+    label = normalize_figure_label(label)
     if not _FIGURE_REFERENCE.search(label):
         return True
     numbers = reported_figure_ids(label)
