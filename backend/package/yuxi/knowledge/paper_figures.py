@@ -60,17 +60,17 @@ def figure_group_refs(group: dict) -> list[str]:
 
 
 def verified_panels(group, assignment, inputs):
-    """仅从清单实见的本图标记或位置与条件对应句登记绘图区。"""
-    panels = []
+    """按清单顺序核对分图出处，显示名不参与定位或编号。"""
+    panels = assignment.get("panels", ())
+    if len(panels) < 2:
+        return []
     markers = set()
-    positions = defaultdict(set)
+    positions = set()
     implicit_markers = False
-    position = re.compile(
-        r"[左右上下中](?:[左右上下中](?:图|角)?|列|行|图|侧|排|部|栏|面板|子图|分图)|第[一二三四五六七八九十\d]+[行列排]"
-        r"|(?:left|right|top|bottom|upper|lower|middle|center)\s*(?:panel|plot|row|column|left|right)"
-    )
-    sequence = re.compile(r"从上到下|自上而下|从左到右|自左向右|top[ -]?to[ -]?bottom|left[ -]?to[ -]?right")
-    for item in assignment.get("panels", ()):
+    locators = defaultdict(set)
+    for item in panels:
+        locators[item["evidence_id"]].add(_panel_text(item["locator"]))
+    for item in panels:
         ref = item["evidence_id"]
         if ref not in group["evidence_ids"] or set(item["run_ids"]) - set(assignment["run_ids"]):
             return []
@@ -81,17 +81,18 @@ def verified_panels(group, assignment, inputs):
         quote, locator = _panel_text(item["quote"]), _panel_text(item["locator"])
         condition = item.get("condition", "")
         text = next((value for value in map(_panel_text, texts) if quote in value), "")
-        if not text or not locator or locator not in quote:
+        if not text or not quote or not locator:
             return []
         quote_start = text.index(quote)
-        start = quote_start + quote.index(locator)
         end = quote_start + len(quote)
-        offset = start + len(locator)
+        start = text.find(locator, quote_start, end)
+        pattern = reported_subject_pattern(condition) if condition else None
         marked = PANEL_MARKER.fullmatch(locator)
         if marked:
-            prefix = text[:start]
-            if locator in markers:
+            if start < 0 or locator in markers:
                 return []
+            prefix = text[:start]
+            offset = start + len(locator)
             if not re.search(r"(?:子图|分图|面板|\b(?:subfigure|panel))\s*$", prefix):
                 # 没有分图称谓时只认连续字母标记，坐标和图例内的括号不提供布局依据。
                 if not PANEL_LABEL.fullmatch(locator) or re.search(
@@ -100,44 +101,47 @@ def verified_panels(group, assignment, inputs):
                     return []
                 implicit_markers = True
             markers.add(locator)
-            order = locator[1:-1].zfill(2)
             if boundary := PANEL_MARKER.search(text, offset, end):
                 end = boundary.start()
+            match = pattern.search(text, offset) if pattern else None
         else:
-            place = position.match(locator)
-            key = compact_source(condition)
-            if not place or not key:
+            subject = compact_source(condition)
+            key = compact_source(locator), subject
+            if not subject or key in positions or not pattern:
                 return []
-            if boundary := position.search(text, start + place.end(), end):
-                end = boundary.start()
-            # 同一位置只能凭「从上到下依次为…」等明确序列对应多个对象。
-            ordered = sequence.search(text, start + place.end(), end)
-            if ordered:
-                offset = max(offset, ordered.end())
-            seen = positions[compact_source(place[0])]
-            if key in seen or (seen and (not ordered or None in seen)):
-                return []
-            seen.add(key if ordered else None)
+            positions.add(key)
+            match = pattern.search(text, quote_start)
+            # 组合位置可以来自同图多处说明。仅在引文含原位置词时划定相邻格边界。
+            if start >= 0:
+                first = start
+                for other in locators[ref] - {locator}:
+                    before = text.find(other, quote_start, start)
+                    if before >= 0:
+                        first = min(first, before)
+                    after = text.find(other, start + len(locator), end)
+                    if after >= 0:
+                        end = after
+                if match and first < match.end() and match.start() < start:
+                    match = pattern.search(text, start)
         # 在真实原文上匹配，再限制命中的终点，避免截短引文制造样品名边界。
-        match = reported_subject_pattern(condition).search(text, offset) if condition else None
         if condition and (not match or match.end() > end):
             return []
-        if not marked:
-            order = (group["evidence_ids"].index(ref), match.start())
-        label = " · ".join(part.strip() for part in (item["locator"], item.get("condition")) if part)
-        panels.append((order, {**item, "label": label}))
-
-    if len(panels) < 2 or (markers and positions):
+        if match and match[0][0].isdigit() and re.search(r"\d\.$", text[:match.start()]):
+            return []
+        if not marked and match and re.search(r"(?:图例|\blegend\b)[^。\n;；]*$", text[:match.start()]):
+            return []
+    if markers and positions:
         return []
     if implicit_markers and markers != {f"({chr(ord('a') + i)})" for i in range(len(markers))}:
         return []
-    panels.sort(key=lambda pair: pair[0])
-    return [{**item, "panel_id": f"panel:{index}"} for index, (_, item) in enumerate(panels, 1)]
+    return [{**item, "panel_id": f"panel:{index}"} for index, item in enumerate(panels, 1)]
 
 
 def _panel_text(value: str) -> str:
     """规范排版字符，保留对象间的空白边界及读图字段的行界。"""
-    return re.sub(r"[^\S\n]+", " ", unicodedata.normalize("NFKC", value).casefold().replace("−", "-")).strip()
+    text = unicodedata.normalize("NFKC", value).casefold().replace("−", "-")
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
+    return re.sub(r"[^\S\n]+", " ", text).strip()
 
 
 def _parsed_groups(

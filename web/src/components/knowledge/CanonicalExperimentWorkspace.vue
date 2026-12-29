@@ -103,7 +103,6 @@
           <template v-if="view === 'curves' && activeFigure">
             <p v-if="activeFigure.assignment?.status === 'unassigned'">{{ activeFigure.assignment.reason }}</p>
             <div v-if="activeFigure.panels?.length > 1" class="options" aria-label="选择分图">
-              <button type="button" :aria-pressed="!activePanel" @click="choosePanel('')">整图</button>
               <button v-for="panel in activeFigure.panels" :key="panel.panel_id" type="button"
                 :aria-pressed="activePanel === panel" :title="panel.quote" @click="choosePanel(panel.panel_id)">
                 {{ panel.label }}

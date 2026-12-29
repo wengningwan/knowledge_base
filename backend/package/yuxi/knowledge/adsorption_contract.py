@@ -15,7 +15,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v32"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v33"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -217,9 +217,10 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                 "reason": {**nonempty_text, "pattern": "\\S"}, "evidence_ids": evidence_ids_ref,
                 "panels": {"type": "array", "items": {
                     "type": "object", "additionalProperties": False,
-                    "required": ["locator", "evidence_id", "quote", "run_ids"],
+                    "required": ["label", "locator", "evidence_id", "quote", "run_ids"],
                     "properties": {
-                        "locator": {**nonempty_text, "maxLength": 48},
+                        "label": {**nonempty_text, "pattern": "\\S"},
+                        "locator": nonempty_text,
                         "condition": {**nonempty_text, "maxLength": 80},
                         "evidence_id": record_id_ref, "quote": nonempty_text,
                         "run_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
@@ -233,6 +234,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
             "properties": {
                 "anchor": record_id_ref, "run_id": record_id_ref,
                 "series_set_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
+                "no_series": {"type": "boolean"},
                 "reason": {**nonempty_text, "pattern": "\\S"},
                 "panel_results": {"type": "array", "items": {
                     "type": "object", "additionalProperties": False,

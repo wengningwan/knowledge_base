@@ -25,7 +25,15 @@ def validate_figure_rows(experiments, submitted, rows):
         group, location = expected[pair]
         if pair in accepted:
             problems.append(f"{location} 重复申报。")
-        if not group.get("optional") and not row["series_set_ids"] and not row.get("reason"):
+        if "no_series" in row and (not group.get("optional") or row["series_set_ids"]):
+            problems.append(f"{location} 仅可选图组空报时可填写 no_series。")
+        elif row.get("no_series") and row.get("panel_results"):
+            problems.append(f"{location} 确认无系列时不能同时申报 panel_results。")
+        elif group.get("optional") and not row["series_set_ids"] and row.get("reason") and "no_series" not in row:
+            problems.append(f"{location} 请明确 no_series，确认无系列填 true，无法提取填 false。")
+        elif not row["series_set_ids"] and not row.get("reason") and (
+            not group.get("optional") or row.get("no_series") is False
+        ):
             problems.append(f"{location} 的 series_set_ids 为空，须在 reason 说明具体原因。")
         accepted[pair] = row
 
@@ -87,7 +95,7 @@ def prepare_figure_results(catalog, figure_rows, submitted, result, sources, not
 
     for (anchor, run_id), (group, location, row) in figure_rows.items():
         ids = row["series_set_ids"] if row else []
-        if not row:
+        if not row or row.get("no_series"):
             continue
 
         reasons = [(None, row["reason"])] if row.get("reason") else []
