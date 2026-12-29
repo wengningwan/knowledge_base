@@ -15,7 +15,7 @@ from jsonschema import Draft202012Validator
 
 STRUCTURE_VERSION = 5
 READABLE_STRUCTURE_VERSIONS = (2, 3, 4, STRUCTURE_VERSION)
-STRUCTURE_PROMPT_VERSION = "paper-evidence-v33"
+STRUCTURE_PROMPT_VERSION = "paper-evidence-v35"
 UNRESOLVED_TABLE_METRIC = "unresolved_table_metric"
 REGISTRIES = {
     "evidence": "evidence_id",
@@ -49,7 +49,10 @@ _REFERENCE_ALIASES = {
     "species_entity_id": "entity_id",
 }
 _TYPED_REFERENCES = set(REGISTRIES.values()) | {"document_id", "intermediate_id"}
-_INDEPENDENT_MEMBERS = {"observations": "results", "synthesis_routes": "operations", "series_sets": "series_members"}
+_INDEPENDENT_MEMBERS = {
+    "observations": "results", "synthesis_routes": "operations", "series_sets": "series_members",
+    "figure_assignments": "panels",
+}
 _SERIES_DEFINITIONS = ("paper_series", "paper_series_source")
 type Notice = tuple[str, str] | tuple[str, str, dict]
 type RecordPosition = tuple[str, int]
@@ -221,7 +224,7 @@ def stage_schema(fields: tuple[str, ...]) -> dict:
                     "properties": {
                         "label": {**nonempty_text, "pattern": "\\S"},
                         "locator": nonempty_text,
-                        "condition": {**nonempty_text, "maxLength": 80},
+                        "condition": {"type": "string"},
                         "evidence_id": record_id_ref, "quote": nonempty_text,
                         "run_ids": {"type": "array", "items": record_id_ref, "uniqueItems": True},
                     },

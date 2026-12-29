@@ -181,7 +181,9 @@ _INVENTORY_PROMPT = (
     "同图至少两个独立绘图区可定位时，在该项 panels 按原编号或明确版面顺序逐格登记，一张图片可含多格。"
     "label 是直接展示给读者的分图名，按原标记、样品、压力、温度或量程取简短且能互相区分的名字。"
     "evidence_id 引本组图片说明、图注、分图标记或对应正文，quote 连续照录定位依据，允许跨行。"
-    "locator 优先照录原标记；无标记时依据明确布局描述该格位置，condition 照录 quote 中的样品或含单位条件。"
+    "locator 优先照录原标记，quote 可引该标记下的原文。同号多格在标记后加方位，无标记时直接描述位置。"
+    "每格位置须能区分，可综合同图说明概括方位，不必与 quote 逐字一致。"
+    "condition 可省略，仅在区分各格时照录单个样品或条件，不列图例清单。"
     "行列分述时逐格登记，locator 可组合行列位置，同一行可共用样品引文，label 须区分同一样品的不同列或量程。"
     "共用轴、局部放大图按实际绘图区登记，单独的图例或轴刻度不能作为分图依据。"
     "各格 run_ids 只列有依据适用的实验，范围不明用空数组。单幅或位置不明省略 panels。"
@@ -2135,7 +2137,7 @@ def validate_stage_answer(value, stage, schema, source_ids, payload, sources, *,
             if any(key not in known and not key.startswith(catalog["prefix"]) for key in run_ids):
                 raise ValueError("补读只能沿用已有实验编号或使用本组前缀")
         else:
-            notices.clear()
+            notices[:] = [notice for notice in notices if notice[0] == "invalid_member"]
             result["figure_assignments"] = reconcile_figure_assignments(
                 catalog["figure_groups"], value.get("figure_assignments", []), result, sources, payload["sources"], notices,
             )
@@ -2294,10 +2296,11 @@ def reconcile_figure_assignments(groups, submitted, plan, sources, inputs, notic
         else:
             assignments[anchor] = {key: value for key, value in item.items() if key not in {"anchor", "panels"}}
             target = {key: group[key] for key in ("anchor", "evidence_ids", "caption_ids", "text_ids", "location")}
-            if panels := verified_panels(group, item, inputs):
+            panels = verified_panels(group, item, inputs)
+            if panels:
                 assignments[anchor]["panels"] = target["panels"] = panels
-            elif item.get("panels"):
-                notices.append(("invalid_figure_assignment", "分图位置或条件缺少本图明确依据，保留整图。",
+            if len(panels) < len(item.get("panels", ())):
+                notices.append(("invalid_figure_assignment", "部分分图无法独立定位，请核对本图原文和实验归属。",
                                 {"record": {"evidence_ids": [anchor]}}))
             if item["status"] == "non_curve":
                 if excluded.intersection(refs):

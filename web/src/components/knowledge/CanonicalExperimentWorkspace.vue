@@ -108,10 +108,6 @@
                 {{ panel.label }}
               </button>
             </div>
-            <p v-for="result in figureGaps" :key="result.run_id" class="figure-warning">
-              {{ curveExperimentName(result.run_id) }}（{{ result.run_id }}）·
-              {{ result.status === 'partial' ? '部分曲线待核' : '未确认曲线' }} · {{ result.reason }}
-            </p>
             <p v-if="activePanel && !visibleCurves.length" class="muted">本分图尚无已确认的曲线，请核对原图。</p>
           </template>
           <section v-for="collection in currentCollections" :key="collection">
@@ -341,7 +337,6 @@ const selectedAnchor = ref('')
 const activeFigure = computed(() => figureGroups.value.find(group => group.anchor === selectedAnchor.value))
 const selectedPanel = ref('')
 const activePanel = computed(() => activeFigure.value?.panels?.find(panel => panel.panel_id === selectedPanel.value))
-const figureGaps = computed(() => activeFigure.value?.results?.filter(result => result.reason) || [])
 const inventoryNames = computed(() => new Map((props.snapshot.coverage?.experiment_inventory || []).flatMap(group =>
   (group.run_ids || []).map((id, index) => [id, group.parts?.[index]]))))
 const curvePanels = computed(() => new Map((activeFigure.value?.panels || []).flatMap(panel =>

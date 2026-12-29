@@ -284,16 +284,17 @@ def _panel_conflict(series, panel, panels, names):
     for number in reported_figure_ids(figure):
         if suffix := re.search(r"(?<=\d)([a-z])$", number):
             markers.add(f"({suffix[1]})")
-    # 只登记了其他实验的分图时，未定位系列仍可留在整图，除非原标记明确指向其他实验。
+    # 同一原标记下可有上下或左右多格，原标记只限定候选集合。
+    for marker in markers:
+        matching = {key for key, item in panels.items() if compact_source(item["locator"]).startswith(marker)}
+        if matching:
+            possible.intersection_update(matching)
+        elif panel and PANEL_MARKER.match(compact_source(panel["locator"])):
+            return True
     if not applicable:
-        return panel is not None or any(compact_source(item["locator"]) in markers for item in panels.values())
-    for key, item in panels.items():
-        locator = compact_source(item["locator"])
-        if markers and PANEL_MARKER.fullmatch(locator):
-            if locator in markers:
-                possible.intersection_update([key])
-            elif panel:
-                possible.discard(key)
+        return panel is not None or any(
+            compact_source(item["locator"]).startswith(tuple(markers)) for item in panels.values()
+        )
     if not possible:
         return True
 
